@@ -6,6 +6,7 @@
 #include "message.h"
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -83,6 +84,34 @@ class TokenBucket
     std::optional<asio::steady_timer> timer_;
 };
 
+struct StreamActivity
+{
+    // await_transfers sets this after the first direction forwards FIN.
+    std::optional<std::chrono::steady_clock::time_point> last_progress;
+
+    static void shutdown_send(asio::ip::tcp::socket &socket);
+
+    void record_progress()
+    {
+        if (last_progress)
+        {
+            last_progress = std::chrono::steady_clock::now();
+        }
+    }
+
+    auto write_completion()
+    {
+        // async_write calls the completion condition between partial writes.
+        return [this](const asio::error_code &error, std::size_t sent) {
+            if (sent != 0)
+            {
+                record_progress();
+            }
+            return asio::transfer_all()(error, sent);
+        };
+    }
+};
+
 asio::awaitable<void> relay_tcp(asio::ip::tcp::socket &left, asio::ip::tcp::socket &right,
                                 TokenBucket *left_to_right_limiter = nullptr,
                                 TokenBucket *right_to_left_limiter = nullptr,
@@ -99,9 +128,10 @@ std::size_t decode_tls_data_size(std::span<const std::uint8_t, 4> header);
 std::array<std::uint8_t, 4> encode_tls_data_size(std::size_t size);
 
 asio::awaitable<void> relay_tls(asio::ip::tcp::socket &left, asio::ssl::stream<asio::ip::tcp::socket> &right);
-// Stream relays preserve the opposite direction after business EOF and propagate I/O failures.
 // Same executor: wait for both normal completions; on failure cancel and drain the sibling.
-asio::awaitable<void> await_transfers(asio::awaitable<void> outgoing, asio::awaitable<void> incoming);
+// Stream directions return after forwarding FIN. Supply shared activity to bound the half-close wait.
+asio::awaitable<void> await_transfers(asio::awaitable<void> outgoing, asio::awaitable<void> incoming,
+                                      StreamActivity *activity = nullptr);
 
 asio::awaitable<void> relay_udp_connected(asio::ip::udp::socket &local_socket, asio::ip::udp::socket &transfer_socket,
                                           DatagramHeader::Buffer session_header);

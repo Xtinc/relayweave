@@ -341,7 +341,7 @@ asio::awaitable<void> StreamPipeline::prepare_remote_pair(std::uint64_t uuid, Au
     co_await endpoint->prepare(channel, epoch, flow_id, executor_, config_, std::move(traffic), std::move(accessor));
 }
 
-asio::awaitable<void> StreamPipeline::read_remote_pair(RemotePair &endpoint)
+asio::awaitable<void> StreamPipeline::read_remote_pair(RemotePair &endpoint, StreamActivity &activity)
 {
     auto &limiter = endpoint.role == RelayAttach::Producer ? endpoint.rx_limiter : endpoint.tx_limiter;
     BytesBuf read_buffer(32 * 1024);
@@ -364,11 +364,12 @@ asio::awaitable<void> StreamPipeline::read_remote_pair(RemotePair &endpoint)
             co_await limiter.wait_until(*deadline);
         }
         co_await endpoint.flow->send(std::move(data));
+        activity.record_progress();
         endpoint.count(true, received);
     }
 }
 
-asio::awaitable<void> StreamPipeline::write_remote_pair(RemotePair &endpoint)
+asio::awaitable<void> StreamPipeline::write_remote_pair(RemotePair &endpoint, StreamActivity &activity)
 {
     auto &limiter = endpoint.role == RelayAttach::Producer ? endpoint.tx_limiter : endpoint.rx_limiter;
     for (;;)
@@ -376,19 +377,16 @@ asio::awaitable<void> StreamPipeline::write_remote_pair(RemotePair &endpoint)
         auto data = co_await endpoint.flow->receive();
         if (!data)
         {
-            asio::error_code error;
-            endpoint.stream->shutdown(tcp::socket::shutdown_send, error);
-            if (error && error != asio::error::not_connected)
-            {
-                throw asio::system_error(error);
-            }
+            StreamActivity::shutdown_send(*endpoint.stream);
             co_return;
         }
         if (const auto deadline = limiter.reserve(data->size()))
         {
             co_await limiter.wait_until(*deadline);
         }
-        co_await asio::async_write(*endpoint.stream, asio::buffer(data->data(), data->size()), asio::use_awaitable);
+        co_await asio::async_write(*endpoint.stream, asio::buffer(data->data(), data->size()),
+                                   activity.write_completion(), asio::use_awaitable);
+        activity.record_progress();
         endpoint.count(false, data->size());
         data.reset();
         endpoint.flow->complete_receive();
@@ -408,7 +406,8 @@ asio::awaitable<void> StreamPipeline::run_remote_pair(std::uint64_t uuid)
     const auto cancellation = co_await asio::this_coro::cancellation_state;
     try
     {
-        co_await await_transfers(read_remote_pair(*endpoint), write_remote_pair(*endpoint));
+        StreamActivity activity;
+        co_await await_transfers(read_remote_pair(*endpoint, activity), write_remote_pair(*endpoint, activity), &activity);
     }
     catch (...)
     {

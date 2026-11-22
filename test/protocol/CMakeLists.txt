@@ -6,7 +6,9 @@ relayweave_test(fair_queue fair_queue_test.cpp TIMEOUT 30
     LIBRARIES relayweave_protocol LABELS protocol unit)
 
 # These use real loopback sockets or cross-executor channel delivery.
-foreach(name IN ITEMS tcp_relay tls_relay udp_relay lnk_flow_receive)
+relayweave_test(tcp_relay tcp_relay_test.cpp TIMEOUT 75
+    LIBRARIES relayweave_protocol LABELS protocol integration)
+foreach(name IN ITEMS tls_relay udp_relay lnk_flow_receive)
     relayweave_test(${name} ${name}_test.cpp
         LIBRARIES relayweave_protocol LABELS protocol integration)
 endforeach()

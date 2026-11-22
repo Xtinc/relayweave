@@ -162,6 +162,41 @@ void half_close()
                 incoming.total() == (request_from_left ? 5u : 7u), "TCP traffic accounting changed");
     }
 }
+
+void half_close_idle_timeout()
+{
+    asio::io_context io{1};
+    StreamActivity activity;
+    std::optional<std::chrono::steady_clock::time_point> progress_at;
+    bool reverse_cancelled = false;
+    auto reverse = [&]() -> asio::awaitable<void> {
+        asio::steady_timer delay(io);
+        delay.expires_after(2s);
+        co_await delay.async_wait(asio::use_awaitable);
+        progress_at = std::chrono::steady_clock::now();
+        activity.record_progress();
+        delay.expires_at(asio::steady_timer::time_point::max());
+        const auto [error] = co_await delay.async_wait(asio::as_tuple(asio::use_awaitable));
+        reverse_cancelled = error == asio::error::operation_aborted;
+    };
+
+    auto fin = []() -> asio::awaitable<void> { co_return; };
+    auto result = asio::co_spawn(io, await_transfers(fin(), reverse(), &activity), asio::use_future);
+    io.run();
+    bool timed_out = false;
+    try
+    {
+        result.get();
+    }
+    catch (const asio::system_error &error)
+    {
+        timed_out = error.code() == asio::error::timed_out;
+    }
+    const auto finished = std::chrono::steady_clock::now();
+    require(progress_at && finished - *progress_at >= 1min, "Reverse traffic did not extend the half-close deadline");
+    require(timed_out, "Half-closed stream survived the idle deadline");
+    require(reverse_cancelled, "Idle timeout did not cancel the reverse transfer");
+}
 }
 
 int main()
@@ -172,7 +207,8 @@ int main()
         write_failure();
         failure_during_limit_wait();
         half_close();
-        std::cout << "[PASS] TCP I/O failures drain both directions; EOF preserves half-close\n";
+        half_close_idle_timeout();
+        std::cout << "[PASS] TCP failures drain both directions; half-close preserves active reverse traffic\n";
         return 0;
     }
     catch (const std::exception &error)

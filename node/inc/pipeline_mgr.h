@@ -132,8 +132,8 @@ class StreamPipeline : public RelayTransport, public std::enable_shared_from_thi
     asio::awaitable<void> run_transfer_session(ConnectionId id, std::shared_ptr<PendingConnection> pending,
                                                asio::ip::address_v4 source);
     // run_remote_pair retains the endpoint and drains both directions before releasing it.
-    asio::awaitable<void> read_remote_pair(RemotePair &endpoint);
-    asio::awaitable<void> write_remote_pair(RemotePair &endpoint);
+    asio::awaitable<void> read_remote_pair(RemotePair &endpoint, StreamActivity &activity);
+    asio::awaitable<void> write_remote_pair(RemotePair &endpoint, StreamActivity &activity);
 
     asio::any_io_executor executor_;
     std::shared_ptr<RelayIdAllocator> id_allocator_;

@@ -144,48 +144,13 @@ static void log_transfer_end(const asio::error_code &error, const char *operatio
     }
 }
 
-static asio::awaitable<void> transfer_tcp(tcp::socket &from, tcp::socket &to, TokenBucket *limiter,
-                                          TrafficCounter *traffic)
+void StreamActivity::shutdown_send(tcp::socket &socket)
 {
-    std::array<std::uint8_t, 32 * 1024> buffer{};
-    for (;;)
+    asio::error_code error;
+    socket.shutdown(tcp::socket::shutdown_send, error);
+    if (error && error != asio::error::not_connected)
     {
-        auto [er, nr] = co_await from.async_read_some(asio::buffer(buffer), use_nothrow_awaitable);
-        if (er)
-        {
-            log_transfer_end(er, "read", from, to);
-            if (er == asio::error::eof)
-            {
-                asio::error_code shutdown_error;
-                to.shutdown(tcp::socket::shutdown_send, shutdown_error);
-                if (shutdown_error && shutdown_error != asio::error::not_connected)
-                {
-                    throw asio::system_error(shutdown_error, "shutdown TCP send");
-                }
-                co_return;
-            }
-            throw asio::system_error(er, "read TCP stream");
-        }
-
-        if (limiter)
-        {
-            if (const auto deadline = limiter->reserve(nr))
-            {
-                co_await limiter->wait_until(*deadline);
-            }
-        }
-
-        auto [ew, nw] = co_await asio::async_write(to, asio::buffer(buffer.data(), nr), use_nothrow_awaitable);
-        if (traffic && nw != 0)
-        {
-            traffic->add(nw);
-        }
-
-        if (ew)
-        {
-            log_transfer_end(ew, "write", from, to);
-            throw asio::system_error(ew, "write TCP stream");
-        }
+        throw asio::system_error(error, "shutdown TCP send");
     }
 }
 
@@ -193,8 +158,51 @@ asio::awaitable<void> relay_tcp(tcp::socket &left, tcp::socket &right, TokenBuck
                                 TokenBucket *right_to_left_limiter, TrafficCounter *left_to_right_traffic,
                                 TrafficCounter *right_to_left_traffic)
 {
-    return await_transfers(transfer_tcp(left, right, left_to_right_limiter, left_to_right_traffic),
-                           transfer_tcp(right, left, right_to_left_limiter, right_to_left_traffic));
+    StreamActivity activity;
+    auto transfer = [&activity](tcp::socket &from, tcp::socket &to, TokenBucket *limiter,
+                                  TrafficCounter *traffic) -> asio::awaitable<void> {
+        std::array<std::uint8_t, 32 * 1024> buffer{};
+        for (;;)
+        {
+            auto [er, nr] = co_await from.async_read_some(asio::buffer(buffer), use_nothrow_awaitable);
+            if (er)
+            {
+                log_transfer_end(er, "read", from, to);
+                if (er != asio::error::eof)
+                {
+                    throw asio::system_error(er, "read TCP stream");
+                }
+                StreamActivity::shutdown_send(to);
+                co_return;
+            }
+
+            if (limiter)
+            {
+                if (const auto deadline = limiter->reserve(nr))
+                {
+                    co_await limiter->wait_until(*deadline);
+                }
+            }
+
+            auto [ew, nw] = co_await asio::async_write(
+                to, asio::buffer(buffer.data(), nr), activity.write_completion(), use_nothrow_awaitable);
+            if (traffic)
+            {
+                traffic->add(nw);
+            }
+            if (ew)
+            {
+                log_transfer_end(ew, "write", from, to);
+                throw asio::system_error(ew, "write TCP stream");
+            }
+            if (nw != 0)
+            {
+                activity.record_progress();
+            }
+        }
+    };
+    co_await await_transfers(transfer(left, right, left_to_right_limiter, left_to_right_traffic),
+                             transfer(right, left, right_to_left_limiter, right_to_left_traffic), &activity);
 }
 
 std::size_t decode_tls_data_size(std::span<const std::uint8_t, 4> header)
@@ -218,7 +226,7 @@ std::array<std::uint8_t, 4> encode_tls_data_size(std::size_t size)
 }
 
 /** @brief Frame local TCP data and its send EOF inside the authenticated TLS stream. */
-static asio::awaitable<void> send_tls(tcp::socket &from, tls_stream &to)
+static asio::awaitable<void> send_tls(tcp::socket &from, tls_stream &to, StreamActivity &activity)
 {
     BytesBuf buffer(32 * 1024);
     for (;;)
@@ -230,16 +238,17 @@ static asio::awaitable<void> send_tls(tcp::socket &from, tls_stream &to)
         }
         const auto header = encode_tls_data_size(size);
         const std::array<asio::const_buffer, 2> buffers{asio::buffer(header), asio::buffer(buffer.data(), size)};
-        co_await asio::async_write(to, buffers, asio::use_awaitable);
+        co_await asio::async_write(to, buffers, activity.write_completion(), asio::use_awaitable);
         if (size == 0)
         {
             co_return;
         }
+        activity.record_progress();
     }
 }
 
 /** @brief Decode bounded TLS DATA and translate business FIN into local TCP half-close. */
-static asio::awaitable<void> receive_tls(tls_stream &from, tcp::socket &to)
+static asio::awaitable<void> receive_tls(tls_stream &from, tcp::socket &to, StreamActivity &activity)
 {
     BytesBuf buffer(tls_data_maximum_payload);
     for (;;)
@@ -249,22 +258,20 @@ static asio::awaitable<void> receive_tls(tls_stream &from, tcp::socket &to)
         const auto size = decode_tls_data_size(header);
         if (size == 0)
         {
-            asio::error_code error;
-            to.shutdown(tcp::socket::shutdown_send, error);
-            if (error && error != asio::error::not_connected)
-            {
-                throw asio::system_error(error, "shutdown local TCP send");
-            }
+            StreamActivity::shutdown_send(to);
             co_return;
         }
         co_await asio::async_read(from, asio::buffer(buffer.data(), size), asio::use_awaitable);
-        co_await asio::async_write(to, asio::buffer(buffer.data(), size), asio::use_awaitable);
+        co_await asio::async_write(
+            to, asio::buffer(buffer.data(), size), activity.write_completion(), asio::use_awaitable);
+        activity.record_progress();
     }
 }
 
 asio::awaitable<void> relay_tls(tcp::socket &left, tls_stream &right)
 {
-    return await_transfers(send_tls(left, right), receive_tls(right, left));
+    StreamActivity activity;
+    co_await await_transfers(send_tls(left, right, activity), receive_tls(right, left, activity), &activity);
 }
 
 static asio::awaitable<void> send_udp_payloads(udp::socket &local_socket, udp::socket &transfer_socket,
@@ -347,9 +354,51 @@ asio::awaitable<void> relay_udp_connected(udp::socket &local_socket, udp::socket
                            receive_udp_payloads(transfer_socket, local_socket, session_header));
 }
 
-asio::awaitable<void> await_transfers(asio::awaitable<void> outgoing, asio::awaitable<void> incoming)
+asio::awaitable<void> await_transfers(asio::awaitable<void> outgoing, asio::awaitable<void> incoming,
+                                      StreamActivity *activity)
 {
+    constexpr auto idle_timeout = std::chrono::minutes(1);
     const auto executor = co_await asio::this_coro::executor;
+    std::optional<asio::steady_timer> idle_timer;
+    auto wait_after_fin = [&](asio::awaitable<void> transfer) -> asio::awaitable<void> {
+        co_await std::move(transfer);
+        auto &last_progress = activity->last_progress;
+        auto &timer = *idle_timer;
+        if (last_progress)
+        {
+            // The second FIN wakes the first direction's timer.
+            last_progress.reset();
+            timer.cancel();
+            co_return;
+        }
+
+        last_progress = std::chrono::steady_clock::now();
+        for (;;)
+        {
+            timer.expires_at(*last_progress + idle_timeout);
+            const auto [error] = co_await timer.async_wait(use_nothrow_awaitable);
+            if (!last_progress)
+            {
+                co_return;
+            }
+            if (error)
+            {
+                throw asio::system_error(error);
+            }
+            // Progress updates the timestamp without rearming the timer on every write.
+            if (std::chrono::steady_clock::now() >= *last_progress + idle_timeout)
+            {
+                throw asio::system_error(asio::error::timed_out, "stream half-close idle timeout");
+            }
+        }
+    };
+    if (activity)
+    {
+        idle_timer.emplace(executor);
+        outgoing = wait_after_fin(std::move(outgoing));
+        incoming = wait_after_fin(std::move(incoming));
+    }
+
     const auto [order, outgoing_error, incoming_error] =
         co_await asio::experimental::make_parallel_group(asio::co_spawn(executor, std::move(outgoing), asio::deferred),
                                                          asio::co_spawn(executor, std::move(incoming), asio::deferred))

@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.24)
+cmake_minimum_required(VERSION 3.22)
 project(relayweave VERSION 1.0.8 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
