@@ -3,7 +3,7 @@
 #include "link_quality.h"
 #include "member_access.h"
 
-TEST_MEMBER(AgentRouting, candidate_paths)
+TEST_MEMBER(AgentRouting, best_path)
 #include <asio/experimental/awaitable_operators.hpp>
 
 #include <algorithm>
@@ -24,9 +24,7 @@ void require(bool condition, const char *message)
 
 std::optional<RouteGraph::Path> best_candidate(const AgentRouting &routing, std::string_view destination)
 {
-    const auto paths = test_access::AgentRouting_candidate_paths(
-        routing, std::string(destination), AgentRouting::Clock::now());
-    return paths.empty() ? std::nullopt : std::optional(paths.front());
+    return test_access::AgentRouting_best_path(routing, std::string(destination), AgentRouting::Clock::now());
 }
 
 asio::awaitable<void> wait(std::chrono::milliseconds duration)
@@ -72,23 +70,24 @@ asio::awaitable<void> verify(asio::io_context &io)
                 restored.assessment.total_received == restored.assessment.total_completed,
             "Rebuilding probes lost EMA history or reset completed measurements");
 
-    // Preserve a send that was cancelled before completion: transmitted and
-    // completed are independent counters when a probe engine is rebuilt.
+    // Two cancelled sends distinguish retained history from a single new probe in flight.
+    // co_spawn may start the next send inline when run() is called on the probe executor.
     auto cancelled_send_history = probes.history();
-    ++cancelled_send_history.at(loopback).transmitted;
+    cancelled_send_history.at(loopback).transmitted += 2;
     ICMP retained_sends(io, 100ms, 80ms);
     retained_sends.run({loopback}, cancelled_send_history);
-    auto retained = retained_sends.metrics().front();
-    require(retained.transmitted == previous.transmitted + 1 &&
-                retained.assessment.total_completed == previous_metrics.assessment.total_completed,
-            "Rebuilding probes replaced the actual send count with completed samples");
+    const auto initial = retained_sends.metrics().front();
     while (retained_sends.metrics().front().assessment.total_received < previous_metrics.assessment.total_received + 1)
         co_await wait(1ms);
     co_await retained_sends.close();
-    retained = retained_sends.metrics().front();
-    require(retained.transmitted >= previous.transmitted + 2 &&
-                retained.assessment.total_completed >= previous_metrics.assessment.total_completed + 1 &&
-                retained.transmitted > retained.assessment.total_completed,
+    const auto retained = retained_sends.metrics().front();
+    const auto baseline = cancelled_send_history.at(loopback).transmitted;
+    require(initial.transmitted >= baseline && initial.transmitted <= baseline + 1 &&
+                initial.assessment.total_completed == previous_metrics.assessment.total_completed,
+            "Rebuilding probes replaced the actual send count with completed samples");
+    const auto completed = retained.assessment.total_completed - previous_metrics.assessment.total_completed;
+    require(completed >= 1 && retained.transmitted >= baseline + completed &&
+                retained.transmitted <= baseline + completed + 1,
             "Resumed probes lost a cancelled send or counted it as a completed sample");
 
     ProbeSet shared(io);
@@ -103,11 +102,12 @@ asio::awaitable<void> verify(asio::io_context &io)
                 metrics[1].assessment.total_received == 1, "Aliases did not share a real probe");
         const auto completed = metrics[0].assessment.total_completed;
         shared.set_targets({{"renamed", "127.0.0.1"}, {"bad", "::1"}});
-        require(shared.metrics().empty(), "Removed identities remained visible before DNS completed");
+        require(shared.metrics().empty() && !shared.assessment("A") && !shared.assessment("alias"),
+                "Removed identities remained visible before DNS completed");
         require(co_await shared.refresh(), "Partial resolution did not complete");
         co_await wait(100ms);
         metrics = shared.metrics();
-        require(metrics.size() == 1 && metrics[0].node_id == "renamed" &&
+        require(metrics.size() == 1 && metrics[0].node_id == "renamed" && shared.assessment("renamed") &&
                 metrics[0].assessment.total_completed == completed,
                 "Identity update or failed DNS rebuilt the healthy probe");
         require(co_await shared.refresh(), "Failed DNS retry did not complete");

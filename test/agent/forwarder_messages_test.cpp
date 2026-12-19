@@ -17,6 +17,10 @@ TEST_MEMBER(AgentControl, running_)
 TEST_MEMBER(AgentControl, service_locations_)
 TEST_MEMBER(Forwarder, start_relay)
 TEST_MEMBER(Forwarder, relays_)
+TEST_MEMBER(Forwarder, next_request_id_)
+TEST_MEMBER(Forwarder, endpoints_)
+TEST_MEMBER(AgentSession, reason)
+TEST_MEMBER(AgentSession, selection)
 TEST_MEMBER(Forwarder, active_tasks_)
 
 namespace
@@ -52,7 +56,8 @@ asio::awaitable<void> start_consumer(Forwarder &owner, RelayProtocol protocol, s
 
 asio::awaitable<void> verify_drained(Forwarder &owner)
 {
-    require(test_access::Forwarder_relays_(owner).empty() && test_access::Forwarder_active_tasks_(owner) == 0,
+    require(test_access::Forwarder_relays_(owner).empty() && test_access::Forwarder_endpoints_(owner).empty() &&
+                test_access::Forwarder_active_tasks_(owner) == 0,
             "Invalid message retained a session or an owned task");
     co_return;
 }
@@ -144,16 +149,18 @@ asio::awaitable<void> exercise(asio::io_context &control, asio::io_context &tran
     }
 
     // Cover errors thrown before endpoint parsing and malformed terminal metadata.
-    for (const auto field : {"uuid", "protocol", "reason", "stage"})
+    for (const auto field : {"uuid", "ticket", "reason", "stage"})
     {
         co_await asio::co_spawn(transfer, start_consumer(owner, RelayProtocol::Tcp, ++request), asio::use_awaitable);
         require((co_await peer->async_receive(500ms)).type() == CtrlCommand::RelayOpen, "Missing consumer open");
         auto params = endpoint_params(RelayProtocol::Tcp);
         params["request_id"] = request;
         params["reason"] = "node failure";
-        params[field] = field == std::string_view("uuid") ? njson(0U) : njson(1U);
+        params[field] = njson(0U);
         const auto command = field == std::string_view("reason") || field == std::string_view("stage")
                                  ? CtrlCommand::RelayError : CtrlCommand::RelayOpened;
+        if (command == CtrlCommand::RelayError)
+            params.erase("uuid");
         deliver(command, std::move(params));
         const auto cancelled = co_await peer->async_receive(500ms);
         require(cancelled.type() == CtrlCommand::RelayCancel && cancelled.params->at("request_id") == request,
@@ -170,22 +177,56 @@ asio::awaitable<void> exercise(asio::io_context &control, asio::io_context &tran
     const auto unmatched = co_await peer->async_receive(500ms);
     require(unmatched.type() == CtrlCommand::RelayCancel && unmatched.params->at("uuid") == 11U &&
                 !unmatched.params->contains("request_id"), "Floating-point request matched an existing consumer");
-    asio::post(transfer, [&owner] { owner.invalidate_relays("test cleanup"); });
+    co_await asio::co_spawn(transfer, [&owner, request]() -> asio::awaitable<void> {
+        auto &session = *test_access::Forwarder_relays_(owner).at(request);
+        owner.retain_nodes({"node"}, 1);
+        require(test_access::AgentSession_reason(session).empty(), "First snapshot cancelled a direct opening");
+        auto &selection = test_access::AgentSession_selection(session);
+        selection.path = {"entry", "node"};
+        selection.epoch = 1;
+        owner.retain_nodes({"entry", "node"}, 1);
+        require(test_access::AgentSession_reason(session).empty(), "Current multi-hop opening cancelled");
+        owner.retain_nodes({"entry", "node"}, 2);
+        require(test_access::AgentSession_reason(session) == "topology epoch changed", "Stale opening survived");
+        co_return;
+    }, asio::use_awaitable);
     const auto cleanup = co_await peer->async_receive(500ms);
     require(cleanup.type() == CtrlCommand::RelayCancel && cleanup.params->at("request_id") == request &&
                 !cleanup.params->contains("uuid"), "Invalid request installed an endpoint in the pending consumer");
+    co_await asio::co_spawn(transfer, verify_drained(owner), asio::use_awaitable);
+
+    // A full Agent must reject the offer before allocating a local request or starting a task.
+    co_await asio::co_spawn(transfer, [&owner, channel]() -> asio::awaitable<void> {
+        auto &sessions = test_access::Forwarder_relays_(owner);
+        const auto next = test_access::Forwarder_next_request_id_(owner);
+        ServiceKey service{service_name(RelayProtocol::Tcp), RelayProtocol::Tcp};
+        auto held = std::make_shared<AgentSession>(owner, 10000U, service, "node",
+                                                   std::chrono::steady_clock::now() + 30s);
+        for (std::uint64_t id = 10000; id < 11000; ++id)
+            sessions.emplace(id, held);
+        owner.relay_message(ServerRoute{channel, "node"},
+                            CtrlMessage(CtrlCommand::RelayOffer, endpoint_params(RelayProtocol::Tcp)));
+        sessions.erase(sessions.lower_bound(10000), sessions.end());
+        require(test_access::Forwarder_next_request_id_(owner) == next, "Full Agent allocated a Producer request");
+        co_return;
+    }, asio::use_awaitable);
+    const auto full = co_await peer->async_receive(500ms);
+    require(full.type() == CtrlCommand::RelayReject && full.params->at("uuid") == 11U &&
+                full.params->at("reason") == "relay capacity reached", "Full Agent did not reject Producer offer");
     co_await asio::co_spawn(transfer, verify_drained(owner), asio::use_awaitable);
 
     // A later well-formed offer still creates a producer and uses its normal rejection cleanup.
     auto valid = endpoint_params(RelayProtocol::Tcp);
     valid["uuid"] = 99U;
     deliver(CtrlCommand::RelayOffer, std::move(valid));
-    const auto rejected = co_await peer->async_receive(500ms);
+    const auto rejected = co_await peer->async_receive(3s);
     require(rejected.type() == CtrlCommand::RelayReject && rejected.params->at("uuid") == 99U &&
+                !rejected.params->contains("request_id") &&
                 !rejected.params->at("reason").get<std::string>().starts_with("invalid relay.offer:"),
             "A malformed message prevented later valid producer handling");
     co_await asio::co_spawn(transfer, verify_drained(owner), asio::use_awaitable);
-    co_await asio::co_spawn(transfer, owner.async_stop(), asio::use_awaitable);
+    asio::post(transfer, [&owner] { owner.stop(); });
+    co_await asio::co_spawn(transfer, owner.close(), asio::use_awaitable);
     channel->disconnect();
     peer->disconnect();
     co_await await_transfers(channel->async_disconnect(), peer->async_disconnect());

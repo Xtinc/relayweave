@@ -199,6 +199,11 @@ asio::awaitable<void> verify_incomplete_relay_lifecycle(asio::ssl::context &prod
         "service.register", njson{{"request_id", 1U}, {"service", "lifecycle"}, {"protocol", "tcp"}}});
     const auto registered = co_await receive_command(producer, "service.ok");
     require(params_of(registered).at("service") == "lifecycle", "Lifecycle service registration failed");
+    consumer->send(CtrlMessage{
+        "service.register", njson{{"request_id", 30U}, {"service", "lifecycle"}, {"protocol", "tcp"}}});
+    const auto conflict = co_await receive_command(consumer, "service.error");
+    require(params_of(conflict).at("code") == "name_conflict" && params_of(conflict).at("request_id") == 30U,
+            "Conflicting Producer did not receive a correlated registration error");
 
     consumer->send(CtrlMessage{"server.traffic", njson{{"request_id", 31U}}});
     const auto initial_traffic = co_await receive_command(consumer, "server.traffic.reported");
@@ -223,8 +228,23 @@ asio::awaitable<void> verify_incomplete_relay_lifecycle(asio::ssl::context &prod
     producer->send(CtrlMessage{
         "service.register", njson{{"request_id", 2U}, {"service", "extra"}, {"protocol", "tcp"}}});
     const auto service_limit = co_await receive_command(producer, "service.error");
-    require(params_of(service_limit).at("reason") == "session service capacity reached",
+    require(params_of(service_limit).at("code") == "session_limit" &&
+                params_of(service_limit).at("reason") == "session service capacity reached",
             "Per-session service capacity was not enforced");
+
+    // One Agent may own both roles. Each setup failure has exactly one correlation key.
+    producer->send(CtrlMessage{
+        "relay.open", njson{{"request_id", 9U}, {"service", "lifecycle"}, {"protocol", "tcp"}}});
+    const auto self_opened = co_await receive_command(producer, "relay.opened", 1s);
+    const auto self_offer = co_await receive_command(producer, "relay.offer", 1s);
+    const auto self_uuid = params_of(self_offer).at("uuid").get<std::uint64_t>();
+    require(params_of(self_opened).at("uuid") == self_uuid, "Self-relay assigned different endpoint IDs");
+    producer->send(CtrlMessage{"relay.reject", njson{{"uuid", self_uuid}}});
+    const auto self_error = co_await receive_command(producer, "relay.error", 1s);
+    const auto self_closed = co_await receive_command(producer, "relay.closed", 1s);
+    require(params_of(self_error).at("request_id") == 9U && !params_of(self_error).contains("uuid") &&
+                params_of(self_closed).at("uuid") == self_uuid && !params_of(self_closed).contains("request_id"),
+            "Self-relay failed to notify both roles independently");
 
     auto stalled_transfer_one = co_await connect_transfer_socket(transfer_port);
     auto stalled_transfer_two = co_await connect_transfer_socket(transfer_port);
@@ -241,6 +261,12 @@ asio::awaitable<void> verify_incomplete_relay_lifecycle(asio::ssl::context &prod
     const auto first_opened = co_await receive_command(consumer, "relay.opened");
     const auto first_offer = co_await receive_command(producer, "relay.offer");
     const auto first_uuid = params_of(first_opened).at("uuid").get<uint64_t>();
+    require(!params_of(first_opened).contains("service") && !params_of(first_opened).contains("protocol"),
+            "Consumer response repeated its service descriptor");
+    consumer->send(CtrlMessage{
+        "relay.open", njson{{"request_id", 10U}, {"service", "lifecycle"}, {"protocol", "tcp"}}});
+    const auto replay = co_await receive_command(consumer, "relay.opened");
+    require(params_of(replay) == params_of(first_opened), "Duplicate Single open changed the endpoint");
     require((co_await relay_status(consumer, 1001)).empty(), "Establishing Single relay appeared in status");
     require(params_of(first_offer).at("uuid").get<uint64_t>() == first_uuid,
             "Producer and Consumer received different relay UUIDs");
@@ -268,7 +294,9 @@ asio::awaitable<void> verify_incomplete_relay_lifecycle(asio::ssl::context &prod
     const auto cancelled = co_await receive_command(consumer, "relay.error");
     require(params_of(cancelled).at("request_id") == 10U, "Cancelled Pipe returned the wrong request ID");
     require(params_of(cancelled).at("reason") == "relay cancelled", "Unexpected relay cancellation reason");
-    co_await receive_command(producer, "relay.closed");
+    const auto closed = co_await receive_command(producer, "relay.closed");
+    require(!params_of(cancelled).contains("uuid") && params_of(closed).at("uuid") == first_uuid &&
+                !params_of(closed).contains("request_id"), "Setup failure mixed Consumer and Producer identities");
 
     consumer->send(CtrlMessage{
         "relay.open", njson{{"request_id", 12U}, {"service", "lifecycle"}, {"protocol", "tcp"}}});

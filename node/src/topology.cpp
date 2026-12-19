@@ -213,7 +213,7 @@ std::string_view Topology::master_id() const noexcept
     return master_id_;
 }
 
-void Topology::update_members(const njson &params)
+bool Topology::update_members(const njson &params)
 {
     const auto source = config::required_string(params, "source", "topology.members");
     const auto master = config::required_string(params, "master", "topology.members");
@@ -229,7 +229,7 @@ void Topology::update_members(const njson &params)
     const auto version = config::require_unsigned(params, "version", true);
     if (epoch == epoch_ && version <= members_version_)
     {
-        return;
+        return false;
     }
 
     const auto raw_members = params.find("members");
@@ -268,6 +268,7 @@ void Topology::update_members(const njson &params)
         rebuild_snapshot();
     }
     wake();
+    return true;
 }
 
 void Topology::update_report(const njson &params)

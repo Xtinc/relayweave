@@ -8,7 +8,7 @@
 class Forwarder;
 
 // State and coroutine entry points belong to Forwarder's transfer executor.
-class AgentSession : public std::enable_shared_from_this<AgentSession>
+class AgentSession
 {
   public:
     AgentSession(Forwarder &owner, std::uint64_t request, ServiceKey service, std::string destination,
@@ -16,7 +16,8 @@ class AgentSession : public std::enable_shared_from_this<AgentSession>
     /**
      * @brief Own the session lifecycle on transfer_io, using a one-shot preferred path for consumers.
      * @param configured_path Validated configured Node sequence; empty selects automatically.
-     * @return Completes after transfer tasks, sockets and the owner's session entry have drained.
+     * @return Completes after transfer tasks and sockets drain. Forwarder removes the session on completion.
+     * @pre The caller retains the session until the task completes.
      */
     asio::awaitable<void> run(std::vector<std::string> configured_path = {});
     // Returns true when this call supplies the first cancellation cause.
@@ -69,7 +70,7 @@ class AgentSession : public std::enable_shared_from_this<AgentSession>
         return target.has_value();
     }
 
-    void handle(const CtrlMessage &message);
+    void handle(CtrlCommand command, const njson &params);
     void fail(std::string cause);
     void close_io();
     asio::awaitable<void> attach();

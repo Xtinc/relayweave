@@ -11,7 +11,7 @@ class NodeConnection;
 class Forwarder;
 
 /**
- * @brief Own service discovery, path selection and primary business control dispatch.
+ * @brief Own service registration, discovery, path selection and primary business control dispatch.
  * @details All methods and mutable state require control_io, except construction/start before workers.
  * Borrows configuration, NodeConnection, AgentRouting, and Forwarder from RelayAgent. The owner
  * drains control producers before Forwarder and joins workers before destroying either module.
@@ -31,9 +31,9 @@ class AgentControl
      */
     AgentControl(asio::any_io_executor control_executor, asio::any_io_executor transfer_executor,
                  const AgentConfig &config, NodeConnection &connection, AgentRouting &routing, Forwarder &forwarder);
-    /** @brief Start optional discovery maintenance once after the owner starts the primary connection. */
+    /** @brief Start shared registration and discovery maintenance after the primary connection starts. */
     void start();
-    /** @brief Cancel discovery maintenance on control_io. */
+    /** @brief Cancel registration retries and discovery on control_io. */
     void stop();
     /**
      * @brief Drain discovery on control_io after the owner requests control and routing shutdown.
@@ -53,24 +53,31 @@ class AgentControl
     asio::awaitable<RelaySelection> select_relay(ServiceKey service, std::string destination,
                                                  std::chrono::steady_clock::time_point deadline,
                                                  std::vector<std::string> path = {});
+    /** @brief Register services and start discovery after primary identification on control_io. */
+    void connection_ready();
     /**
-     * @brief Register services and start discovery after primary identification.
-     * @param connection Borrowed connection, valid until this notification returns on control_io.
-     */
-    void connection_ready(const NodeConnection &connection);
-    /**
-     * @brief Clear discovery/route state and notify Forwarder of primary disconnection.
+     * @brief Drop pending registrations and discovery state and notify Forwarder of primary disconnection.
      */
     void connection_closed();
     /**
      * @brief Match discovery/control responses or post business messages to Forwarder.
-     * @param connection Authenticated source connection, borrowed during this call on control_io.
      * @param message Owned control message whose source and pending identity are checked.
      */
-    void handle_control_message(const NodeConnection &connection, CtrlMessage message);
+    void handle_control_message(CtrlMessage message);
 
   private:
-    /** @brief Poll unresolved services and topology and refresh probes. */
+    using Clock = std::chrono::steady_clock;
+    /** @brief Track one registration on control_io until success, terminal rejection or disconnect. */
+    struct Registration
+    {
+        std::uint64_t request = 0; // Zero schedules a retry on the next discovery tick.
+        Clock::time_point conflict_deadline = Clock::time_point::max();
+    };
+    /** @brief Send a fresh request over the identified primary, suspending retries until its reply. */
+    void register_service(const ServiceKey &service, Registration &registration);
+    /** @brief Match a registration response and schedule only recoverable rejections. */
+    void registration_reply(CtrlCommand command, const njson &params);
+    /** @brief Share one timer between Producer retries and optional Consumer discovery. */
     asio::awaitable<void> discovery_loop();
     /** @brief Query unresolved services through an identified primary on control_io. */
     void query_services(bool refresh = false);
@@ -80,9 +87,7 @@ class AgentControl
     void update_probe_targets();
     /** @brief Apply a matching service location and publish its availability. */
     void locate_service(const njson &params);
-    /** @brief Clear a configured service location and invalidate affected selections and forwards. */
-    void forget_service(const ServiceKey &service, std::string reason);
-    /** @brief Allocate a nonzero identifier for discovery and topology requests. */
+    /** @brief Allocate a nonzero identifier for registration, discovery and topology requests. */
     std::uint64_t allocate_request_id();
     asio::any_io_executor control_executor_;
     asio::any_io_executor transfer_executor_;
@@ -91,6 +96,7 @@ class AgentControl
     Forwarder &forwarder_;
     NodeConnection &connection_;
     asio::steady_timer discovery_timer_;
+    std::unordered_map<ServiceKey, Registration> registrations_;
     /** @brief Preserve discovery correlation and the destination endpoint independently of the primary connection. */
     struct ServiceLocation
     {

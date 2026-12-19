@@ -19,7 +19,12 @@ void ProbeSet::set_targets(Targets targets)
             std::erase_if(ids, [&](const std::string &id) {
                 const auto previous = targets_.find(id);
                 const auto next = targets.find(id);
-                return previous == targets_.end() || next == targets.end() || previous->second != next->second;
+                if (previous != targets_.end() && next != targets.end() && previous->second == next->second)
+                {
+                    return false;
+                }
+                addresses_.erase(id);
+                return true;
             });
         }
         targets_ = std::move(targets);
@@ -69,6 +74,7 @@ asio::awaitable<bool> ProbeSet::refresh_targets()
     const auto revision = revision_;
     const auto targets = targets_; // DNS may suspend while set_targets replaces the input.
     std::map<asio::ip::address_v4, std::vector<std::string>> resolved;
+    decltype(addresses_) addresses;
     bool retry = false;
     for (const auto &[id, host] : targets)
     {
@@ -98,6 +104,7 @@ asio::awaitable<bool> ProbeSet::refresh_targets()
             continue;
         }
         resolved[address].push_back(id);
+        addresses.emplace(id, address);
     }
 
     const bool same_addresses = resolved.size() == resolved_.size() &&
@@ -152,6 +159,7 @@ asio::awaitable<bool> ProbeSet::refresh_targets()
         }
     }
     resolved_ = std::move(resolved);
+    addresses_ = std::move(addresses);
     applied_revision_ = revision;
     retry_resolution_ = retry;
     co_return state_ != State::Open || revision == revision_;
@@ -176,6 +184,16 @@ std::vector<ProbeSet::Metric> ProbeSet::metrics() const
         }
     }
     return result;
+}
+
+std::optional<LinkQuality::Assessment> ProbeSet::assessment(const std::string &node) const
+{
+    const auto found = addresses_.find(node);
+    if (state_ != State::Open || !icmp_ || found == addresses_.end())
+    {
+        return std::nullopt;
+    }
+    return icmp_->assessment(found->second);
 }
 
 void ProbeSet::stop()

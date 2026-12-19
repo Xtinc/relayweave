@@ -17,74 +17,24 @@
 
 class FlowProtocol;
 
-/**
- * @brief Identify an Agent reply address, locally or through its primary Node, on control_io.
- * @details Local sessions are borrowed weakly; remote lifetimes follow cluster notifications.
- */
+/** @brief Logical Agent identity on control_io. An empty Node denotes this primary. */
 struct AgentPeer
 {
-    /**
-     * @brief Borrow a local Agent control session without extending its lifetime.
-     * @param session Original Agent control session, stored weakly.
-     */
-    AgentPeer(const ControlSessionPtr &session) : local(session)
-    {
-    }
-    /**
-     * @brief Describe the original Agent session carried by an authenticated cluster message.
-     * @param node Authenticated primary Node identity.
-     * @param session_id Original Agent session ID allocated by that primary.
-     * @param accessor Original Agent peer address for accounting and status.
-     */
-    AgentPeer(std::string node, std::uint64_t session_id, std::string accessor)
-        : node(std::move(node)), session_id(session_id), accessor(std::move(accessor))
-    {
-    }
-
-    /**
-     * @brief Compare reply identities independently of business request IDs and UUIDs.
-     * @param other Reply address to compare.
-     * @return True for the same local weak owner or remote primary/session pair.
-     */
-    bool operator==(const AgentPeer &other) const noexcept
-    {
-        if (node != other.node || session_id != other.session_id)
-        {
-            return false;
-        }
-        return !node.empty() || (!local.owner_before(other.local) && !other.local.owner_before(local));
-    }
-    /**
-     * @brief Inspect the locally known reply address.
-     * @return True for a live local session or a remote address awaiting cluster lifetime notifications.
-     */
-    explicit operator bool() const noexcept
-    {
-        return !node.empty() || !local.expired();
-    }
-    /**
-     * @brief Read the original Agent address for traffic accounting and status reports.
-     * @return Borrowed peer address, or empty after a local session expires.
-     */
-    std::string_view peer() const
-    {
-        if (!node.empty())
-        {
-            return accessor;
-        }
-        const auto session = local.lock();
-        return session ? session->peer() : std::string_view{};
-    }
-
-    std::weak_ptr<ControlSession> local;
     std::string node;
     std::uint64_t session_id = 0;
     std::string accessor;
+
+    /** @brief Accessor addresses are diagnostic and may change after authenticated reconnection. */
+    bool operator==(const AgentPeer &other) const noexcept
+    {
+        return node == other.node && session_id == other.session_id;
+    }
+    explicit operator bool() const noexcept { return session_id != 0; }
+    std::string_view peer() const noexcept { return accessor; }
 };
 
 /**
  * @brief Carry parsed relay construction or open-retry parameters on control_io without a JSON mirror.
- * @details An optional open-retry UUID, when present, is nonzero.
  */
 struct RelayRequest
 {
@@ -96,19 +46,6 @@ struct RelayRequest
     std::uint64_t flow_id = 0;
     std::string peer;
     std::string accessor;
-    std::optional<std::uint64_t> uuid;
-};
-
-/**
- * @brief Carry an Agent cancellation or rejection parsed once at the control boundary; either identity may match.
- * @details Optional identities represent omitted fields, never malformed values. A present UUID is nonzero;
- * reason already includes the command-specific fallback when omitted.
- */
-struct CancelRequest
-{
-    std::optional<std::uint64_t> request_id;
-    std::optional<std::uint64_t> uuid;
-    std::string reason;
 };
 
 /**

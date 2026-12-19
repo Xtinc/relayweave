@@ -20,8 +20,9 @@ NodeLinkMgr 直接持有 protocol/FlowProtocol；协议服务持有 lnk_channel 
 部件通过 FlowStream/FlowDatagram 收发，层次与接口见 [逻辑流传输引擎](docs/RelayWeave设计.md#52-逻辑流传输引擎-flowprotocol)。
 protocol/message 定义 Node 固定二进制帧，业务载荷不经过 JSON/CBOR。
 控制通知使用有界协程收发接口，数据域直接逐跳分派，不通过模块回调注册。
-Flow 提交后不做周期续租；控制连接断开、epoch/路径成员失效、NodeLink 断开或显式关闭时清理。
-路径超时用于建立阶段和关闭确认，UDP 客户端关联另有业务空闲回收；NodeLink 与集群控制连接使用各自的心跳检测失联。
+Flow 提交后不做周期续租。主控断开时注销该连接的服务并关闭相关业务。Agent 自动重连，重新注册和发现服务，新业务重新建流。
+Producer 注册失败由 Agent 按 `service.error.code` 分类处理。容量不足时每 5 秒重试，名称冲突受心跳超时窗口限制。详见[控制消息与会话管理](docs/RelayWeave设计.md#d2-控制消息与会话管理)。
+路径超时用于建立阶段和关闭确认。Agent 的 Consumer UDP 关联默认空闲 60 秒回收。NodeLink 与集群控制连接分别用心跳检测失联。
 NodeSession 保存共同状态、取消和数据任务所有权；SingleSession、MultiSession 在 control_io 各自以完整 run 负责业务、错误首因和收尾，多跳首尾通过集群单播通信。
 RelayNode 直接持有唯一 RegistryMgr 和 NodeSession 容器，负责全局业务创建、查找分派和停止排空；两个具体会话各自主持完整生命周期。
 NodeControl 借用注册表、拓扑和业务元数据，统一处理公共注册、查询与集群响应回送；NodeMetrics 拥有队列探针、流量采样和运行指标。
@@ -96,17 +97,15 @@ NodeLink 和节点探测使用按字典序选出的共同非默认标签，Agent
 
 - **INF**：记录监听、控制连接、服务注册与发现、业务连接建立与断开、停止等关键进展。仅查看 INF 应能大致
   还原业务流程；Relay 建立记录包含协议、角色、服务和会话标识，控制连接与代理连接保留必要端点。
-- **DEB**：补充连接尝试、TLS 协商、请求关联、路由候选、关闭原因等诊断细节。每条记录应提供额外信息，
-  避免将 INF 的内容换个说法再打印。候选路由的汇总、排名、路径与成本属于 DEB。
+- **DEB**：补充连接尝试、TLS 协商、请求关联、选路结果、关闭原因等诊断细节。每条记录应提供额外信息，
+  避免将 INF 的内容换个说法再打印。自动选路的路径与成本属于 DEB。
 - **ERR**：记录真实失败，包含失败操作或阶段、原始错误原因，以及可用于关联业务的服务、端点、请求或会话
   标识。异步任务的异常出口不得省略原始异常；预期取消、正常 EOF 和正常关闭不作为 ERR。
 - 日志以简短文字描述事件，以 ASCII 符号辅助表达关系。`[+]` 表示连接已经建立，`[x]` 表示连接已断开，
   `->` 表示目标或路径，`<->` 表示双向连接。错误由 `[ERR]` 前缀区分，不添加感叹号错误标记。
   监听、服务注册和进程停止等事件直接使用文字，不借用连接建立或断开标记。
 - 使用项目日志宏，保留 `[INF]`、`[DEB]`、`[ERR]` 和函数、行号前缀；每条记录独立成行并及时刷新输出。
-  路由候选逐条记录，例如 `Route #1 cost=109.285 service=web/tls: agent -> node-a -> node-b *`，
-  不输出脱离级别与上下文的多行列表。`cost` 放在排名之后，固定小数点后三位；推荐候选仅在行末加 `*`，
-  其他候选不加标记。`*` 表示推荐候选，不表示该业务连接已采用此路径。
+  自动选路只记录本次搜索的结果，没有可用候选时记录 `cost=unavailable`。
 - 同一连接的建立和断开使用 `[+]`、`[x]` 配对，不再重复写 `connected`、`closed`；
   仅建立成功后才记录对应的断开。
   正常结束、异常退出和停止清理均应覆盖，避免遗漏或重复。两条记录的公共字段顺序与值保持一致。
@@ -131,8 +130,7 @@ NodeLink 和节点探测使用按字典序选出的共同非默认标签，Agent
 ```text
 [DEB] ... TLS handshake complete role=client peer=192.0.2.10:18443 version=TLSv1.3 cipher=TLS_AES_256_GCM_SHA384
 [INF] ... Control [+] node=node-a peer=192.0.2.10:18443
-[DEB] ... Routes service=web/tls -> node-b candidates=1 max_nodes=4
-[DEB] ... Route #1 cost=109.285 service=web/tls: agent -> node-a -> node-b *
+[DEB] ... Route service=web/tls destination=node-b cost=109.285 agent -> node-a -> node-b
 [INF] ... Relay [+] tls consumer service=web uuid=659
 [INF] ... Relay [x] tls consumer service=web uuid=659 reason=I/O ended
 [ERR] ... Relay open failed tls service=web request_id=42 uuid=0 reason=service unavailable

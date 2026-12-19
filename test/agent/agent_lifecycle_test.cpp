@@ -126,6 +126,9 @@ void verify_drain_failure(asio::ssl::context &ssl_context)
         control.run_for(1ms);
     }
     require(waiters.size() == 1, "Stop did not reach the discovery drain");
+    // Admission stops immediately, but transfer_io must remain runnable until the final control drain.
+    transfer.poll();
+    require(!transfer.stopped(), "Early stop released the transfer work guard before close");
     waiters.front()->notification.cancel();
     control.poll();
     require(first.wait_for(1s) == std::future_status::ready, "Drain failure did not return to the owner");
@@ -145,8 +148,8 @@ void verify_drain_failure(asio::ssl::context &ssl_context)
             "Incomplete shutdown cleared metadata or marked the Agent stopped");
     auto *forwarder = test_access::RelayAgent_forwarder_(*client).get();
     using ForwarderState = std::remove_cvref_t<decltype(test_access::Forwarder_state_(*forwarder))>;
-    require(test_access::Forwarder_state_(*forwarder) == ForwarderState::Created,
-            "Failed control drain stopped a dependency that may still receive notifications");
+    require(test_access::Forwarder_state_(*forwarder) == ForwarderState::Stopped && !transfer.stopped(),
+            "Failed control drain reopened admission or released the transfer executor");
 
     test_access::AgentControl_discovery_active_(discovery) = false;
     auto retry = std::async(std::launch::async, [client] { client->stop(); });

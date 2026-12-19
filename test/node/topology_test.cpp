@@ -144,7 +144,8 @@ int main()
         }
         njson membership{{"source", "master"}, {"master", "master"}, {"epoch", 201U},
                          {"version", 1U}, {"members", labeled_members}};
-        labeled.update_members(membership);
+        require(labeled.update_members(membership), "New membership was ignored");
+        require(!labeled.update_members(membership), "Duplicate membership triggered session revalidation");
         const auto &targets = test_access::ProbeSet_targets_(test_access::Topology_probes_(labeled));
         require(targets.at("slave") == "10.20.0.2" && targets.at("other") == "192.0.2.3" &&
                     targets.at("public") == "192.0.2.4" && !targets.contains("master"),
@@ -158,7 +159,9 @@ int main()
         }
         membership["version"] = 2U;
         membership["members"][1]["network_ports"][1]["label"] = "vpc-b";
-        labeled.update_members(membership);
+        require(labeled.update_members(membership), "Updated membership was ignored");
+        membership["version"] = 1U;
+        require(!labeled.update_members(membership), "Stale membership triggered session revalidation");
         require(targets.at("slave") == "192.0.2.2", "Label changes did not replace probe targets");
         membership["version"] = 3U;
         membership["members"][1].erase("network_ports");

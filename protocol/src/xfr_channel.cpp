@@ -277,7 +277,7 @@ asio::awaitable<void> relay_tls(tcp::socket &left, tls_stream &right)
 static asio::awaitable<void> send_udp_payloads(udp::socket &local_socket, udp::socket &transfer_socket,
                                                DatagramHeader::Buffer session_header)
 {
-    std::array<std::uint8_t, DatagramHeader::maximum_user_payload + 1> payload{};
+    std::array<std::uint8_t, DatagramHeader::maximum_user_payload + 1> payload;
     for (;;)
     {
         auto [er, nr] = co_await local_socket.async_receive(asio::buffer(payload), use_nothrow_awaitable);
@@ -311,7 +311,7 @@ static asio::awaitable<void> send_udp_payloads(udp::socket &local_socket, udp::s
 static asio::awaitable<void> receive_udp_payloads(udp::socket &transfer_socket, udp::socket &local_socket,
                                                   DatagramHeader::Buffer session_header)
 {
-    std::array<std::uint8_t, DatagramHeader::maximum_wire_payload + 1> datagram{};
+    std::array<std::uint8_t, DatagramHeader::maximum_wire_payload + 1> datagram;
     for (;;)
     {
         auto [er, nr] = co_await transfer_socket.async_receive(asio::buffer(datagram), use_nothrow_awaitable);

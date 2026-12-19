@@ -21,6 +21,15 @@ namespace
 using namespace std::chrono_literals;
 using tcp = asio::ip::tcp;
 const auto loopback = asio::ip::address_v4::loopback();
+#ifdef _WIN32
+// Windows can bind a 127/8 alias yet fail to connect from it to 127.0.0.1.
+// peer_blacklist covers the entire exempt range independently of socket routing.
+const auto pending_source = loopback;
+const auto early_source = loopback;
+#else
+const auto pending_source = asio::ip::make_address_v4("127.0.0.2");
+const auto early_source = asio::ip::make_address_v4("127.0.0.3");
+#endif
 
 void require(bool condition, const char *reason)
 {
@@ -201,7 +210,7 @@ template <class Stream> asio::awaitable<std::size_t> drain(Stream &stream)
 
 asio::awaitable<void> unfinished_connections(Fixture &fixture)
 {
-    const auto source = asio::ip::make_address_v4("127.0.0.3");
+    const auto source = early_source;
     for (int index = 0; index < 4; ++index)
     {
         for (const bool reset : {false, true})
@@ -271,7 +280,7 @@ asio::awaitable<void> stale_link(Fixture &fixture)
         co_return;
     };
     co_await asio::co_spawn(fixture.data, prepare(), asio::use_awaitable);
-    const auto source = asio::ip::make_address_v4("127.0.0.3");
+    const auto source = early_source;
     auto socket = co_await fixture.connect(3, source);
     const auto frame = WireMessage::pack(CtrlMessage(
         CtrlCommand::LinkAttach,
@@ -388,13 +397,12 @@ asio::awaitable<void> scenario(Fixture &fixture, std::vector<tcp::socket> &pendi
             "Loopback failures prevented a new authenticated connection");
     fresh.lowest_layer().close();
 
-    const auto other_source = asio::ip::make_address_v4("127.0.0.2");
-    pending.push_back(co_await fixture.connect(3, other_source));
-    pending.push_back(co_await fixture.connect(0, other_source));
-    pending.push_back(co_await fixture.connect(1, other_source));
+    pending.push_back(co_await fixture.connect(3, pending_source));
+    pending.push_back(co_await fixture.connect(0, pending_source));
+    pending.push_back(co_await fixture.connect(1, pending_source));
     RelayAttach::ConnectionId id{};
     co_await asio::async_read(pending.back(), asio::buffer(id), asio::cancel_after(1s, asio::use_awaitable));
-    require((co_await fixture.state(1, other_source)).rounds == 0, "Loopback source was penalized");
+    require((co_await fixture.state(1, pending_source)).rounds == 0, "Loopback source was penalized");
 }
 } // namespace
 

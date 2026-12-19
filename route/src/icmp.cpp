@@ -309,6 +309,16 @@ std::vector<ICMP::Metrics> ICMP::metrics() const
     return result;
 }
 
+std::optional<LinkQuality::Assessment> ICMP::assessment(asio::ip::address_v4 destination) const
+{
+    const auto found = sessions_.find(destination);
+    if (found == sessions_.end())
+    {
+        return std::nullopt;
+    }
+    return found->second.state.quality.assess(Clock::now());
+}
+
 ICMP::History ICMP::history() const
 {
     History result;

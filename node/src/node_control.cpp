@@ -231,14 +231,15 @@ void NodeControl::register_service(SessionId id, const ControlSessionPtr &sessio
     const auto result = registry_.register_service(id, service, protocol);
     if (result != RegistryMgr::Result::Registered)
     {
+        const auto [code, reason] = RegistryMgr::describe(result);
         PROXY_ERROR_PRINT("Service rejected service=%s/%s session_id=%llu reason=%.*s", service.c_str(),
                           relay_protocol_name(protocol).data(), static_cast<unsigned long long>(id),
-                          static_cast<int>(RegistryMgr::result2string(result).size()),
-                          RegistryMgr::result2string(result).data());
+                          static_cast<int>(reason.size()), reason.data());
         session->send(CtrlMessage{CtrlCommand::ServiceError, njson{{"request_id", request_id},
                                                                    {"service", service},
                                                                    {"protocol", relay_protocol_name(protocol)},
-                                                                   {"reason", RegistryMgr::result2string(result)}}});
+                                                                   {"code", code},
+                                                                   {"reason", reason}}});
         return;
     }
 

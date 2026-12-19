@@ -2,84 +2,15 @@
 #include <asio.hpp>
 #include <asio/experimental/channel.hpp>
 #include <array>
-#include <atomic>
 #include <barrier>
-#include <cstdlib>
 #include <future>
 #include <iostream>
 #include <map>
+#include <mutex>
 #include <thread>
 #include <vector>
 
 using lnk::PooledBuffer;
-
-// Allocation instrumentation belongs only to this test executable. Track pool
-// operations on each participating thread, excluding fixtures and thread setup.
-namespace allocation_count
-{
-struct Header
-{
-    void *base;
-    std::size_t bytes;
-    bool tracked;
-};
-thread_local bool enabled = false;
-std::atomic<std::size_t> allocations{0};
-std::atomic<std::size_t> live{0};
-
-struct Scope
-{
-    Scope() { enabled = true; }
-    ~Scope() { enabled = false; }
-};
-
-void *allocate(std::size_t bytes, std::size_t alignment)
-{
-    const auto base = std::malloc(bytes + alignment + sizeof(Header));
-    if (!base)
-    {
-        throw std::bad_alloc();
-    }
-    const auto start = reinterpret_cast<std::uintptr_t>(base) + sizeof(Header);
-    const auto address = (start + alignment - 1) & ~(alignment - 1);
-    const auto header = reinterpret_cast<Header *>(address) - 1;
-    *header = Header{base, bytes, enabled};
-    if (enabled)
-    {
-        ++allocations;
-        live += bytes;
-    }
-    return reinterpret_cast<void *>(address);
-}
-void release(void *memory) noexcept
-{
-    if (memory)
-    {
-        const auto header = static_cast<Header *>(memory) - 1;
-        if (header->tracked)
-        {
-            live -= header->bytes;
-        }
-        std::free(header->base);
-    }
-}
-} // namespace allocation_count
-
-void *operator new(std::size_t bytes) { return allocation_count::allocate(bytes, alignof(std::max_align_t)); }
-void *operator new[](std::size_t bytes) { return ::operator new(bytes); }
-void operator delete(void *p) noexcept { allocation_count::release(p); }
-void operator delete[](void *p) noexcept { ::operator delete(p); }
-void operator delete(void *p, std::size_t) noexcept { ::operator delete(p); }
-void operator delete[](void *p, std::size_t) noexcept { ::operator delete(p); }
-void *operator new(std::size_t bytes, std::align_val_t alignment)
-{
-    return allocation_count::allocate(bytes, static_cast<std::size_t>(alignment));
-}
-void *operator new[](std::size_t bytes, std::align_val_t alignment) { return ::operator new(bytes, alignment); }
-void operator delete(void *p, std::align_val_t) noexcept { ::operator delete(p); }
-void operator delete[](void *p, std::align_val_t) noexcept { ::operator delete(p); }
-void operator delete(void *p, std::size_t, std::align_val_t) noexcept { ::operator delete(p); }
-void operator delete[](void *p, std::size_t, std::align_val_t) noexcept { ::operator delete(p); }
 
 void require_buffer(bool condition, const char *reason)
 {
@@ -97,8 +28,10 @@ class CountingResource : public std::pmr::memory_resource
     std::map<void *, std::pair<std::size_t, std::size_t>> live;
 
   private:
+    std::mutex mutex_;
     void *do_allocate(std::size_t bytes, std::size_t alignment) override
     {
+        const std::lock_guard guard(mutex_);
         auto memory = std::pmr::new_delete_resource()->allocate(bytes, alignment);
         live.emplace(memory, std::pair(bytes, alignment));
         ++allocations;
@@ -107,6 +40,7 @@ class CountingResource : public std::pmr::memory_resource
 
     void do_deallocate(void *memory, std::size_t bytes, std::size_t alignment) override
     {
+        const std::lock_guard guard(mutex_);
         auto found = live.find(memory);
         if (found == live.end())
         {
@@ -184,18 +118,18 @@ void channel_transfer()
 
 void pool_reuse()
 {
-    const auto initial_live = allocation_count::live.load();
-    const auto initial_allocations = allocation_count::allocations.load();
+    // Count at the PMR upstream boundary, including when the standard library lives in a DLL.
+    CountingResource upstream;
     {
         auto pool = std::make_shared<std::pmr::synchronized_pool_resource>(
-            std::pmr::pool_options{.largest_required_pool_block = 65536}, std::pmr::new_delete_resource());
+            std::pmr::pool_options{.largest_required_pool_block = 65536}, &upstream);
+        const auto initial_allocations = upstream.allocations;
         std::size_t warmed_allocations = 0;
-        std::barrier warmed(2, [&]() noexcept { warmed_allocations = allocation_count::allocations.load(); });
+        std::barrier warmed(2, [&]() noexcept { warmed_allocations = upstream.allocations; });
         auto transfer = [&] {
             constexpr std::array<std::size_t, 5> sizes{64, 512, 4096, 4137, 65536};
             std::vector<PooledBuffer> warm;
             warm.reserve(sizes.size() * 16);
-            const allocation_count::Scope counting;
             for (auto size : sizes)
                 for (int i = 0; i < 16; ++i)
                     warm.emplace_back(pool, size);
@@ -214,11 +148,11 @@ void pool_reuse()
         first.join();
         second.join();
         require_buffer(warmed_allocations > initial_allocations, "allocation instrumentation missed the pool");
-        require_buffer(allocation_count::allocations == warmed_allocations,
+        require_buffer(upstream.allocations == warmed_allocations,
                        "steady traffic kept allocating upstream after per-thread warmup");
         std::cout << "[PASS] 20000 standard-pool packets reused storage after per-thread warmup\n";
     }
-    require_buffer(allocation_count::live == initial_live, "pool retained storage after destruction");
+    require_buffer(upstream.valid_deallocations && upstream.live.empty(), "pool retained storage after destruction");
 }
 
 void logical_charge()
@@ -232,23 +166,22 @@ void logical_charge()
 
 void shared_resource_lifetime()
 {
-    const auto initial_live = allocation_count::live.load();
+    CountingResource upstream;
     std::weak_ptr<std::pmr::synchronized_pool_resource> weak;
     PooledBuffer payload;
     {
-        auto pool = std::make_shared<std::pmr::synchronized_pool_resource>();
+        auto pool = std::make_shared<std::pmr::synchronized_pool_resource>(&upstream);
         weak = pool;
-        const allocation_count::Scope counting;
         payload = PooledBuffer(pool, 1024);
         payload.bytes().front() = 42;
     }
-    require_buffer(!weak.expired(), "business delivery released its allocator too early");
+    require_buffer(!weak.expired() && !upstream.live.empty(), "business delivery released its allocator too early");
     std::thread writer([payload = std::move(payload)]() mutable {
         require_buffer(payload.bytes().front() == 42, "cross-executor delivery lost its payload");
         payload = {};
     });
     writer.join();
-    require_buffer(weak.expired() && allocation_count::live == initial_live,
+    require_buffer(weak.expired() && upstream.valid_deallocations && upstream.live.empty(),
                    "last business delivery did not release its shared allocator");
 }
 

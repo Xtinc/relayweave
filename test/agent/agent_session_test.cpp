@@ -28,20 +28,20 @@ struct AgentSessionTestAccess
         auto session = std::make_shared<AgentSession>(owner, 7, ServiceKey{"drain-test", RelayProtocol::Tcp},
                                                      std::string{}, std::chrono::steady_clock::now() + std::chrono::seconds(2));
         test_access::AgentSession_target(*session) = AgentServiceConfig{"drain-test", "127.0.0.1", target_port};
-        test_access::AgentSession_handle(*session, CtrlMessage(CtrlCommand::RelayOpened,
+        test_access::AgentSession_handle(*session, CtrlCommand::RelayOpened,
             njson{{"network_ports", test_node_address("127.0.0.1").to_params().at("network_ports")}, {"uuid", std::uint64_t{1}}, {"ticket", std::uint64_t{2}},
-                  {"flow_id", std::uint64_t{3}}, {"data_port", entry_port}}));
+                  {"flow_id", std::uint64_t{3}}, {"data_port", entry_port}});
         return session;
     }
 
     static void ready(AgentSession &session)
     {
-        test_access::AgentSession_handle(session, CtrlMessage(CtrlCommand::RelayReady, njson::object()));
+        test_access::AgentSession_handle(session, CtrlCommand::RelayReady, njson::object());
     }
 
     static void closed(AgentSession &session)
     {
-        test_access::AgentSession_handle(session, CtrlMessage(CtrlCommand::RelayClosed, njson{{"reason", "stream complete"}}));
+        test_access::AgentSession_handle(session, CtrlCommand::RelayClosed, njson{{"reason", "stream complete"}});
     }
 
     static void validate_close_messages(Forwarder &owner)
@@ -76,7 +76,7 @@ struct AgentSessionTestAccess
                     bool rejected = false;
                     try
                     {
-                        test_access::AgentSession_handle(*session, CtrlMessage(command, std::move(invalid)));
+                        test_access::AgentSession_handle(*session, command, std::move(invalid));
                     }
                     catch (const std::invalid_argument &)
                     {
@@ -87,7 +87,7 @@ struct AgentSessionTestAccess
                         throw std::runtime_error("Invalid terminal metadata changed the session or closed its socket");
                     }
 
-                    test_access::AgentSession_handle(*session, CtrlMessage(command, valid));
+                    test_access::AgentSession_handle(*session, command, valid);
                     if (!test_access::AgentSession_node_closed(*session))
                     {
                         throw std::runtime_error("Invalid metadata prevented a later valid terminal notification");
@@ -115,8 +115,8 @@ struct AgentSessionTestAccess
         bool rejected = false;
         try
         {
-            test_access::AgentSession_handle(*session, CtrlMessage(CtrlCommand::RelayOpened,
-                njson{{"network_ports", test_node_address("127.0.0.1").to_params().at("network_ports")}, {"uuid", 1U}, {"ticket", 2U}, {"data_port", 0U}}));
+            test_access::AgentSession_handle(*session, CtrlCommand::RelayOpened,
+                njson{{"network_ports", test_node_address("127.0.0.1").to_params().at("network_ports")}, {"uuid", 1U}, {"ticket", 2U}, {"data_port", 0U}});
         }
         catch (const std::invalid_argument &error)
         {
@@ -283,7 +283,8 @@ asio::awaitable<void> exercise(asio::io_context &control, asio::io_context &tran
     }
     const auto expected_reason = end == End::Cancel ? "test stop" : (end == End::CancelEmpty ? "relay cancelled" : "");
     AgentSessionTestAccess::verify(*session, expected_reason, end == End::Reset);
-    co_await owner->async_stop();
+    owner->stop();
+    co_await owner->close();
     co_await channel->async_disconnect();
     co_await peer->async_disconnect();
 }

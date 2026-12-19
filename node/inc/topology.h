@@ -44,8 +44,9 @@ class Topology
      * @brief Validate and apply a newer master membership list, updating probe targets.
      * @param params Master membership payload with authenticated source, epoch, version, master ID, and
      * member addresses.
+     * @return True when a new membership was applied, false for stale or duplicate versions.
      */
-    void update_members(const njson &params);
+    bool update_members(const njson &params);
     /**
      * @brief Validate and retain a member quality report on the master.
      * @param params Authenticated member report containing epoch, sequence, queue delays, availability, and

@@ -170,7 +170,7 @@ RelayAgent::RelayAgent(asio::io_context &control_io, asio::io_context &transfer_
                        AgentConfig config)
     : control_executor_(control_io.get_executor()), transfer_executor_(transfer_io.get_executor()),
       config_(std::move(config)), routing_(control_io, config_.routing_max_nodes, config_.network_label),
-      connection_(*this, control_executor_, ssl_context, config_),
+      connection_(control_executor_, ssl_context, config_),
       forwarder_(std::make_unique<Forwarder>(*this, transfer_executor_, ssl_context, config_)),
       control_(control_executor_, transfer_executor_, config_, connection_, routing_, *forwarder_)
 {
@@ -191,7 +191,7 @@ void RelayAgent::start()
     }
     forwarder_->start();
     state_ = State::Running;
-    connection_.start();
+    connection_.start(control_);
     control_.start();
 }
 
@@ -220,27 +220,12 @@ asio::awaitable<void> RelayAgent::stop_on_control_executor()
     control_.stop();
     routing_.stop();
     connection_.stop();
-    asio::post(transfer_executor_, [this] { forwarder_->invalidate_relays("agent stopping"); });
+    asio::post(transfer_executor_, [this] { forwarder_->stop(); });
 
     co_await control_.close();
     co_await routing_.close();
     co_await connection_.close();
-    co_await asio::co_spawn(transfer_executor_, forwarder_->async_stop(), asio::use_awaitable);
+    co_await asio::co_spawn(transfer_executor_, forwarder_->close(), asio::use_awaitable);
     state_ = State::Stopped;
     PROXY_INFO_PRINT("Agent stopped");
-}
-
-void RelayAgent::connection_ready(const NodeConnection &connection)
-{
-    control_.connection_ready(connection);
-}
-
-void RelayAgent::connection_closed()
-{
-    control_.connection_closed();
-}
-
-void RelayAgent::handle_control_message(const NodeConnection &connection, CtrlMessage message)
-{
-    control_.handle_control_message(connection, std::move(message));
 }

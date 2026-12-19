@@ -13,8 +13,8 @@ class AgentSession;
 /**
  * @brief Own local forwards, business sessions, UDP associations, and idle expiry on transfer_io.
  * @details Borrows RelayAgent through shutdown and owns its business RPK context. Owns all listeners and session
- * associations; AgentSession uses lifecycle notifications instead of modifying these containers.
- * async_stop() drains listeners, idle expiry, and business tasks before releasing the transfer work guard.
+ * associations. Task completion removes the session and its indices, including on exceptional exit.
+ * stop() cancels all work. close() drains tasks before releasing the transfer work guard.
  */
 class Forwarder
 {
@@ -58,11 +58,8 @@ class Forwarder
     asio::awaitable<RelaySelection> select_relay(ServiceKey service, std::string destination,
                                                  std::chrono::steady_clock::time_point deadline,
                                                  std::vector<std::string> path = {});
-    /**
-     * @brief Unregister a drained session and release its UDP association on transfer_io.
-     * @param relay Session retained by its run task through this notification.
-     */
-    void relay_finished(AgentSession &relay);
+    /** @brief Mark a fully attached session ready and release its UDP setup slot on transfer_io. */
+    void relay_ready(AgentSession &relay) noexcept;
     /**
      * @brief Send the cached first packet, then return Node datagrams through the local UDP listener.
      * @param relay Attached, ready consumer with an owned forward and a cached first packet.
@@ -79,7 +76,7 @@ class Forwarder
     static bool send_control(const ServerRoute &route, CtrlMessage message);
     /**
      * @brief Bind listeners and start owned tasks once, before the transfer worker runs.
-     * @throws std::exception On setup failure; call async_stop() to drain partial startup.
+     * @throws std::exception On setup failure; call stop() and await close() to drain partial startup.
      */
     void start();
     /**
@@ -93,33 +90,30 @@ class Forwarder
      * @param service Service name and transport to invalidate.
      * @param reason First cancellation cause retained by affected sessions.
      */
-    void clear_service(const ServiceKey &service, std::string reason = "service unavailable");
-    /**
-     * @brief Clear availability and cancel business sessions on transfer_io.
-     */
+    void clear_service(const ServiceKey &service, std::string reason = relay_reason::service_unavailable);
+    /** @brief Clear service availability and cancel all relays on primary disconnection. */
     void control_disconnected();
     /**
-     * @brief Cancel sessions whose endpoint left the cluster, on transfer_io.
+     * @brief Apply membership changes and cancel stale multi-hop openings on transfer_io.
+     * @param epoch Epoch of the accepted topology.
      * @param nodes Member IDs from the latest accepted topology snapshot.
      */
-    void retain_nodes(const std::unordered_set<std::string> &nodes);
+    void retain_nodes(const std::unordered_set<std::string> &nodes, std::uint64_t epoch);
     /**
      * @brief Match a business message or create its producer session on transfer_io.
      * @param route Primary control source and logical business Node.
-     * @param message Owned message, matched by source, protocol, request and/or UUID.
+     * @param message Owned message, routed by source Node and either Consumer request ID or endpoint UUID.
      * @pre AgentControl has validated that message parameters are an object before posting to transfer_io.
      */
     void relay_message(ServerRoute route, CtrlMessage message);
+    /** @brief Stop admission and cancel all listeners, idle expiry and sessions once on transfer_io. */
+    void stop();
     /**
-     * @brief Cancel all consumer sessions still establishing on transfer_io.
-     * @param reason First cancellation cause.
+     * @brief Drain all tasks and release the transfer work guard on transfer_io.
+     * @pre stop() has been submitted. Keep the owner and executors alive until close() returns.
+     * @return Completes after every owned task has exited.
      */
-    void invalidate_relays(std::string reason);
-    /**
-     * @brief Cancel listeners, idle expiry and sessions, and await every owned task on transfer_io.
-     * @return Completes after work guard release.
-     */
-    asio::awaitable<void> async_stop();
+    asio::awaitable<void> close();
 
   private:
     enum class State
@@ -150,8 +144,11 @@ class Forwarder
     asio::awaitable<void> receive_local_datagrams(DatagramForwardId forward_id);
     asio::awaitable<void> send_datagram(AgentSession &relay, std::span<const std::uint8_t> payload);
     asio::awaitable<void> expire_datagrams();
+    bool can_start_relay() const noexcept { return relays_.size() < relay_capacity; }
     void start_relay(std::shared_ptr<AgentSession> relay, std::vector<std::string> path = {});
-    void spawn_task(asio::awaitable<void> task, std::string_view context);
+    void index_endpoint(AgentSession &relay);
+    void relay_finished(AgentSession &relay);
+    void spawn_task(asio::awaitable<void> task, std::string_view context, std::shared_ptr<AgentSession> relay = {});
     void finish_if_stopped();
     std::uint64_t allocate_request_id();
 
@@ -169,6 +166,9 @@ class Forwarder
     std::vector<DatagramForward> datagram_forwards_;
     std::unordered_map<ServiceKey, std::string> service_nodes_;
     std::map<std::uint64_t, std::shared_ptr<AgentSession>> relays_;
+    // Keys borrow immutable selected Node names until relay_finished removes the corresponding entry.
+    std::multimap<std::pair<std::string_view, std::uint64_t>, AgentSession *> endpoints_;
+    std::size_t udp_opening_ = 0;
     std::uint64_t next_request_id_ = 1;
     AsyncEvent stopped_event_;
     std::size_t active_tasks_ = 0;

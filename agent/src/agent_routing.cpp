@@ -52,7 +52,8 @@ bool AgentRouting::request_pending(Clock::time_point now) const noexcept
     return pending_.request_id != 0 && now >= pending_.started && now - pending_.started < REQUEST_TIMEOUT;
 }
 
-bool AgentRouting::accept_snapshot(const nlohmann::json &snapshot, Clock::time_point now)
+bool AgentRouting::accept_snapshot(const nlohmann::json &snapshot, Clock::time_point now, SnapshotChanges *changes,
+                                   std::string_view primary)
 {
     // Validate identity before the exception boundary: unrelated data must not
     // terminate the active request, including a malformed request_id.
@@ -139,15 +140,38 @@ bool AgentRouting::accept_snapshot(const nlohmann::json &snapshot, Clock::time_p
             throw std::invalid_argument("Topology contains duplicate directed links");
         }
 
-        if (snapshot_.epoch != next.epoch || std::ranges::any_of(snapshot_.nodes, [&](const auto &node) {
-                const auto found = next.nodes.find(node.first);
-                return found == next.nodes.end() || found->second.address != node.second.address;
-            }))
+        bool removed = false;
+        bool address_changed = false;
+        for (const auto &[id, node] : snapshot_.nodes)
+        {
+            const auto found = next.nodes.find(id);
+            if (found == next.nodes.end())
+            {
+                removed = true;
+                break;
+            }
+            address_changed |= found->second.address != node.address;
+        }
+        // Prune stale discovery targets before merging addresses. A late location can be
+        // absent from both snapshots, even when the membership itself did not change.
+        const bool pruned = std::erase_if(required_targets_, [&](const auto &entry) {
+            return entry.first != primary && !next.nodes.contains(entry.first);
+        }) != 0;
+        const bool revalidate = removed || pruned || snapshot_.epoch != next.epoch;
+        const bool targets = removed || pruned || address_changed || snapshot_.nodes.size() != next.nodes.size();
+        if (revalidate || address_changed)
         {
             path_cache_.clear();
         }
         snapshot_ = std::move(next);
-        update_targets();
+        if (targets)
+        {
+            update_targets();
+        }
+        if (changes)
+        {
+            *changes = {targets, revalidate};
+        }
         pending_ = Pending{};
         return true;
     }
@@ -158,10 +182,22 @@ bool AgentRouting::accept_snapshot(const nlohmann::json &snapshot, Clock::time_p
     }
 }
 
+std::unordered_set<std::string> AgentRouting::members() const
+{
+    std::unordered_set<std::string> nodes;
+    nodes.reserve(snapshot_.nodes.size());
+    for (const auto &[id, node] : snapshot_.nodes)
+    {
+        nodes.insert(id);
+    }
+    return nodes;
+}
+
 void AgentRouting::invalidate_snapshot()
 {
     path_cache_.clear();
     snapshot_ = Snapshot{};
+    required_targets_.clear();
     pending_ = Pending{};
     update_targets();
 }
@@ -227,16 +263,20 @@ double AgentRouting::bandwidth_penalty(const std::string &node, Clock::time_poin
     return 10.0 * (1.0 / std::max(*found->second.available, 0.05) - 1.0);
 }
 
+static std::optional<double> access_cost(const LinkQuality::Assessment &assessment)
+{
+    const auto elapsed = assessment.last_success_age == ICMP::Duration::max()
+                             ? std::chrono::milliseconds::max()
+                             : std::chrono::duration_cast<std::chrono::milliseconds>(assessment.last_success_age);
+    return routing_cost(assessment.quality, elapsed);
+}
+
 std::vector<RouteGraph::Entry> AgentRouting::measured_entries() const
 {
     std::vector<RouteGraph::Entry> entries;
     for (const auto &metric : probes_.metrics())
     {
-        const auto age =
-            metric.assessment.last_success_age == ICMP::Duration::max()
-                ? std::chrono::milliseconds::max()
-                : std::chrono::duration_cast<std::chrono::milliseconds>(metric.assessment.last_success_age);
-        if (const auto cost = routing_cost(metric.assessment.quality, age); cost && !metric.node_id.empty())
+        if (const auto cost = access_cost(metric.assessment); cost && !metric.node_id.empty())
         {
             entries.push_back({metric.node_id, *cost});
         }
@@ -244,35 +284,25 @@ std::vector<RouteGraph::Entry> AgentRouting::measured_entries() const
     return entries;
 }
 
-std::vector<RouteGraph::Path> AgentRouting::candidate_paths(const std::string &destination, Clock::time_point now) const
+std::optional<RouteGraph::Path> AgentRouting::best_path(const std::string &destination, Clock::time_point now) const
 {
     auto entries = measured_entries();
     if (entries.empty())
-    {
-        return {};
-    }
-
-    const auto routes = graph(now);
-    std::vector<RouteGraph::Path> result;
+        return std::nullopt;
     for (auto &entry : entries)
-    {
         entry.access_cost += bandwidth_penalty(entry.node, now);
-        auto paths = routes.shortest_paths(std::span(&entry, 1), max_nodes_);
-        if (const auto path = paths.find(destination); path != paths.end())
-        {
-            result.push_back(std::move(path->second));
-        }
-    }
-    std::sort(result.begin(), result.end(), [](const auto &left, const auto &right) {
-        return left.cost != right.cost ? left.cost < right.cost : left.nodes < right.nodes;
-    });
-    return result;
+
+    auto paths = graph(now).shortest_paths(entries, max_nodes_);
+    const auto found = paths.find(destination);
+    if (found == paths.end())
+        return std::nullopt;
+    return std::move(found->second);
 }
 
 bool AgentRouting::path_available(const std::vector<std::string> &path, const std::string &destination,
-                                  Clock::time_point now) const
+                                  Clock::time_point now, bool configured) const
 {
-    if (path.size() > max_nodes_ || path.back() != destination)
+    if (now < snapshot_.created || path.size() > max_nodes_ || path.back() != destination)
     {
         return false;
     }
@@ -281,16 +311,18 @@ bool AgentRouting::path_available(const std::vector<std::string> &path, const st
     {
         return false;
     }
-    for (const auto &node : path)
+    // Automatic graph edges require a fresh source report. Configured paths also require the destination.
+    const auto reports = configured ? path.size() : path.size() - 1;
+    for (std::size_t i = 0; i < reports; ++i)
     {
-        const auto found = snapshot_.nodes.find(node);
+        const auto found = snapshot_.nodes.find(path[i]);
         if (found == snapshot_.nodes.end() || found->second.report_age >= SNAPSHOT_EXPIRY - elapsed)
         {
             return false;
         }
     }
-    const auto entries = measured_entries();
-    if (std::ranges::none_of(entries, [&](const auto &entry) { return entry.node == path.front(); }))
+    const auto ingress = probes_.assessment(path.front());
+    if (!ingress || !access_cost(*ingress))
     {
         return false;
     }
@@ -317,41 +349,35 @@ std::vector<std::string> AgentRouting::select_path(const ServiceKey &service, co
                                                    const std::vector<std::string> &configured_path)
 {
     const auto now = AgentRouting::Clock::now();
-    if (!configured_path.empty() && path_available(configured_path, destination, now))
+    if (!configured_path.empty() && path_available(configured_path, destination, now, true))
     {
         PROXY_DEBUG_PRINT("Route forced=true service=%s/%s -> %s", service.service.c_str(),
                           relay_protocol_name(service.protocol).data(), destination.c_str());
         return configured_path;
     }
-    if (const auto cached = path_cache_.get(destination, now))
+    if (const auto cached = path_cache_.get(destination, now);
+        cached && (cached->size() <= 1 || path_available(*cached, destination, now, false)))
     {
         return *cached;
     }
 
-    auto candidates = candidate_paths(destination, now);
-    // Keep one complete log record per path so journald preserves level and service context.
+    auto route = best_path(destination, now);
     if (proxy_is_debug_enabled())
     {
-        const auto count = candidates.size();
-        PROXY_DEBUG_PRINT("Routes service=%s/%s -> %s candidates=%zu max_nodes=%zu%s", service.service.c_str(),
-                          relay_protocol_name(service.protocol).data(), destination.c_str(), count, max_nodes_,
-                          count == 0 ? " cost=unavailable" : "");
-        for (std::size_t index = 0; index < std::min(count, MAX_LOGGED_CANDIDATES); ++index)
+        std::ostringstream path;
+        if (route)
         {
-            const auto &candidate = candidates[index];
-            std::ostringstream path;
-            path << "agent";
-            for (const auto &node : candidate.nodes)
-            {
+            path << "cost=" << route->cost << " agent";
+            for (const auto &node : route->nodes)
                 path << " -> " << node;
-            }
-            PROXY_DEBUG_PRINT("Route #%zu cost=%.3f service=%s/%s: %s%s", index + 1, candidate.cost,
-                              service.service.c_str(), relay_protocol_name(service.protocol).data(), path.str().c_str(),
-                              index == 0 ? " *" : "");
         }
+        else
+            path << "cost=unavailable";
+        PROXY_DEBUG_PRINT("Route service=%s/%s destination=%s %s", service.service.c_str(),
+                          relay_protocol_name(service.protocol).data(), destination.c_str(), path.str().c_str());
     }
 
-    auto best = candidates.empty() ? std::vector<std::string>{} : std::move(candidates.front().nodes);
+    auto best = route ? std::move(route->nodes) : std::vector<std::string>{};
     path_cache_.put(destination, best);
     return best;
 }

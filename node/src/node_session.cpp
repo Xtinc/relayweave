@@ -53,16 +53,6 @@ asio::cancellation_slot NodeSession::cancellation_slot() noexcept
     return cancellation_.slot();
 }
 
-bool NodeSession::handle_open(const AgentPeer &, const RelayRequest &)
-{
-    return false;
-}
-
-bool NodeSession::handle_peer(CtrlCommand, const PeerEvent &)
-{
-    return false;
-}
-
 void NodeSession::start_transfer(SessionTransfer::Setup setup)
 {
     stage_ = "bind";
@@ -97,19 +87,68 @@ void NodeSession::send_agent(const AgentPeer &route, CtrlMessage message) const
     }
 }
 
+bool NodeSession::can_replay(const RelayRequest &request, bool same_path) const
+{
+    if (!same_path || request.service != service_ || request.protocol != protocol_)
+    {
+        throw std::invalid_argument("relay request conflicts with existing request");
+    }
+    return !close_reason_ && progress_ >= Progress::AgentNotified;
+}
+
+void NodeSession::mark_ready()
+{
+    progress_ = Progress::Ready;
+    PROXY_INFO_PRINT("Relay [+] %s service=%s uuid=%llu", relay_protocol_name(protocol_).data(), service_.c_str(),
+                     static_cast<unsigned long long>(uuid()));
+    stage_ = "transfer";
+}
+
+void NodeSession::finish(std::exception_ptr failure)
+{
+    if (!close_reason_ && failure)
+    {
+        if (progress_ != Progress::Ready && Clock::now() >= deadline_)
+        {
+            close_reason_ = multi() ? "relay establishment timed out" : "relay setup timed out";
+        }
+        else
+        {
+            close_reason_ = exception_description(failure);
+        }
+        PROXY_ERROR_PRINT("Relay failed %s service=%s stage=%s reason=%s", relay_protocol_name(protocol_).data(),
+                          service_.c_str(), stage_.c_str(), close_reason_->c_str());
+    }
+    if (!close_reason_)
+    {
+        close_reason_ = relay_reason::stream_complete;
+    }
+    if (progress_ == Progress::Ready)
+    {
+        PROXY_INFO_PRINT("Relay [x] %s service=%s uuid=%llu reason=%s", relay_protocol_name(protocol_).data(),
+                         service_.c_str(), static_cast<unsigned long long>(uuid()), close_reason_->c_str());
+    }
+}
+
 asio::awaitable<void> SingleSession::run()
 {
+    std::exception_ptr failure;
     try
     {
         if (!close_reason_)
         {
             start_transfer({deadline_, std::move(traffic_), std::string(consumer_.peer())});
             endpoint_ = std::get<AttachPair>(co_await transfer_->installed());
+            node_.bind_endpoint(*this);
         }
         if (!close_reason_)
         {
             progress_ = Progress::AgentNotified;
-            notify_agents();
+            notify_consumer();
+            auto offer = endpoint_.producer.to_params(protocol_);
+            offer["service"] = service_;
+            offer["protocol"] = relay_protocol_name(protocol_);
+            send_agent(producer_, CtrlMessage(CtrlCommand::RelayOffer, std::move(offer)));
             stage_ = "prepare";
             co_await transfer_->prepared();
             co_await transfer_->activate();
@@ -121,39 +160,16 @@ asio::awaitable<void> SingleSession::run()
                 throw asio::system_error(asio::error::timed_out);
             }
             ready_agents();
-            progress_ = Progress::Ready;
-            PROXY_INFO_PRINT("Relay [+] %s service=%s uuid=%llu", relay_protocol_name(protocol_).data(),
-                             service_.c_str(), static_cast<unsigned long long>(uuid()));
-            stage_ = "transfer";
+            mark_ready();
             co_await transfer_->transfer();
-        }
-    }
-    catch (const std::exception &error)
-    {
-        if (!close_reason_)
-        {
-            close_reason_ =
-                progress_ != Progress::Ready && Clock::now() >= deadline_ ? "relay setup timed out" : error.what();
         }
     }
     catch (...)
     {
-        if (!close_reason_)
-        {
-            close_reason_ = progress_ != Progress::Ready && Clock::now() >= deadline_ ? "relay setup timed out"
-                                                                                      : "unknown exception";
-        }
+        failure = std::current_exception();
     }
     co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
-    if (!close_reason_)
-    {
-        close_reason_ = "stream complete";
-    }
-    if (progress_ == Progress::Ready)
-    {
-        PROXY_INFO_PRINT("Relay [x] %s service=%s uuid=%llu reason=%s", relay_protocol_name(protocol_).data(),
-                         service_.c_str(), static_cast<unsigned long long>(uuid()), close_reason_->c_str());
-    }
+    finish(failure);
     if (transfer_)
     {
         co_await transfer_->stop();
@@ -163,7 +179,7 @@ asio::awaitable<void> SingleSession::run()
 
 void SingleSession::control_disconnected(const AgentPeer &session)
 {
-    if (consumer_ == session || producer_ == session)
+    if (owns(session))
     {
         cancel("control", "control session disconnected");
     }
@@ -181,36 +197,31 @@ void SingleSession::invalidate(std::uint64_t, std::string reason)
     }
 }
 
-bool SingleSession::handle_cancel(CtrlCommand command, const AgentPeer &session, const CancelRequest &request)
+void SingleSession::replay_open(const RelayRequest &request) const
 {
-    if (close_reason_ || (consumer_ != session && producer_ != session))
+    if (can_replay(request, request.path.empty()))
     {
-        return false;
+        notify_consumer();
     }
-    const bool request_matches = request.request_id && request_id_ == *request.request_id && consumer_ == session;
-    if (!request_matches && !(request.uuid && uuid() == *request.uuid))
-    {
-        return false;
-    }
-    if (command == CtrlCommand::RelayReject && (progress_ == Progress::Ready || producer_ != session))
-    {
-        return true;
-    }
-    cancel("control", request.reason);
-    return true;
 }
 
-bool SingleSession::handle_attach(const AgentPeer &session, const RelayAttach &request)
+void SingleSession::handle_cancel(CtrlCommand command, const AgentPeer &session, std::string reason)
 {
-    if (close_reason_ || request.uuid != uuid() || (consumer_ != session && producer_ != session))
+    if (command == CtrlCommand::RelayReject ? producer_ != session || progress_ == Progress::Ready
+                                            : !owns(session))
     {
-        return false;
+        return;
     }
-    if ((request.role == RelayAttach::Producer ? producer_ : consumer_) == session)
+    cancel("control", std::move(reason));
+}
+
+void SingleSession::handle_attach(const AgentPeer &session, const RelayAttach &request)
+{
+    const bool producer = request.role == RelayAttach::Producer;
+    if (!close_reason_ && (producer ? producer_ : consumer_) == session)
     {
-        authorize_attach(request, request.role == RelayAttach::Producer ? endpoint_.producer : endpoint_.consumer);
+        authorize_attach(request, producer ? endpoint_.producer : endpoint_.consumer);
     }
-    return true;
 }
 
 std::optional<njson> SingleSession::status_report() const
@@ -227,25 +238,16 @@ std::optional<njson> SingleSession::status_report() const
                  {"producer_peer", std::string(producer_.peer())}};
 }
 
-void SingleSession::notify_agents() const
+void SingleSession::notify_consumer() const
 {
-    for (const auto producer : {false, true})
-    {
-        auto values = (producer ? endpoint_.producer : endpoint_.consumer).to_params(protocol_);
-        values["service"] = service_;
-        values["protocol"] = relay_protocol_name(protocol_);
-        if (!producer)
-        {
-            values["request_id"] = request_id_;
-        }
-        send_agent(producer ? producer_ : consumer_,
-                   CtrlMessage(producer ? CtrlCommand::RelayOffer : CtrlCommand::RelayOpened, std::move(values)));
-    }
+    auto values = endpoint_.consumer.to_params(protocol_);
+    values["request_id"] = request_id_;
+    send_agent(consumer_, CtrlMessage(CtrlCommand::RelayOpened, std::move(values)));
 }
 
 void SingleSession::ready_agents() const
 {
-    njson values{{"uuid", uuid()}, {"protocol", relay_protocol_name(protocol_)}};
+    njson values{{"uuid", uuid()}};
     send_agent(consumer_, CtrlMessage(CtrlCommand::RelayReady, values));
     if (producer_ != consumer_)
     {
@@ -259,23 +261,22 @@ void SingleSession::close_agents() const
     {
         return;
     }
-    njson values{{"request_id", request_id_},
-                 {"service", service_},
-                 {"protocol", relay_protocol_name(protocol_)},
-                 {"reason", *close_reason_}};
-    if (uuid())
+    if (progress_ != Progress::Ready && consumer_)
     {
-        values["uuid"] = uuid();
+        node_.send_relay_error(consumer_, request_id_, service_, protocol_, *close_reason_);
     }
-    if (producer_ && producer_ != consumer_ && uuid())
+    if (progress_ < Progress::AgentNotified)
     {
-        node_.send_relay(producer_, CtrlMessage(CtrlCommand::RelayClosed, values));
+        return;
     }
-    if (consumer_)
+    njson values{{"uuid", uuid()}, {"reason", *close_reason_}};
+    if (progress_ == Progress::Ready && consumer_)
     {
-        node_.send_relay(consumer_,
-                         CtrlMessage(progress_ == Progress::Ready ? CtrlCommand::RelayClosed : CtrlCommand::RelayError,
-                                     std::move(values)));
+        node_.send_relay(consumer_, CtrlMessage(CtrlCommand::RelayClosed, values));
+    }
+    if (producer_ && (progress_ != Progress::Ready || producer_ != consumer_))
+    {
+        node_.send_relay(producer_, CtrlMessage(CtrlCommand::RelayClosed, std::move(values)));
     }
 }
 
@@ -308,6 +309,7 @@ asio::awaitable<void> MultiSession::run()
                 {
                     throw std::runtime_error("route epoch changed or request cancelled");
                 }
+                node_.bind_flow(*this);
                 progress_ = Progress::PeerOpened;
                 send_peer(CtrlCommand::RelayPeerOpen, njson{{"service", service_},
                                                             {"protocol", relay_protocol_name(protocol_)},
@@ -325,24 +327,12 @@ asio::awaitable<void> MultiSession::run()
     {
         failure = std::current_exception();
     }
-    if (failure && !close_reason_)
-    {
-        close_reason_ = progress_ != Progress::Ready && Clock::now() >= deadline_ ? "relay establishment timed out"
-                                                                                  : exception_description(failure);
-        PROXY_ERROR_PRINT("Relay failed %s service=%s stage=%s reason=%s", relay_protocol_name(protocol_).data(),
-                          service_.c_str(), stage_.c_str(), close_reason_->c_str());
-    }
     co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
-    if (!close_reason_)
-    {
-        close_reason_ = "stream complete";
-    }
-    if (progress_ == Progress::Ready)
-    {
-        PROXY_INFO_PRINT("Relay [x] %s service=%s uuid=%llu reason=%s", relay_protocol_name(protocol_).data(),
-                         service_.c_str(), static_cast<unsigned long long>(uuid()), close_reason_->c_str());
-    }
+    finish(failure);
     close_agents();
+    // The Consumer can reuse its request ID as soon as it receives the terminal reply.
+    // The endpoint, Flow and capacity remain owned until their tasks finish draining.
+    node_.release_request(*this);
     if (progress_ >= Progress::PeerOpened && !from_peer_)
     {
         send_peer(CtrlCommand::RelayPeerClose, njson{{"stage", stage_}, {"reason", *close_reason_}});
@@ -375,6 +365,7 @@ asio::awaitable<void> MultiSession::establish_and_transfer()
         start_transfer(std::move(setup));
     }
     endpoint_ = std::get<AttachInfo>(co_await transfer_->installed());
+    node_.bind_endpoint(*this);
     if (close_reason_)
     {
         co_return;
@@ -418,10 +409,7 @@ asio::awaitable<void> MultiSession::establish_and_transfer()
         send_peer(CtrlCommand::RelayPeerReady, njson::object());
     }
     ready_agents();
-    progress_ = Progress::Ready;
-    PROXY_INFO_PRINT("Relay [+] %s service=%s uuid=%llu", relay_protocol_name(protocol_).data(), service_.c_str(),
-                     static_cast<unsigned long long>(uuid()));
-    stage_ = "transfer";
+    mark_ready();
     co_await transfer_->transfer();
     send_peer(CtrlCommand::RelayPeerFinished, njson::object());
     changed_.expires_after(node_.config_.channel.disconnect_timeout);
@@ -462,68 +450,36 @@ void MultiSession::invalidate(std::uint64_t epoch, std::string reason)
     }
 }
 
-bool MultiSession::handle_open(const AgentPeer &session, const RelayRequest &request)
+void MultiSession::replay_open(const RelayRequest &request) const
 {
-    if (close_reason_ || agent_ != session || !ingress_)
-    {
-        return false;
-    }
-    if (request_id_ != request.request_id && !(request.uuid && uuid() == *request.uuid))
-    {
-        return false;
-    }
-    if (request.path != path_ || request.epoch != epoch_ || request.service != service_ || request.protocol != protocol_)
-    {
-        throw std::invalid_argument("relay request conflicts with existing request");
-    }
-    if (progress_ >= Progress::AgentNotified)
+    if (can_replay(request, request.path == path_ && request.epoch == epoch_))
     {
         notify_agents();
     }
-    return true;
 }
 
-bool MultiSession::handle_cancel(CtrlCommand command, const AgentPeer &session, const CancelRequest &request)
+void MultiSession::handle_cancel(CtrlCommand command, const AgentPeer &session, std::string reason)
 {
-    if (close_reason_ || agent_ != session)
+    if (agent_ != session || (command == CtrlCommand::RelayReject && (ingress_ || progress_ == Progress::Ready)))
     {
-        return false;
+        return;
     }
-    const bool request_matches = request.request_id && request_id_ == *request.request_id && ingress_;
-    if (!request_matches && !(request.uuid && uuid() == *request.uuid))
-    {
-        return false;
-    }
-    if (command == CtrlCommand::RelayReject && (progress_ == Progress::Ready || ingress_))
-    {
-        return true;
-    }
-    cancel(progress_ == Progress::Ready ? "transfer" : "prepare", request.reason);
-    return true;
+    cancel(progress_ == Progress::Ready ? "transfer" : "prepare", std::move(reason));
 }
 
-bool MultiSession::handle_attach(const AgentPeer &session, const RelayAttach &request)
+void MultiSession::handle_attach(const AgentPeer &session, const RelayAttach &request)
 {
-    if (close_reason_ || request.uuid != uuid() || agent_ != session)
-    {
-        return false;
-    }
-    if (request.role == (ingress_ ? RelayAttach::Consumer : RelayAttach::Producer))
+    if (!close_reason_ && agent_ == session && request.role == (ingress_ ? RelayAttach::Consumer : RelayAttach::Producer))
     {
         authorize_attach(request, endpoint_);
     }
-    return true;
 }
 
-bool MultiSession::handle_peer(CtrlCommand command, const PeerEvent &event)
+void MultiSession::handle_peer(CtrlCommand command, const PeerEvent &event)
 {
-    if (event.epoch != epoch_ || event.flow_id != flow_id_ || event.source != peer_)
+    if (close_reason_ || event.source != peer_)
     {
-        return false;
-    }
-    if (close_reason_)
-    {
-        return true;
+        return;
     }
     if (((command == CtrlCommand::RelayPeerAttached && ingress_) ||
          (command == CtrlCommand::RelayPeerReady && !ingress_)) &&
@@ -539,14 +495,13 @@ bool MultiSession::handle_peer(CtrlCommand command, const PeerEvent &event)
     {
         from_peer_ = true;
         cancel(event.stage, event.reason);
-        return true;
+        return;
     }
     else
     {
-        return true;
+        return;
     }
     changed_.cancel();
-    return true;
 }
 
 std::optional<njson> MultiSession::status_report() const
@@ -572,23 +527,23 @@ std::optional<njson> MultiSession::status_report() const
 void MultiSession::notify_agents() const
 {
     auto values = endpoint_.to_params(protocol_);
-    values["service"] = service_;
-    values["protocol"] = relay_protocol_name(protocol_);
     values["epoch"] = epoch_;
     values["flow_id"] = flow_id_;
     if (ingress_)
     {
         values["request_id"] = request_id_;
     }
+    else
+    {
+        values["service"] = service_;
+        values["protocol"] = relay_protocol_name(protocol_);
+    }
     send_agent(agent_, CtrlMessage(ingress_ ? CtrlCommand::RelayOpened : CtrlCommand::RelayOffer, std::move(values)));
 }
 
 void MultiSession::ready_agents() const
 {
-    send_agent(agent_, CtrlMessage(CtrlCommand::RelayReady, njson{{"uuid", uuid()},
-                                                                  {"protocol", relay_protocol_name(protocol_)},
-                                                                  {"epoch", epoch_},
-                                                                  {"flow_id", flow_id_}}));
+    send_agent(agent_, CtrlMessage(CtrlCommand::RelayReady, njson{{"uuid", uuid()}}));
 }
 
 void MultiSession::close_agents() const
@@ -597,24 +552,13 @@ void MultiSession::close_agents() const
     {
         return;
     }
-    auto values = endpoint_.uuid ? endpoint_.to_params(protocol_) : njson::object();
-    values["service"] = service_;
-    values["protocol"] = relay_protocol_name(protocol_);
-    values["epoch"] = epoch_;
-    values["stage"] = stage_;
-    values["reason"] = *close_reason_;
-    if (flow_id_)
+    if (ingress_ && progress_ != Progress::Ready)
     {
-        values["flow_id"] = flow_id_;
+        node_.send_relay_error(agent_, request_id_, service_, protocol_, *close_reason_, stage_, path_.back());
+        return;
     }
-    if (ingress_)
-    {
-        values["request_id"] = request_id_;
-        values["path"] = path_;
-    }
-    node_.send_relay(agent_, CtrlMessage(ingress_ && progress_ != Progress::Ready ? CtrlCommand::RelayError
-                                                                                  : CtrlCommand::RelayClosed,
-                                         std::move(values)));
+    node_.send_relay(agent_, CtrlMessage(CtrlCommand::RelayClosed,
+                                        njson{{"uuid", uuid()}, {"stage", stage_}, {"reason", *close_reason_}}));
 }
 
 void MultiSession::send_peer(CtrlCommand command, njson params) const

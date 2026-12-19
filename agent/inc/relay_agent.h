@@ -94,14 +94,6 @@ class RelayAgent
                                                  std::vector<std::string> path = {});
 
   private:
-    friend class NodeConnection;
-    /** @brief Dispatch primary identification to the control component on control_io. */
-    void connection_ready(const NodeConnection &connection);
-    /** @brief Dispatch a primary disconnect while all peer modules remain alive. */
-    void connection_closed();
-    /** @brief Deliver authenticated connection messages to the control component on control_io. */
-    void handle_control_message(const NodeConnection &connection, CtrlMessage message);
-
     enum class State
     {
         Created,

@@ -89,25 +89,13 @@ void AgentSession::close_io()
         data);
 }
 
-void AgentSession::handle(const CtrlMessage &message)
+void AgentSession::handle(CtrlCommand command, const njson &p)
 {
     if (node_closed)
     {
         return;
     }
 
-    const auto &p = config::message_params(message);
-    if (p.contains("epoch") && p.at("epoch") != selection.epoch)
-    {
-        return;
-    }
-
-    if (endpoint.has_value() && p.contains("flow_id") && (!endpoint->flow_id || p.at("flow_id") != *endpoint->flow_id))
-    {
-        return;
-    }
-
-    const auto command = message.type();
     if (!reason.empty())
     {
         // Local cancellation still accepts the Node's terminal acknowledgement.
@@ -117,6 +105,10 @@ void AgentSession::handle(const CtrlMessage &message)
 
     if (command == CtrlCommand::RelayOpened && !endpoint)
     {
+        if (selection.path.size() > 1 && config::require_unsigned(p, "epoch", true) != selection.epoch)
+        {
+            throw std::invalid_argument("relay opened in a different topology epoch");
+        }
         endpoint = RelayEndpoint::from_params(p, service.protocol, owner.session_options().network_label);
         changed.cancel();
     }
@@ -129,7 +121,7 @@ void AgentSession::handle(const CtrlMessage &message)
     {
         auto cause = config::optional_string(p, "reason", "relay closed");
         const bool completed = command == CtrlCommand::RelayClosed && tunnel_ready() &&
-                               service.protocol != RelayProtocol::Udp && cause == "stream complete";
+                               service.protocol != RelayProtocol::Udp && cause == relay_reason::stream_complete;
         if (p.contains("stage"))
         {
             cause = config::optional_string(p, "stage", "control") + ": " + cause;
@@ -155,8 +147,6 @@ void AgentSession::handle(const CtrlMessage &message)
 
 asio::awaitable<void> AgentSession::run(std::vector<std::string> configured_path)
 {
-    // relay_finished() removes the owner's references before this coroutine returns.
-    auto keep_alive = shared_from_this();
     bool submitted = false;
     std::string stage = "select entry";
     try
@@ -216,7 +206,7 @@ asio::awaitable<void> AgentSession::run(std::vector<std::string> configured_path
         {
             throw std::runtime_error("relay establishment timed out");
         }
-        phase = Phase::Ready;
+        owner.relay_ready(*this);
         PROXY_INFO_PRINT("Relay [+] %s %s service=%s uuid=%llu", relay_protocol_name(service.protocol).data(),
                          producer() ? "producer" : "consumer", service.service.c_str(),
                          static_cast<unsigned long long>(endpoint->uuid));
@@ -261,11 +251,7 @@ asio::awaitable<void> AgentSession::run(std::vector<std::string> configured_path
     const auto uuid = endpoint ? endpoint->uuid : 0;
     if (!reason.empty() && !node_closed && (submitted || producer()))
     {
-        njson values{{"request_id", request}, {"reason", reason}};
-        if (uuid)
-        {
-            values["uuid"] = uuid;
-        }
+        njson values{{uuid ? "uuid" : "request_id", uuid ? uuid : request}, {"reason", reason}};
         owner.send_control(selection.server, CtrlMessage(producer() && !tunnel_ready() ? CtrlCommand::RelayReject
                                                                                        : CtrlCommand::RelayCancel,
                                                          std::move(values)));
@@ -274,12 +260,11 @@ asio::awaitable<void> AgentSession::run(std::vector<std::string> configured_path
     {
         PROXY_INFO_PRINT("Relay [x] %s %s service=%s uuid=%llu reason=%s", relay_protocol_name(service.protocol).data(),
                          producer() ? "producer" : "consumer", service.service.c_str(),
-                         static_cast<unsigned long long>(uuid), reason.empty() ? "stream complete" : reason.c_str());
+                         static_cast<unsigned long long>(uuid), reason.empty() ? relay_reason::stream_complete : reason.c_str());
     }
 
     if (reason.empty())
         close_io(); // cancel()/fail() already closed I/O on aborted sessions.
-    owner.relay_finished(*this);
 }
 
 asio::awaitable<void> AgentSession::attach()
@@ -336,8 +321,10 @@ asio::awaitable<void> AgentSession::attach()
         {
             co_await connect_target();
         }
+        // StreamPipeline listens on IPv4. An IPv6 attempt can consume the entire attach deadline.
         auto endpoints = co_await sockets.resolver.async_resolve(
-            host, std::to_string(port), asio::cancel_after(remaining(options.connect_timeout), asio::use_awaitable));
+            asio::ip::tcp::v4(), host, std::to_string(port),
+            asio::cancel_after(remaining(options.connect_timeout), asio::use_awaitable));
         co_await asio::async_connect(sockets.transfer, endpoints,
                                      asio::cancel_after(remaining(options.connect_timeout), asio::use_awaitable));
         attachment.connection_id.emplace();

@@ -5,6 +5,14 @@
 #include <initializer_list>
 #include <utility>
 
+// Some Windows hosts drop UDP packets sourced from secondary loopback IPs.
+// An ephemeral port still supplies a distinct client endpoint on these hosts.
+#ifdef _WIN32
+inline constexpr char alternate_udp_client[] = "127.0.0.1";
+#else
+inline constexpr char alternate_udp_client[] = "127.0.0.2";
+#endif
+
 inline NodeAddress test_node_address(std::initializer_list<NodeAddress::Entry> entries)
 {
     auto ports = njson::array();

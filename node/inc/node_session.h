@@ -5,11 +5,13 @@
 #include <array>
 #include <asio/steady_timer.hpp>
 #include <exception>
+#include <list>
 #include <memory>
 #include <optional>
 #include <vector>
 
 class RelayNode;
+class MultiSession;
 
 /**
  * @brief Own one data task on the borrowed transport's fixed executor.
@@ -139,6 +141,8 @@ class SessionTransfer : public std::enable_shared_from_this<SessionTransfer>
  */
 class NodeSession
 {
+    friend class RelayNode;
+
   public:
     /** @brief Destroy an unstarted session or a session whose run() has completed. */
     virtual ~NodeSession() = default;
@@ -169,48 +173,21 @@ class NodeSession
      * @param reason Optional cluster failure text; empty requests epoch and membership validation.
      */
     virtual void invalidate(std::uint64_t epoch, std::string reason) = 0;
+    /** @brief Replay the Consumer response for a matching request index entry on control_io. */
+    virtual void replay_open(const RelayRequest &request) const = 0;
+    /** @brief Apply role and phase rules after a single index lookup on control_io. */
+    virtual void handle_cancel(CtrlCommand command, const AgentPeer &session, std::string reason) = 0;
     /**
-     * @brief Match a parsed Agent open retry on control_io; Single sessions do not consume retries.
-     * @param session Authenticated identity of the original Agent control session.
-     * @param request Parsed open fields, including the original request ID and optional nonzero endpoint UUID.
-     * @return True if consumed; false for an unrelated identity, closing session or unsupported mode.
-     * @throws std::invalid_argument If a matching retry conflicts with the established request.
+     * @brief Validate an attachment selected by RelayNode's endpoint index on control_io.
+     * @param session Authenticated Agent control identity.
+     * @param request Parsed attachment with a validated role and matching UUID.
      */
-    virtual bool handle_open(const AgentPeer &session, const RelayRequest &request);
-    /**
-     * @brief Match and consume a parsed Agent cancellation or rejection on control_io.
-     * @param command RelayCancel or RelayReject; the concrete session applies role and phase rules.
-     * @param session Authenticated identity of the original Agent control session.
-     * @param request Parsed optional identities and reason, with a nonzero UUID when present.
-     * @return True if consumed, including ignored rejections; false if unrelated or closing.
-     */
-    virtual bool handle_cancel(CtrlCommand command, const AgentPeer &session, const CancelRequest &request) = 0;
-    /**
-     * @brief Match an Agent attachment and validate its authorization on control_io.
-     * @param session Authenticated identity of the original Agent control session.
-     * @param request Attachment parsed by RelayAttach::from_msg(), with a valid role and nonzero UUID.
-     * @return True if the identity and UUID belong to this open session, even if authorization is ignored;
-     * false if unmatched or closing. A consumed request does not confirm successful binding.
-     */
-    virtual bool handle_attach(const AgentPeer &session, const RelayAttach &request) = 0;
-    /**
-     * @brief Match and consume a peer-node relay notification on control_io.
-     * @param command RelayPeer notification to process.
-     * @param event Parsed epoch, flow ID, authenticated source and any close diagnostics.
-     * @return True for a consumed peer identity, including repeats while closing; false for a mismatch
-     * or a single-node session.
-     */
-    virtual bool handle_peer(CtrlCommand command, const PeerEvent &event);
+    virtual void handle_attach(const AgentPeer &session, const RelayAttach &request) = 0;
     /**
      * @brief Build a status entry for an active ready session on control_io.
      * @return Session JSON, or no value before Ready, while closing or after a local Agent route expires.
      */
     virtual std::optional<njson> status_report() const = 0;
-    /**
-     * @brief Identify the session's fixed relay mode on control_io.
-     * @return True for a multi-node session; false for a single-node session.
-     */
-    virtual bool is_multi() const noexcept = 0;
     /**
      * @brief Read the configured business protocol on control_io.
      * @return Tcp, Tls or Udp; TCP and TLS share the stream transport.
@@ -256,6 +233,18 @@ class NodeSession
      */
     void send_agent(const AgentPeer &route, CtrlMessage message) const;
 
+    /** @brief Validate a retry before replaying an already published endpoint. */
+    bool can_replay(const RelayRequest &request, bool same_path) const;
+    /** @brief Record activation and start the paired lifetime log on control_io. */
+    void mark_ready();
+    /** @brief Borrow the multi-hop endpoint for Flow indexing, if applicable. */
+    virtual MultiSession *multi() noexcept
+    {
+        return nullptr;
+    }
+    /** @brief Preserve the first close cause and finish the lifetime log before mode-specific cleanup. */
+    void finish(std::exception_ptr failure);
+
     RelayNode &node_;
     RelayProtocol protocol_;
     std::string service_;
@@ -268,6 +257,8 @@ class NodeSession
     std::optional<std::string> close_reason_;
 
   private:
+    virtual const AgentPeer *consumer() const noexcept = 0;
+    virtual std::uint64_t uuid() const noexcept = 0;
     asio::cancellation_signal cancellation_;
 };
 
@@ -295,24 +286,26 @@ class SingleSession final : public NodeSession
     void control_disconnected(const AgentPeer &session) override;
     /** @copydoc NodeSession::invalidate */
     void invalidate(std::uint64_t epoch, std::string reason) override;
+    /** @copydoc NodeSession::replay_open */
+    void replay_open(const RelayRequest &request) const override;
     /** @copydoc NodeSession::handle_cancel */
-    bool handle_cancel(CtrlCommand command, const AgentPeer &session, const CancelRequest &request) override;
+    void handle_cancel(CtrlCommand command, const AgentPeer &session, std::string reason) override;
     /** @copydoc NodeSession::handle_attach */
-    bool handle_attach(const AgentPeer &session, const RelayAttach &request) override;
+    void handle_attach(const AgentPeer &session, const RelayAttach &request) override;
     /** @copydoc NodeSession::status_report */
     std::optional<njson> status_report() const override;
-    /** @copydoc NodeSession::is_multi */
-    bool is_multi() const noexcept override
-    {
-        return false;
-    }
 
   private:
-    std::uint64_t uuid() const noexcept
+    bool owns(const AgentPeer &session) const noexcept { return consumer_ == session || producer_ == session; }
+    const AgentPeer *consumer() const noexcept override
+    {
+        return &consumer_;
+    }
+    std::uint64_t uuid() const noexcept override
     {
         return endpoint_.consumer.uuid;
     }
-    void notify_agents() const;
+    void notify_consumer() const;
     void ready_agents() const;
     void close_agents() const;
 
@@ -346,26 +339,38 @@ class MultiSession final : public NodeSession
     void control_disconnected(const AgentPeer &session) override;
     /** @copydoc NodeSession::invalidate */
     void invalidate(std::uint64_t epoch, std::string reason) override;
-    /** @copydoc NodeSession::handle_open */
-    bool handle_open(const AgentPeer &session, const RelayRequest &request) override;
+    /** @copydoc NodeSession::replay_open */
+    void replay_open(const RelayRequest &request) const override;
     /** @copydoc NodeSession::handle_cancel */
-    bool handle_cancel(CtrlCommand command, const AgentPeer &session, const CancelRequest &request) override;
+    void handle_cancel(CtrlCommand command, const AgentPeer &session, std::string reason) override;
     /** @copydoc NodeSession::handle_attach */
-    bool handle_attach(const AgentPeer &session, const RelayAttach &request) override;
-    /** @copydoc NodeSession::handle_peer */
-    bool handle_peer(CtrlCommand command, const PeerEvent &event) override;
+    void handle_attach(const AgentPeer &session, const RelayAttach &request) override;
+    /**
+     * @brief Consume a notification selected by the Flow index on control_io.
+     * @param command RelayPeer notification.
+     * @param event Matching epoch and Flow ID with the authenticated source and diagnostics.
+     */
+    void handle_peer(CtrlCommand command, const PeerEvent &event);
+    /** @brief Read the current Flow identity on control_io. A zero ID means no Flow is installed. */
+    std::pair<std::uint64_t, std::uint64_t> flow_key() const noexcept
+    {
+        return {epoch_, flow_id_};
+    }
     /** @copydoc NodeSession::status_report */
     std::optional<njson> status_report() const override;
-    /** @copydoc NodeSession::is_multi */
-    bool is_multi() const noexcept override
-    {
-        return true;
-    }
 
   private:
+    MultiSession *multi() noexcept override
+    {
+        return this;
+    }
     asio::awaitable<void> establish_and_transfer();
     asio::awaitable<void> watch_flow();
-    std::uint64_t uuid() const noexcept
+    const AgentPeer *consumer() const noexcept override
+    {
+        return ingress_ ? &agent_ : nullptr;
+    }
+    std::uint64_t uuid() const noexcept override
     {
         return endpoint_.uuid;
     }
@@ -388,6 +393,6 @@ class MultiSession final : public NodeSession
     AttachInfo endpoint_;
 };
 
-using NodeSessionList = std::vector<std::unique_ptr<NodeSession>>;
+using NodeSessionList = std::list<std::unique_ptr<NodeSession>>;
 
 #endif

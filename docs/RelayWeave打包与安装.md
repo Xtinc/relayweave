@@ -317,6 +317,7 @@ Node 升级时先停止服务、安装新包、迁移配置，再使用部署工
 
 | 变更 | 协调升级范围 | 迁移与检查 |
 |---|---|---|
+| 会话分派和服务注册 | Master、全部 Slave 和 Agent | 同步更新。取消只携带请求号或 UUID 之一，拒绝只携带 UUID。建立错误按请求号返回，端点通知按节点和 UUID 识别。Agent 注册重试依赖 `service.error.code`。断开主控会关闭关联业务，重连后重新注册并建立新业务。 |
 | 删除节点定位命令与 `service.located.port` | 使用这些旧字段的 Agent 与 Node | 旧 Agent 若强制读取 port，不能继续配套使用；没有旧命令兼容分支。 |
 | Flow 事务精简 | Master 与全部 Slave | Prepare 传完整授权，后续只传事务身份及诊断；须同步升级，不能以 Agent 仍可连接作为集群兼容证明。 |
 | 端到端 TLS 与控制绑定 | 全部 Node 与 Agent | 删除 Node 的 `tls` 段，统一使用 `tcp` 端口、容量和限速；流式接入改为读取 32 字节编号后经控制 mTLS 提交 attach。旧数据 TLS、数据 socket 票据和 `tls_framing` 协商均已移除，无明文回退。 |

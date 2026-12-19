@@ -29,17 +29,25 @@ class RegistryMgr
     /** @brief Return a live service owner, transport, and shared traffic record for lookup. */
     struct Service
     {
-        ControlSessionPtr session;
+        SessionId id;
+        std::string accessor;
         RelayProtocol protocol;
         SRVTrafficPtr traffic;
     };
 
+    /** @brief Provide a stable wire code and a human-readable registration diagnostic. */
+    struct Diagnostic
+    {
+        std::string_view code;
+        std::string_view reason;
+    };
+
     /**
-     * @brief Translate a registration result into a stable diagnostic string.
-     * @param result Registration outcome to translate to a diagnostic string.
-     * @return Diagnostic text describing the supplied registration result.
+     * @brief Describe a service registration result.
+     * @param result Admission decision for the current request.
+     * @return Static wire code and diagnostic text for the decision.
      */
-    static std::string_view result2string(Result result);
+    static Diagnostic describe(Result result);
 
     /**
      * @brief Set independent limits for sessions, all services, and services per session.

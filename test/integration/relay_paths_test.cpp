@@ -48,33 +48,42 @@ struct RelayAgentTestAccess
     {
         return test_access::RelayAgent_connection_(agent);
     }
-    static asio::awaitable<void> select_cached_path(RelayAgent &agent, ServiceKey service, std::uint64_t epoch,
-                                                    std::vector<std::string> path)
+    static asio::awaitable<void> select_cached_path(RelayAgent &agent, asio::io_context &io, ServiceKey service,
+                                                    std::uint64_t epoch, std::vector<std::string> path)
     {
         for (unsigned attempt = 0; attempt < 200; ++attempt)
         {
             const auto &locations = test_access::AgentControl_service_locations_(control(agent));
             const auto destination = locations.find(service);
-            if (routing(agent).epoch() == epoch && destination != locations.end() && !destination->second.node.empty())
+            if (routing(agent).epoch() == epoch && destination != locations.end() && destination->second.node == path.back())
             {
-                test_access::AgentRouting_path_cache_(routing(agent)).put(path.back(), path, AgentRouting::Clock::now());
-                if (routing(agent).select_path(service, destination->second.node) != path)
+                auto &route = routing(agent);
+                auto &snapshot = test_access::AgentRouting_snapshot_(route);
+                const auto now = AgentRouting::Clock::now();
+                snapshot.created = now;
+                snapshot.links.clear();
+                for (auto &[id, node] : snapshot.nodes)
                 {
-                    asio::steady_timer timer(co_await asio::this_coro::executor, std::chrono::milliseconds(20));
-                    co_await timer.async_wait(asio::use_awaitable);
-                    continue;
+                    node.report_age = std::chrono::milliseconds(0);
                 }
-                // Invalidate prior selections before installing the requested test path.
+                for (std::size_t index = 1; index < path.size(); ++index)
+                {
+                    snapshot.links.push_back({path[index - 1], path[index], {1.0, 1.0, true}, std::chrono::milliseconds(0)});
+                }
+                const std::vector<RouteGraph::Entry> entries{{path.front(), 1.0}};
+                test_routing::set_measurements(route, io, entries);
+                test_access::AgentRouting_path_cache_(route).put(path.back(), path, now);
+                if (route.select_path(service, destination->second.node) != path)
+                {
+                    throw std::runtime_error("Valid measured path missed the automatic cache");
+                }
+                // Sync service availability on transfer_io before the application connects.
                 co_await asio::co_spawn(test_access::RelayAgent_transfer_executor_(agent),
-                    [forwarder = test_access::RelayAgent_forwarder_(agent).get(), service]() -> asio::awaitable<void> {
-                        forwarder->clear_service(service);
+                    [forwarder = test_access::RelayAgent_forwarder_(agent).get(), service, node = path.back()]()
+                        -> asio::awaitable<void> {
+                        forwarder->set_service(service, node);
                         co_return;
                     }, asio::use_awaitable);
-                test_access::AgentRouting_path_cache_(routing(agent)).put(path.back(), path, AgentRouting::Clock::now());
-                // Refresh availability without connecting to the service Node.
-                asio::post(test_access::RelayAgent_transfer_executor_(agent), [forwarder = test_access::RelayAgent_forwarder_(agent).get(), service, node = destination->second.node] {
-                    forwarder->set_service(service, node);
-                });
                 co_return;
             }
             asio::steady_timer timer(co_await asio::this_coro::executor, std::chrono::milliseconds(20));
@@ -85,22 +94,8 @@ struct RelayAgentTestAccess
     static asio::awaitable<void> select_configured_path(RelayAgent &agent, asio::io_context &io, ServiceKey service,
                                                          std::uint64_t epoch, std::vector<std::string> path)
     {
-        co_await select_cached_path(agent, service, epoch, path);
+        co_await select_cached_path(agent, io, service, epoch, path);
         auto &route = routing(agent);
-        auto &snapshot = test_access::AgentRouting_snapshot_(route);
-        const auto now = AgentRouting::Clock::now();
-        snapshot.created = now;
-        snapshot.links.clear();
-        for (auto &[id, node] : snapshot.nodes)
-        {
-            node.report_age = std::chrono::milliseconds(0);
-        }
-        for (std::size_t index = 1; index < path.size(); ++index)
-        {
-            snapshot.links.push_back({path[index - 1], path[index], {1.0, 1.0, true}, std::chrono::milliseconds(0)});
-        }
-        const std::vector<RouteGraph::Entry> entries{{path.front(), 1.0}};
-        test_routing::candidates(route, io, path.back(), now, entries);
         test_access::AgentRouting_path_cache_(route).put(path.back(), {path.back()});
         if (route.select_path(service, path.back(), path) != path)
         {
@@ -108,10 +103,10 @@ struct RelayAgentTestAccess
         }
     }
 
-    static asio::awaitable<void> verify_primary_routing(RelayAgent &agent, std::uint64_t epoch)
+    static asio::awaitable<void> verify_primary_routing(RelayAgent &agent, asio::io_context &io, std::uint64_t epoch)
     {
         const ServiceKey service{"auto-tcp", RelayProtocol::Tcp};
-        co_await select_cached_path(agent, service, epoch, {"a", "b", "master"});
+        co_await select_cached_path(agent, io, service, epoch, {"a", "b", "master"});
         const auto &primary = connection(agent);
         if (!primary.ready()) throw std::runtime_error("Primary is not ready");
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -290,7 +285,7 @@ asio::awaitable<void> cancel_during_stream_limit(const std::shared_ptr<TLSChanne
         asio::cancel_after(50ms, use_nothrow_awaitable));
     require(waiting == asio::error::operation_aborted && bytes == 0, "Second burst did not wait for rate limit");
     consumer->send(CtrlMessage(CtrlCommand::RelayCancel,
-        njson{{"request_id", 144}, {"reason", "cancel during stream limit"}}));
+        njson{{"uuid", opened.params->at("uuid")}, {"reason", "cancel during stream limit"}}));
     const auto closed = co_await receive(consumer, CtrlCommand::RelayClosed);
     require(closed.params->at("reason") == "cancel during stream limit", "Rate-wait cancellation reason lost");
     co_await receive(producer, CtrlCommand::RelayClosed);
@@ -335,7 +330,8 @@ asio::awaitable<void> exercise(const std::shared_ptr<TLSChannel> &consumer, cons
             NodeAddress::from_params(last, "last") == exit.cluster.network_ports &&
             first.at("node_id") == entry.cluster.node_id && last.at("node_id") == exit.cluster.node_id,
             "Relay did not publish the actual data endpoint");
-    require(!first.contains("agent_session_id") && !last.contains("agent_session_id") &&
+    require(!first.contains("service") && !first.contains("protocol") &&
+            !first.contains("agent_session_id") && !last.contains("agent_session_id") &&
             !first.contains("source") && !last.contains("source") &&
             !first.contains("consumer_session_id") && !last.contains("consumer_session_id") &&
             !first.contains("budget_ms") && !last.contains("budget_ms") &&
@@ -411,8 +407,11 @@ asio::awaitable<void> exercise(const std::shared_ptr<TLSChannel> &consumer, cons
         co_await monitor->async_disconnect();
         co_return;
     }
-    co_await receive(consumer, CtrlCommand::RelayReady);
-    co_await receive(producer, CtrlCommand::RelayReady);
+    const auto consumer_ready = co_await receive(consumer, CtrlCommand::RelayReady);
+    const auto producer_ready = co_await receive(producer, CtrlCommand::RelayReady);
+    require(*consumer_ready.params == njson{{"node_id", first.at("node_id")}, {"uuid", first.at("uuid")}} &&
+            *producer_ready.params == njson{{"node_id", last.at("node_id")}, {"uuid", last.at("uuid")}},
+            "Ready notification included unrelated fields");
     if (protocol == RelayProtocol::Tls)
     {
         co_await await_transfers(
@@ -470,7 +469,7 @@ asio::awaitable<void> exercise(const std::shared_ptr<TLSChannel> &consumer, cons
             require(!empty_error, service + " UDP empty payload side=" + std::to_string(side) + ": " + empty_error.message());
             require(empty_size == other_header.size(), "Empty UDP payload was lost");
         }
-        consumer->send(CtrlMessage(CtrlCommand::RelayCancel, njson{{"request_id", request}}));
+        consumer->send(CtrlMessage(CtrlCommand::RelayCancel, njson{{"uuid", first.at("uuid")}}));
     }
     else
     {
@@ -577,6 +576,12 @@ asio::awaitable<void> exercise(const std::shared_ptr<TLSChannel> &consumer, cons
     }
     const auto consumer_closed = co_await receive(consumer, CtrlCommand::RelayClosed);
     const auto producer_closed = co_await receive(producer, CtrlCommand::RelayClosed);
+    for (const auto *closed : {&consumer_closed, &producer_closed})
+    {
+        const auto &p = *closed->params;
+        require(p.size() == 4 && p.contains("uuid") && p.contains("node_id") && p.contains("stage") &&
+                    p.contains("reason"), "Terminal message leaked setup fields");
+    }
     co_await verify_flow_reports(monitor, path.front(), path.back(), epoch,
                                 first.at("flow_id").get<std::uint64_t>(), 3, protocol, path, false);
     co_await monitor->async_disconnect();
@@ -689,8 +694,43 @@ void integration()
     std::thread client_thread([&] { client.run(); });
     std::vector<std::shared_ptr<TLSChannel>> channels;
     std::vector<tcp::socket> live_sockets;
-    std::shared_ptr<RelayAgent> consumer_agent;
-    std::shared_ptr<RelayAgent> discovery_agent;
+    // Start each late Agent before either of its executors is running.
+    asio::io_context late_control(1);
+    asio::io_context late_transfer(1);
+    std::thread late_control_thread;
+    std::thread late_transfer_thread;
+    std::shared_ptr<RelayAgent> late_agent;
+    const auto start_agent = [&](const AgentConfig &config) {
+        late_control.restart();
+        late_transfer.restart();
+        late_agent = std::make_shared<RelayAgent>(late_control, late_transfer, client_ssl, config);
+        auto work = asio::make_work_guard(late_control);
+        std::exception_ptr startup;
+        try
+        {
+            late_agent->start();
+        }
+        catch (...)
+        {
+            startup = std::current_exception();
+        }
+        late_control_thread = std::thread([&] { late_control.run(); });
+        late_transfer_thread = std::thread([&] { late_transfer.run(); });
+        if (startup)
+        {
+            late_agent->stop();
+            std::rethrow_exception(startup);
+        }
+    };
+    const auto stop_agent = [&] {
+        if (late_agent)
+        {
+            late_agent->stop();
+            late_control_thread.join();
+            late_transfer_thread.join();
+            late_agent.reset();
+        }
+    };
     std::exception_ptr failure;
     try
     {
@@ -698,7 +738,7 @@ void integration()
             FlowResult warm;
             for (unsigned attempt = 0; attempt < 100; ++attempt)
             {
-                warm = co_await test_node::open_flow(nodes[0], {"a", "b", "c"}, RelayProtocol::Tcp);
+                warm = co_await asio::co_spawn(control, test_node::open_flow(nodes[0], {"a", "b", "c"}, RelayProtocol::Tcp), asio::use_awaitable);
                 if (warm)
                 {
                     break;
@@ -707,7 +747,7 @@ void integration()
             }
             require(bool(warm), "Cluster membership did not converge");
             const auto epoch = warm.epoch;
-            co_await test_node::close_flow(nodes[0], warm.epoch, warm.id);
+            co_await asio::co_spawn(control, test_node::close_flow(nodes[0], warm.epoch, warm.id), asio::use_awaitable);
             for (const auto &config : configs)
             {
                 channels.push_back(co_await connect_control(client_ssl, config));
@@ -733,9 +773,8 @@ void integration()
                         njson{{"request_id", 8}, {"service", "manual-" + std::string(relay_protocol_name(protocol))},
                               {"protocol", relay_protocol_name(protocol)}, {"path", path}, {"epoch", epoch}}));
                     const auto error = co_await receive(channels[ingress], CtrlCommand::RelayError);
-                    require(error.params->at("request_id") == 8 && error.params->at("epoch") == epoch &&
-                            error.params->at("path") == path &&
-                            error.params->at("protocol").get<std::string>() == relay_protocol_name(protocol) &&
+                    require(error.params->at("request_id") == 8 && error.params->size() == 4 &&
+                            error.params->at("node_id") == configs[ingress].cluster.node_id &&
                             error.params->at("stage") == "open" && error.params->at("reason") == "path node offline" &&
                             !error.params->contains("uuid") && !error.params->contains("flow_id") &&
                             !error.params->contains("ticket") && !error.params->contains("data_port"),
@@ -754,6 +793,8 @@ void integration()
                     reply = co_await receive(channels[1], CtrlCommand::RelayError);
                 }
                 require(reply.type() == CtrlCommand::RelayError && reply.params->at("request_id") == 7 &&
+                        reply.params->contains("destination") && reply.params->at("destination") == "c" && reply.params->at("service") == service &&
+                        !reply.params->contains("path") && !reply.params->contains("uuid") &&
                         reply.params->at("stage") == "bind" && reply.params->at("reason") ==
                             (std::string_view(service) == "missing-service" ? "service unavailable" : "service protocol mismatch"),
                         "Egress validation did not roll back the request: " + reply.params->dump());
@@ -814,7 +855,7 @@ void integration()
             {
                 for (int attempt = 0; attempt < 3; ++attempt)
                 {
-                    const auto link = co_await test_node::ensure_link(nodes[0], "b", peer, RelayProtocol::Udp);
+                    const auto link = co_await asio::co_spawn(control, test_node::ensure_link(nodes[0], "b", peer, RelayProtocol::Udp), asio::use_awaitable);
                     if (link)
                     {
                         break;
@@ -824,7 +865,7 @@ void integration()
             }
             for (int attempt = 0; attempt < 3; ++attempt)
             {
-                const auto link = co_await test_node::ensure_link(nodes[0], "a", "b", RelayProtocol::Udp);
+                const auto link = co_await asio::co_spawn(control, test_node::ensure_link(nodes[0], "a", "b", RelayProtocol::Udp), asio::use_awaitable);
                 if (link)
                 {
                     break;
@@ -870,7 +911,7 @@ void integration()
                       {"epoch", epoch}, {"path", {"a", "b", "c"}}}));
             const auto pending_flow = co_await receive(channels[1], CtrlCommand::RelayOpened);
             co_await receive(channels[3], CtrlCommand::RelayOffer);
-            co_await test_node::close_flow(nodes[0], epoch, pending_flow.params->at("flow_id").get<std::uint64_t>());
+            co_await asio::co_spawn(control, test_node::close_flow(nodes[0], epoch, pending_flow.params->at("flow_id").get<std::uint64_t>()), asio::use_awaitable);
             const auto flow_closed = co_await receive(channels[1], CtrlCommand::RelayError);
             require(flow_closed.params->at("request_id") == 59 && flow_closed.params->at("stage") == "flow" &&
                     flow_closed.params->at("reason") == "closed by caller",
@@ -1000,7 +1041,7 @@ void integration()
                     co_return;
                 }, asio::use_awaitable);
             channels[1]->send(CtrlMessage(CtrlCommand::RelayCancel,
-                njson{{"request_id", 40}, {"reason", "test cancellation"}}));
+                njson{{"uuid", original.params->at("uuid")}, {"reason", "test cancellation"}}));
             const auto cancelled = co_await receive(channels[1], CtrlCommand::RelayError);
             require(cancelled.params->at("reason") == "test cancellation", "Cancellation reason lost");
             co_await receive(channels[3], CtrlCommand::RelayClosed);
@@ -1027,7 +1068,7 @@ void integration()
             const auto fork2_offer = co_await receive(channels[4], CtrlCommand::RelayOffer);
             require(fork1.params->at("flow_id") != fork2.params->at("flow_id") &&
                     fork1.params->at("uuid") != fork2.params->at("uuid"), "Sessions or forked flows share identity");
-            const auto shared = co_await test_node::ensure_link(nodes[0], "a", "b", RelayProtocol::Tcp);
+            const auto shared = co_await asio::co_spawn(control, test_node::ensure_link(nodes[0], "a", "b", RelayProtocol::Tcp), asio::use_awaitable);
             require(bool(shared), "Shared link not found");
             auto first_consumer = co_await attach_tcp(channels[1], *fork1.params, configs[1], RelayAttach::Consumer);
             auto first_producer = co_await attach_tcp(channels[3], *fork1_offer.params, configs[3], RelayAttach::Producer);
@@ -1043,15 +1084,16 @@ void integration()
             co_await other_consumer->async_disconnect();
             const auto lost_consumer = co_await receive(channels[4], CtrlCommand::RelayClosed);
             require(lost_consumer.params->at("reason") == "consumer control disconnected", "Control loss did not close endpoint");
-            const auto still_shared = co_await test_node::ensure_link(nodes[0], "a", "b", RelayProtocol::Tcp);
+            const auto still_shared = co_await asio::co_spawn(control, test_node::ensure_link(nodes[0], "a", "b", RelayProtocol::Tcp), asio::use_awaitable);
             require(still_shared.id == shared.id, "Closing a flow destroyed a shared NodeLink");
             co_await asio::async_write(first_consumer, asio::buffer(bytes), asio::use_awaitable);
             co_await asio::async_read(first_producer, asio::buffer(echoed), asio::cancel_after(1s, asio::use_awaitable));
             require(echoed == bytes, "Consumer disconnect closed a different session's active flow");
             // A NodeLink failure terminates active socket pumps immediately.
-            co_await test_node::close_link(nodes[0], shared.id);
+            co_await asio::co_spawn(control, test_node::close_link(nodes[0], shared.id), asio::use_awaitable);
             const auto broken = co_await receive(channels[1], CtrlCommand::RelayClosed);
-            require(broken.params->at("request_id") == 43 && broken.params->at("reason") != "relay establishment timed out",
+            require(broken.params->at("uuid") == fork1.params->at("uuid") && !broken.params->contains("request_id") &&
+                    broken.params->at("reason") != "relay establishment timed out",
                     "Broken NodeLink left the business transaction waiting");
             co_await receive(channels[3], CtrlCommand::RelayClosed);
             for (const bool producer_failure : {false, true})
@@ -1155,7 +1197,7 @@ void integration()
                     }
                     require(data == BytesBuf{1, 2, 3}, "Real Agent business return payload changed");
                 }
-                channels[1]->send(CtrlMessage(CtrlCommand::RelayCancel, njson{{"request_id", 30}}));
+                channels[1]->send(CtrlMessage(CtrlCommand::RelayCancel, njson{{"uuid", p.at("uuid")}}));
                 co_await receive(channels[1], CtrlCommand::RelayClosed);
             }
             // The producer Agent's timeout expires before either Node's stream setup timeout.
@@ -1207,10 +1249,9 @@ void integration()
                 discovery_config.services.push_back({name, "127.0.0.1", target.local_endpoint().port(), protocol});
                 discovery_config.forwards.push_back({name, "127.0.0.1", port, protocol});
             }
-            discovery_agent = std::make_shared<RelayAgent>(agent_control, agent_transfer, client_ssl, discovery_config);
-            discovery_agent->start();
-            co_await asio::co_spawn(agent_control, RelayAgentTestAccess::verify_primary_routing(
-                *discovery_agent, epoch), asio::use_awaitable);
+            start_agent(discovery_config);
+            co_await asio::co_spawn(late_control, RelayAgentTestAccess::verify_primary_routing(
+                *late_agent, late_control, epoch), asio::use_awaitable);
             for (const auto port : self_ports)
             {
                 tcp::socket app(client);
@@ -1225,15 +1266,14 @@ void integration()
                 co_await asio::async_read(app, asio::buffer(received), asio::cancel_after(1s, asio::use_awaitable));
                 require(received == bytes, "Same-Agent Single response did not pass readiness");
             }
-            discovery_agent->stop();
-            consumer_agent = std::make_shared<RelayAgent>(agent_control, agent_transfer, client_ssl, consumer_config);
-            consumer_agent->start();
+            stop_agent();
+            start_agent(consumer_config);
             std::size_t protocol_index = 0;
             for (const auto protocol : {RelayProtocol::Tcp, RelayProtocol::Tls, RelayProtocol::Udp})
             {
                 const ServiceKey service{"auto-" + std::string(relay_protocol_name(protocol)), protocol};
-                co_await asio::co_spawn(agent_control, RelayAgentTestAccess::select_configured_path(
-                    *consumer_agent, agent_control, service, epoch, {"a", "b", "master"}), asio::use_awaitable);
+                co_await asio::co_spawn(late_control, RelayAgentTestAccess::select_configured_path(
+                    *late_agent, late_control, service, epoch, {"a", "b", "master"}), asio::use_awaitable);
                 if (protocol == RelayProtocol::Udp)
                 {
                     udp::socket app(client, udp::v4());
@@ -1254,14 +1294,14 @@ void integration()
                     const auto n = co_await app.async_receive(asio::buffer(data), asio::cancel_after(1s, asio::use_awaitable));
                     require(n == bytes.size() && std::equal(bytes.begin(), bytes.end(), data.begin()),
                             "Consumer Agent UDP reverse path failed");
-                    // Different IPs and different ports get independent target sockets and fixed return routes.
-                    udp::socket stranger(client, {asio::ip::make_address("127.0.0.2"), 0});
+                    // Distinct client endpoints get independent target sockets and fixed return routes.
+                    udp::socket stranger(client, {asio::ip::make_address(alternate_udp_client), 0});
                     stranger.connect(app.remote_endpoint());
                     co_await stranger.async_send(asio::buffer(bytes), asio::use_awaitable);
                     const auto source_size = co_await udp_target.async_receive_from(asio::buffer(data), sender,
                         asio::cancel_after(3s, asio::use_awaitable));
                     require(source_size == bytes.size() && sender != original_sender,
-                            "Different-IP UDP client did not obtain an independent target socket");
+                            "Additional UDP client did not obtain an independent target socket");
                     const auto stranger_sender = sender;
                     udp::socket replacement(client, udp::v4());
                     replacement.connect(app.remote_endpoint());
@@ -1383,7 +1423,7 @@ void integration()
                 }
                 ++protocol_index;
             }
-            consumer_agent->stop();
+            stop_agent();
             channels[1]->send(CtrlMessage(CtrlCommand::RelayOpen,
                 njson{{"request_id", 50}, {"service", "auto-bad"}, {"protocol", "tcp"},
                       {"epoch", epoch}, {"path", {"a", "b", "master"}}}));
@@ -1417,14 +1457,7 @@ void integration()
             co_await receive(channels[1], CtrlCommand::RelayReady);
             co_await receive(channels[3], CtrlCommand::RelayReady);
             agent->stop();
-            if (discovery_agent)
-            {
-                discovery_agent->stop();
-            }
-            if (consumer_agent)
-            {
-                consumer_agent->stop();
-            }
+            stop_agent();
         };
         auto future = asio::co_spawn(client, scenario(), asio::use_future);
         future.get();
@@ -1438,14 +1471,7 @@ void integration()
                 co_await channel->async_disconnect();
             }
             agent->stop();
-            if (discovery_agent)
-            {
-                discovery_agent->stop();
-            }
-            if (consumer_agent)
-            {
-                consumer_agent->stop();
-            }
+            stop_agent();
         };
         auto stopped = asio::co_spawn(client, cleanup(), asio::use_future);
         stopped.get();

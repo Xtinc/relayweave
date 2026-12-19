@@ -16,19 +16,19 @@ void NodeConnection::Operations::cancel()
     retry.cancel();
 }
 
-NodeConnection::NodeConnection(RelayAgent &agent, asio::any_io_executor executor, asio::ssl::context &ssl_context,
+NodeConnection::NodeConnection(asio::any_io_executor executor, asio::ssl::context &ssl_context,
                                const AgentConfig &config)
-    : agent_(agent), executor_(std::move(executor)), ssl_context_(ssl_context), config_(config),
+    : executor_(std::move(executor)), ssl_context_(ssl_context), config_(config),
       id_(config.host + ":" + std::to_string(config.port)), stopped_event_(executor_)
 {
 }
 
-void NodeConnection::start()
+void NodeConnection::start(AgentControl &control)
 {
     operations_.emplace(executor_);
     try
     {
-        asio::co_spawn(executor_, run(), asio::detached);
+        asio::co_spawn(executor_, run(control), asio::detached);
     }
     catch (...)
     {
@@ -37,7 +37,7 @@ void NodeConnection::start()
     }
 }
 
-asio::awaitable<void> NodeConnection::run()
+asio::awaitable<void> NodeConnection::run(AgentControl &control)
 {
     try
     {
@@ -86,14 +86,13 @@ asio::awaitable<void> NodeConnection::run()
                     throw std::invalid_argument("Expected server.identified");
                 }
 
-                const auto identified_node =
-                    config::required_string(config::message_params(identified), "node_id", "server.identified");
-                address_ = NodeAddress::from_params(config::message_params(identified), "server.identified")
-                               .address_for(config_.network_label);
+                const auto &reply = config::message_params(identified);
+                const auto identified_node = config::required_string(reply, "node_id", "server.identified");
+                address_ = NodeAddress::from_params(reply, "server.identified").address_for(config_.network_label);
                 node_id_ = identified_node;
                 connected_ = true;
                 reconnect_delay = config_.reconnect_initial_delay;
-                agent_.connection_ready(*this);
+                control.connection_ready();
                 PROXY_INFO_PRINT("Control [+] node=%s peer=%s", node_id_.c_str(), id_.c_str());
 
                 stage = "receive control message";
@@ -104,7 +103,7 @@ asio::awaitable<void> NodeConnection::run()
                     {
                         break;
                     }
-                    agent_.handle_control_message(*this, std::move(message));
+                    control.handle_control_message(std::move(message));
                 }
             }
             catch (const asio::system_error &exception)
@@ -130,7 +129,7 @@ asio::awaitable<void> NodeConnection::run()
                 connected_ = false;
                 if (running_)
                 {
-                    agent_.connection_closed();
+                    control.connection_closed();
                 }
             }
 
@@ -172,7 +171,7 @@ asio::awaitable<void> NodeConnection::run()
     {
         if (running_)
         {
-            agent_.connection_closed();
+            control.connection_closed();
         }
         PROXY_ERROR_PRINT("Control stopped reason=%s", exception_description(std::current_exception()).c_str());
     }

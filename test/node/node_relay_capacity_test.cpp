@@ -6,6 +6,15 @@
 #include <iostream>
 
 TEST_MEMBER(RelayNode, start_relay)
+TEST_MEMBER(RelayNode, track_relay)
+TEST_MEMBER(RelayNode, bind_endpoint)
+TEST_MEMBER(RelayNode, release_request)
+TEST_MEMBER(RelayNode, remove_relay)
+TEST_MEMBER(RelayNode, requests_)
+TEST_MEMBER(RelayNode, endpoints_)
+TEST_MEMBER(RelayNode, flows_)
+TEST_MEMBER(RelayNode, udp_count_)
+TEST_MEMBER(RelayNode, multi_count_)
 TEST_MEMBER(RelayNode, relay_sessions_)
 TEST_MEMBER(RelayNode, stop_relays)
 TEST_MEMBER(RelayNode, handle_relay_peer)
@@ -25,11 +34,12 @@ static void require_capacity(bool value, const char *reason)
 }
 
 /** @brief Reject malformed business fields before dispatch even when there is no matching session. */
-static void verify_relay_entry_validation(RelayNode &node, const ControlSessionPtr &agent)
+static void verify_relay_entry_validation(RelayNode &node, const AgentPeer &agent)
 {
-    const std::array<njson, 5> invalid_requests{
-        njson{{"request_id", 7.0}}, njson{{"uuid", 0U}}, njson{{"uuid", 41.0}},
-        njson{{"reason", false}}, njson{{"reason", nullptr}}};
+    const std::array<njson, 9> invalid_requests{
+        njson::object(), njson{{"request_id", 7.0}}, njson{{"request_id", 0U}}, njson{{"uuid", 0U}},
+        njson{{"uuid", 41.0}}, njson{{"request_id", 7U}, {"uuid", 42U}}, njson{{"uuid", 41U}, {"reason", false}},
+        njson{{"uuid", 41U}, {"reason", nullptr}}, njson{{"request_id", 7U}, {"uuid", nullptr}}};
     for (const auto command : {CtrlCommand::RelayCancel, CtrlCommand::RelayReject})
     {
         for (const auto &params : invalid_requests)
@@ -45,7 +55,6 @@ static void verify_relay_entry_validation(RelayNode &node, const ControlSessionP
             }
             require_capacity(rejected, "Malformed cancellation depended on finding a matching session");
         }
-        test_access::RelayNode_handle_relay(node, command, agent, CtrlMessage(command, njson::object()));
     }
     for (const auto *field : {"stage", "reason"})
     {
@@ -66,9 +75,9 @@ static void verify_relay_entry_validation(RelayNode &node, const ControlSessionP
     require_capacity(test_access::RelayNode_relay_sessions_(node).empty(), "Invalid business messages created a session");
 }
 
-/** @brief Preserve authenticated ownership, either-key matching and cancellation defaults through the real entry. */
-static void verify_cancellation_dispatch(RelayNode &node, const ControlSessionPtr &consumer,
-                                          const ControlSessionPtr &producer, const ControlSessionPtr &unrelated)
+/** @brief Preserve authenticated ownership, single-key dispatch and cancellation defaults through the real entry. */
+static void verify_cancellation_dispatch(RelayNode &node, const AgentPeer &consumer,
+                                          const AgentPeer &producer, const AgentPeer &unrelated)
 {
     auto &relays = test_access::RelayNode_relay_sessions_(node);
     auto local = std::make_unique<SingleSession>(node, consumer, producer,
@@ -80,41 +89,95 @@ static void verify_cancellation_dispatch(RelayNode &node, const ControlSessionPt
     auto egress = std::make_unique<MultiSession>(
         node, producer, RelayRequest{"events", RelayProtocol::Tcp, 0, {}, 17, 39, "peer"}, false);
     test_access::MultiSession_endpoint_(*egress) = {43, 24, 4444};
-    relays.push_back(std::move(local));
-    relays.push_back(std::move(ingress));
-    relays.push_back(std::move(egress));
+    const auto first = test_access::RelayNode_track_relay(node, std::move(local));
+    const auto second = test_access::RelayNode_track_relay(node, std::move(ingress));
+    const auto third = test_access::RelayNode_track_relay(node, std::move(egress));
+    for (auto it : {first, second, third})
+    {
+        test_access::RelayNode_bind_endpoint(node, **it);
+    }
+    bool duplicate = false;
+    try
+    {
+        test_access::RelayNode_track_relay(node, std::make_unique<MultiSession>(
+            node, producer, RelayRequest{"events", RelayProtocol::Udp, 0, {}, 17, 39, "peer"}, false));
+    }
+    catch (const std::invalid_argument &)
+    {
+        duplicate = true;
+    }
+    require_capacity(duplicate && test_access::RelayNode_multi_count_(node) == 2 &&
+                         test_access::RelayNode_udp_count_(node) == 0 &&
+                         test_access::RelayNode_flows_(node).at({17, 39}) == third->get(),
+                     "Failed insertion changed the original flow or retained capacity");
+    duplicate = false;
+    try
+    {
+        test_access::RelayNode_track_relay(node, std::make_unique<SingleSession>(
+            node, consumer, producer, RelayRequest{"events", RelayProtocol::Udp, 8}, SRVTrafficPtr{}));
+    }
+    catch (const std::invalid_argument &)
+    {
+        duplicate = true;
+    }
+    require_capacity(duplicate && test_access::RelayNode_requests_(node).size() == 2 &&
+                         test_access::RelayNode_udp_count_(node) == 0 && relays.size() == 3,
+                     "Duplicate request changed the original session or retained capacity");
     test_access::RelayNode_handle_relay_peer(node, CtrlCommand::RelayPeerOpen,
         CtrlMessage(CtrlCommand::RelayPeerOpen, njson{{"epoch", 17U}, {"flow_id", 39U}, {"source", "peer"}}));
-    require_capacity(relays.size() == 3 && !test_access::NodeSession_close_reason_(*relays[2]),
+    require_capacity(relays.size() == 3 && !test_access::NodeSession_close_reason_(**third),
                      "Duplicate peer open parsed creation fields before matching its existing session");
-    const auto deliver = [&](CtrlCommand command, const ControlSessionPtr &agent, njson params) {
+    const auto deliver = [&](CtrlCommand command, const AgentPeer &agent, njson params) {
         test_access::RelayNode_handle_relay(node, command, agent, CtrlMessage(command, std::move(params)));
     };
-    deliver(CtrlCommand::RelayCancel, unrelated, {{"request_id", 7U}, {"uuid", 42U}});
-    deliver(CtrlCommand::RelayReject, consumer, {{"request_id", 7U}});
+    const auto reject_invalid = [&](CtrlCommand command, njson params) {
+        try
+        {
+            deliver(command, consumer, std::move(params));
+        }
+        catch (const std::invalid_argument &)
+        {
+            return;
+        }
+        throw std::runtime_error("Ambiguous or wrong-role relay identity was accepted");
+    };
+    reject_invalid(CtrlCommand::RelayCancel, {{"request_id", 7U}, {"uuid", 42U}});
+    reject_invalid(CtrlCommand::RelayReject, {{"request_id", 7U}});
+    deliver(CtrlCommand::RelayCancel, unrelated, {{"request_id", 7U}});
+    deliver(CtrlCommand::RelayCancel, unrelated, {{"uuid", 42U}});
+    deliver(CtrlCommand::RelayReject, consumer, {{"uuid", 41U}});
     for (const auto &relay : relays)
     {
         require_capacity(!test_access::NodeSession_close_reason_(*relay),
                          "Unrelated Agent or wrong-role rejection cancelled a session");
     }
-    deliver(CtrlCommand::RelayCancel, consumer, {{"request_id", 7U}, {"uuid", 42U}, {"reason", ""}});
-    require_capacity(test_access::NodeSession_close_reason_(*relays[0]) == std::optional<std::string>("") &&
-                         !test_access::NodeSession_close_reason_(*relays[1]),
-                     "Either-key matching changed precedence or lost an empty cancellation cause");
+    deliver(CtrlCommand::RelayCancel, consumer, {{"request_id", 7U}, {"reason", ""}});
+    require_capacity(test_access::NodeSession_close_reason_(**first) == std::optional<std::string>("") &&
+                         !test_access::NodeSession_close_reason_(**second),
+                     "Request cancellation affected another session or lost an empty cause");
     deliver(CtrlCommand::RelayCancel, consumer, {{"uuid", 41U}, {"reason", "later failure"}});
-    require_capacity(test_access::NodeSession_close_reason_(*relays[0]) == std::optional<std::string>(""),
+    require_capacity(test_access::NodeSession_close_reason_(**first) == std::optional<std::string>(""),
                      "A late cancellation replaced the first cause");
-    deliver(CtrlCommand::RelayCancel, consumer, {{"request_id", 999U}, {"uuid", 42U}});
-    require_capacity(test_access::NodeSession_close_reason_(*relays[1]) ==
+    deliver(CtrlCommand::RelayCancel, consumer, {{"uuid", 42U}});
+    require_capacity(test_access::NodeSession_close_reason_(**second) ==
                          std::optional<std::string>("relay cancelled"),
-                     "UUID cancellation lost either-key matching or its default reason");
+                     "UUID cancellation lost its default reason");
+    test_access::RelayNode_release_request(node, **second);
+    const auto replacement = test_access::RelayNode_track_relay(node, std::make_unique<SingleSession>(
+        node, consumer, producer, RelayRequest{"replacement", RelayProtocol::Tcp, 8}, SRVTrafficPtr{}));
+    require_capacity(relays.size() == 4 && test_access::RelayNode_endpoints_(node).at(42) == second->get(),
+                     "Releasing a request freed the draining endpoint or capacity");
+    test_access::RelayNode_remove_relay(node, second);
+    deliver(CtrlCommand::RelayCancel, consumer, {{"request_id", 8U}, {"reason", "replacement"}});
+    require_capacity(test_access::NodeSession_close_reason_(**replacement) == "replacement",
+                     "Draining the previous relay erased a reused request ID");
     deliver(CtrlCommand::RelayReject, consumer, {{"uuid", 43U}});
-    require_capacity(!test_access::NodeSession_close_reason_(*relays[2]), "Wrong Agent rejected a peer endpoint");
+    require_capacity(!test_access::NodeSession_close_reason_(**third), "Wrong Agent rejected a peer endpoint");
     deliver(CtrlCommand::RelayReject, producer, {{"uuid", 43U}});
-    require_capacity(test_access::NodeSession_close_reason_(*relays[2]) ==
+    require_capacity(test_access::NodeSession_close_reason_(**third) ==
                          std::optional<std::string>("producer rejected relay"),
                      "Producer rejection lost its default reason");
-    relays.push_back(std::make_unique<MultiSession>(
+    test_access::RelayNode_track_relay(node, std::make_unique<MultiSession>(
         node, producer, RelayRequest{"events", RelayProtocol::Tcp, 0, {}, 17, 40, "peer"}, false));
     test_access::RelayNode_handle_relay_peer(node, CtrlCommand::RelayPeerClose,
         CtrlMessage(CtrlCommand::RelayPeerClose, njson{{"epoch", 17U}, {"flow_id", 40U}, {"source", "peer"}}));
@@ -122,18 +185,15 @@ static void verify_cancellation_dispatch(RelayNode &node, const ControlSessionPt
                          std::optional<std::string>("peer closed") &&
                          test_access::NodeSession_stage_(*relays.back()) == "control",
                      "Peer close lost its default diagnostics");
-    relays.clear();
-    relays.push_back(std::make_unique<SingleSession>(
-        node, consumer, producer, RelayRequest{"zero-request", RelayProtocol::Tcp, 0}, SRVTrafficPtr{}));
-    deliver(CtrlCommand::RelayCancel, consumer, {{"request_id", 0U}, {"reason", ""}});
-    require_capacity(test_access::NodeSession_close_reason_(*relays.front()) == std::optional<std::string>(""),
-                     "A zero-valued Single request ID stopped matching");
-    relays.clear();
+    while (!relays.empty())
+    {
+        test_access::RelayNode_remove_relay(node, relays.begin());
+    }
 }
 
 // Exercise instance events on control_io before any endpoint or business task is installed.
-static void verify_session_events(RelayNode &node, const ControlSessionPtr &consumer,
-                                  const ControlSessionPtr &producer, const ControlSessionPtr &unrelated)
+static void verify_session_events(RelayNode &node, const AgentPeer &consumer,
+                                  const AgentPeer &producer, const AgentPeer &unrelated)
 {
     for (const auto *field : {"epoch", "flow_id"})
     {
@@ -161,12 +221,9 @@ static void verify_session_events(RelayNode &node, const ControlSessionPtr &cons
     unsigned single_cancelled = 0;
     ingress.cancellation_slot().assign([&](asio::cancellation_type) { ++ingress_cancelled; });
     single.cancellation_slot().assign([&](asio::cancellation_type) { ++single_cancelled; });
-    require_capacity(ingress.handle_open(consumer, request) &&
-                         ingress.handle_open(consumer, request),
-                     "Opening duplicate was not consumed before endpoint installation");
-    require_capacity(!ingress.handle_open(unrelated, request) &&
-                         !single.handle_open(consumer, request),
-                     "Opening request crossed session ownership or changed Single creation semantics");
+    ingress.replay_open(request);
+    ingress.replay_open(request);
+    single.replay_open(RelayRequest{"events", RelayProtocol::Tcp, 7});
     require_capacity(ingress_cancelled == 0 && single_cancelled == 0,
                      "Opening duplicate cancelled a business instance");
     for (const auto *field : {"path", "epoch", "service", "protocol"})
@@ -191,7 +248,7 @@ static void verify_session_events(RelayNode &node, const ControlSessionPtr &cons
         bool rejected = false;
         try
         {
-            ingress.handle_open(consumer, conflict);
+            ingress.replay_open(conflict);
         }
         catch (const std::invalid_argument &error)
         {
@@ -199,12 +256,6 @@ static void verify_session_events(RelayNode &node, const ControlSessionPtr &cons
         }
         require_capacity(rejected && ingress_cancelled == 0, "Conflicting duplicate changed the existing instance");
     }
-    test_access::MultiSession_endpoint_(ingress) = {42, 23, 4444};
-    auto by_uuid = request;
-    by_uuid.request_id = 999;
-    by_uuid.uuid = 42;
-    require_capacity(ingress.handle_open(consumer, by_uuid), "Open retry stopped matching by UUID");
-
     ingress.invalidate(17, {});
     ingress.control_disconnected(unrelated);
     single.invalidate(18, "cluster control failed");
@@ -229,51 +280,42 @@ static void verify_session_events(RelayNode &node, const ControlSessionPtr &cons
     auto peer_params = request;
     peer_params.flow_id = 39;
     peer_params.peer = "peer";
-    MultiSession egress(node, producer, peer_params, false);
+    const auto position = test_access::RelayNode_track_relay(
+        node, std::make_unique<MultiSession>(node, producer, peer_params, false));
+    auto &egress = **position;
     unsigned egress_cancelled = 0;
     egress.cancellation_slot().assign([&](asio::cancellation_type) { ++egress_cancelled; });
-    const PeerEvent identity{17, 39, "peer", "control", "peer failure"};
+    const auto deliver = [&](CtrlCommand command, njson params) {
+        test_access::RelayNode_handle_relay_peer(node, command, CtrlMessage(command, std::move(params)));
+    };
+    const njson identity{{"epoch", 17U}, {"flow_id", 39U}, {"source", "peer"}, {"reason", ""}};
     for (const auto *field : {"epoch", "flow_id", "source"})
     {
         auto wrong = identity;
-        if (std::string_view(field) == "source")
-        {
-            wrong.source = "other-peer";
-        }
-        else if (std::string_view(field) == "epoch")
-        {
-            --wrong.epoch;
-        }
-        else
-        {
-            --wrong.flow_id;
-        }
-        require_capacity(!egress.handle_peer(CtrlCommand::RelayPeerClose, wrong) &&
-                             egress_cancelled == 0,
-                         "Unmatched peer message cancelled an unrelated instance");
+        wrong[field] = std::string_view(field) == "source" ? njson("other-peer") : njson(99U);
+        deliver(CtrlCommand::RelayPeerClose, wrong);
+        require_capacity(egress_cancelled == 0, "Unmatched peer message cancelled an unrelated instance");
     }
     for (const auto command : {CtrlCommand::RelayPeerReady, CtrlCommand::RelayPeerFinished})
     {
-        require_capacity(egress.handle_peer(command, identity) && egress.handle_peer(command, identity) &&
-                             egress_cancelled == 0,
-                         "Duplicate peer notification cancelled its instance");
+        deliver(command, identity);
+        deliver(command, identity);
+        require_capacity(egress_cancelled == 0, "Duplicate peer notification cancelled its instance");
     }
-    auto close_identity = identity;
-    close_identity.reason.clear();
-    require_capacity(!single.handle_peer(CtrlCommand::RelayPeerClose, close_identity), "Single consumed a peer message");
-    require_capacity(egress.handle_peer(CtrlCommand::RelayPeerClose, close_identity) && egress_cancelled == 1,
-                     "Authenticated matching peer close did not cancel its instance");
+    deliver(CtrlCommand::RelayPeerClose, identity);
+    require_capacity(egress_cancelled == 1, "Authenticated matching peer close did not cancel its instance");
     egress.cancel("late", "later failure");
     const auto &peer_reason = test_access::NodeSession_close_reason_(egress);
     require_capacity(peer_reason && peer_reason->empty() && egress_cancelled == 1,
                      "An empty peer close reason was lost or cancellation was repeated");
-    require_capacity(egress.handle_peer(CtrlCommand::RelayPeerOpen, identity) &&
-                         egress_cancelled == 1,
+    deliver(CtrlCommand::RelayPeerOpen, identity);
+    require_capacity(egress_cancelled == 1 && test_access::RelayNode_flows_(node).contains({17, 39}),
                      "Closing instance released its peer identity before draining");
+    test_access::RelayNode_remove_relay(node, position);
 }
 
 // One cluster failure must retain the same cause across every affected session type.
-static void verify_cluster_failure_reason(RelayNode &node, const ControlSessionPtr &agent)
+static void verify_cluster_failure_reason(RelayNode &node, const AgentPeer &agent)
 {
     const std::array cases{
         std::pair{njson{{"reason", "specific cluster failure"}}, std::string("specific cluster failure")},
@@ -282,14 +324,14 @@ static void verify_cluster_failure_reason(RelayNode &node, const ControlSessionP
     auto &relays = test_access::RelayNode_relay_sessions_(node);
     for (const auto &[params, expected] : cases)
     {
-        relays.push_back(std::make_unique<SingleSession>(
+        test_access::RelayNode_track_relay(node, std::make_unique<SingleSession>(
             node, agent, agent, RelayRequest{"local", RelayProtocol::Tcp, 1}, std::make_shared<ServiceTraffic>()));
-        relays.push_back(std::make_unique<SingleSession>(
+        test_access::RelayNode_track_relay(node, std::make_unique<SingleSession>(
             node, agent, AgentPeer{"peer", 42, "producer"}, RelayRequest{"remote", RelayProtocol::Tcp, 2},
             std::make_shared<ServiceTraffic>()));
         for (const bool ingress : {true, false})
         {
-            relays.push_back(std::make_unique<MultiSession>(
+            test_access::RelayNode_track_relay(node, std::make_unique<MultiSession>(
                 node, agent, RelayRequest{"multi", RelayProtocol::Tcp, 3, {"test-master", "peer"}, 17, 39, "peer"},
                 ingress));
         }
@@ -299,19 +341,22 @@ static void verify_cluster_failure_reason(RelayNode &node, const ControlSessionP
             node, CtrlCommand::ClusterError, CtrlMessage(CtrlCommand::ClusterError, njson{{"reason", "later failure"}}));
         require_capacity(!test_access::NodeSession_close_reason_(*relays.front()),
                          "Cluster failure cancelled a relay with only local Agents");
-        for (std::size_t i = 1; i < relays.size(); ++i)
+        for (auto it = std::next(relays.begin()); it != relays.end(); ++it)
         {
-            const auto &reason = test_access::NodeSession_close_reason_(*relays[i]);
-            require_capacity(reason && *reason == expected && test_access::NodeSession_stage_(*relays[i]) == "control",
+            const auto &reason = test_access::NodeSession_close_reason_(**it);
+            require_capacity(reason && *reason == expected && test_access::NodeSession_stage_(**it) == "control",
                              "Cluster failure lost its original cause or a later failure replaced it");
         }
-        relays.clear();
+        while (!relays.empty())
+        {
+            test_access::RelayNode_remove_relay(node, relays.begin());
+        }
     }
 }
 
 
 // A stopped control lifetime must finish without starting either transfer executor.
-static asio::awaitable<void> verify_cancelled_before_start(RelayNode &node, const ControlSessionPtr &agent)
+static asio::awaitable<void> verify_cancelled_before_start(RelayNode &node, const AgentPeer &agent)
 {
     for (const std::string reason : {"first stop", ""})
     {
@@ -363,18 +408,19 @@ int main()
         constexpr std::array cases{
             std::pair{RelayProtocol::Tcp, 1}, std::pair{RelayProtocol::Tls, 0}, std::pair{RelayProtocol::Udp, 3}};
         auto node = std::make_shared<RelayNode>(control, tcp_io, udp_io, data, ssl, config);
-        auto session = std::make_shared<TLSChannel>(asio::ip::tcp::socket(control), ssl, TLSChannelRole::S);
-        auto producer = std::make_shared<TLSChannel>(asio::ip::tcp::socket(control), ssl, TLSChannelRole::S);
-        auto unrelated = std::make_shared<TLSChannel>(asio::ip::tcp::socket(control), ssl, TLSChannelRole::S);
+        const AgentPeer session{"", 1, "consumer"};
+        const AgentPeer producer{"", 2, "producer"};
+        const AgentPeer unrelated{"", 3, "unrelated"};
         auto early_stop = asio::co_spawn(control, verify_cancelled_before_start(*node, session), asio::use_future);
         control.poll();
         require_capacity(early_stop.wait_for(0s) == std::future_status::ready,
                          "Pre-cancelled relay required a data task to finish");
         early_stop.get();
 
+        std::uint64_t next_request = 100;
         auto make_relay = [&](RelayProtocol protocol) {
             return std::make_unique<SingleSession>(*node, session, session,
-                RelayRequest{"capacity", protocol, 1},
+                RelayRequest{"capacity", protocol, next_request++},
                 std::make_shared<ServiceTraffic>());
         };
         auto poll_control = [&] { control.restart(); control.poll(); };
@@ -415,7 +461,13 @@ int main()
             }
             require_capacity(stopped.wait_for(0s) == std::future_status::ready, "closing Relays did not drain");
             stopped.get();
-            require_capacity(test_access::RelayNode_relay_sessions_(*node).empty(), "drained Relays retained count capacity");
+            require_capacity(test_access::RelayNode_relay_sessions_(*node).empty() &&
+                                 test_access::RelayNode_requests_(*node).empty() &&
+                                 test_access::RelayNode_endpoints_(*node).empty() &&
+                                 test_access::RelayNode_flows_(*node).empty() &&
+                                 test_access::RelayNode_udp_count_(*node) == 0 &&
+                                 test_access::RelayNode_multi_count_(*node) == 0,
+                             "Drained relays retained indices or capacity");
         };
         // TCP and TLS share one quota; UDP has its own. Do not pump either transfer executor:
         // all admitted requests must remain counted while install is pending.

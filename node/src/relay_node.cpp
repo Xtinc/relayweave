@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cassert>
 #include <future>
+#include <tuple>
 
 RelayNode::RelayNode(asio::io_context &control_io, asio::io_context &transfer_tcp_io, asio::io_context &transfer_udp_io,
                      asio::io_context &cluster_data_io, asio::ssl::context &ssl_context, NodeConfig config)
@@ -250,16 +251,10 @@ asio::awaitable<void> RelayNode::run_control_session(SessionId id, ControlSessio
     {
         control_blacklist_.record_failure(source, "control authentication incomplete");
     }
-    for (const auto &relay : relay_sessions_)
-    {
-        relay->control_disconnected(session);
-    }
+    if (connected)
+        detach({"", id, {}});
     registry_.remove(id);
     co_await session->async_disconnect();
-    if (state_.load() == State::Running && topology_->members().size() > 1)
-    {
-        cluster_mgr_->broadcast(CtrlMessage(CtrlCommand::RelayDetach, njson{{"agent_session_id", id}}));
-    }
     if (!failure.empty() && state_.load() == State::Running)
     {
         PROXY_ERROR_PRINT("Control failed session_id=%llu peer=%.*s reason=%s", static_cast<unsigned long long>(id),
@@ -271,6 +266,14 @@ asio::awaitable<void> RelayNode::run_control_session(SessionId id, ControlSessio
                          static_cast<int>(session->peer().size()), session->peer().data(),
                          state_.load() != State::Running ? "node stopping" : "channel closed");
     }
+}
+
+void RelayNode::detach(const AgentPeer &peer)
+{
+    for (const auto &relay : relay_sessions_)
+        relay->control_disconnected(peer);
+    if (peer.node.empty() && state_.load() == State::Running && topology_->members().size() > 1)
+        cluster_mgr_->broadcast(CtrlMessage(CtrlCommand::RelayDetach, njson{{"agent_session_id", peer.session_id}}));
 }
 
 void RelayNode::cluster_failed(std::string reason)
@@ -320,8 +323,7 @@ void RelayNode::handle_cluster_message(CtrlCommand command, CtrlMessage message)
     switch (command)
     {
     case CtrlCommand::TopologyMembers:
-        topology_->update_members(config::message_params(message));
-        if (state_.load() == State::Running)
+        if (topology_->update_members(config::message_params(message)) && state_.load() == State::Running)
         {
             nodelink_mgr_->members_changed();
             invalidate_relays();
@@ -369,14 +371,14 @@ void RelayNode::handle_control_message(SessionId id, const ControlSessionPtr &se
                     ClusterMgr::SendResult::Submitted &&
                 command == CtrlCommand::RelayOpen)
             {
-                auto error = params;
-                error["reason"] = "entry unavailable";
-                session->send(CtrlMessage(CtrlCommand::RelayError, std::move(error)));
+                session->send(CtrlMessage(CtrlCommand::RelayError,
+                    njson{{"request_id", config::require_unsigned(params, "request_id", true)},
+                          {"node_id", target}, {"reason", "entry unavailable"}}));
             }
         }
         else
         {
-            handle_relay(command, session, message);
+            handle_relay(command, AgentPeer{"", id, std::string(session->peer())}, message);
         }
         return;
     default:
@@ -397,37 +399,107 @@ RelayNode::SessionId RelayNode::allocate_session_id()
     return id;
 }
 
+bool RelayNode::RequestKey::operator<(const RequestKey &other) const noexcept
+{
+    return std::tie(peer.node, peer.session_id, request) <
+           std::tie(other.peer.node, other.peer.session_id, other.request);
+}
+
+NodeSessionList::iterator RelayNode::track_relay(std::unique_ptr<NodeSession> relay)
+{
+    const auto position = relay_sessions_.insert(relay_sessions_.end(), std::move(relay));
+    auto &session = **position;
+    ScopeGuard rollback([&]() noexcept { relay_sessions_.erase(position); });
+    auto *multi = session.multi();
+    if (const auto *consumer = session.consumer())
+    {
+        if (!requests_.emplace(RequestKey{*consumer, session.request_id_}, &session).second)
+        {
+            throw std::invalid_argument("duplicate relay request");
+        }
+    }
+    else
+    {
+        // Egress must accept duplicate peer.open even before its coroutine starts.
+        bind_flow(*multi);
+    }
+    // Commit capacity only after the initial identity has been indexed.
+    udp_count_ += session.protocol() == RelayProtocol::Udp;
+    multi_count_ += multi != nullptr;
+    rollback.dismiss();
+    return position;
+}
+
+void RelayNode::bind_endpoint(NodeSession &relay)
+{
+    endpoints_.insert_or_assign(relay.uuid(), &relay);
+}
+
+void RelayNode::bind_flow(MultiSession &relay)
+{
+    if (!flows_.emplace(relay.flow_key(), &relay).second)
+    {
+        throw std::invalid_argument("duplicate relay flow");
+    }
+}
+
+// A draining relay must never erase a later owner's index entry.
+template <class Index>
+static void erase_owned(Index &index, const typename Index::key_type &key, const NodeSession &owner) noexcept
+{
+    const auto it = index.find(key);
+    if (it != index.end() && it->second == &owner)
+        index.erase(it);
+}
+
+void RelayNode::release_request(NodeSession &session) noexcept
+{
+    if (const auto *consumer = session.consumer(); consumer && session.request_id_)
+    {
+        erase_owned(requests_, {*consumer, session.request_id_}, session);
+        session.request_id_ = 0;
+    }
+}
+
+void RelayNode::remove_relay(NodeSessionList::iterator position) noexcept
+{
+    auto &session = **position;
+    release_request(session);
+    if (const auto uuid = session.uuid())
+        erase_owned(endpoints_, uuid, session);
+    if (auto *multi = session.multi())
+    {
+        erase_owned(flows_, multi->flow_key(), session);
+        --multi_count_;
+    }
+    udp_count_ -= session.protocol() == RelayProtocol::Udp;
+    relay_sessions_.erase(position);
+}
+
 void RelayNode::start_relay(std::unique_ptr<NodeSession> relay)
 {
-    if (relay->is_multi() && static_cast<std::size_t>(std::ranges::count_if(relay_sessions_, &NodeSession::is_multi)) >=
-                                 config_.control.max_connections)
+    if (relay->multi() && multi_count_ >= config_.control.max_connections)
     {
         throw std::runtime_error("relay path capacity reached");
     }
-    const auto protocol = relay->protocol();
-    const bool datagram = protocol == RelayProtocol::Udp;
+    const bool datagram = relay->protocol() == RelayProtocol::Udp;
     const auto capacity = datagram ? config_.datagram.max_relays : config_.tcp.max_relays;
-    const auto count = std::ranges::count_if(relay_sessions_, [datagram](const auto &active) {
-        return (active->protocol() == RelayProtocol::Udp) == datagram;
-    });
-    if (static_cast<std::size_t>(count) >= capacity)
+    const auto count = datagram ? udp_count_ : relay_sessions_.size() - udp_count_;
+    if (count >= capacity)
     {
         throw std::runtime_error("relay capacity reached");
     }
-    auto *session = relay.get();
-    relay_sessions_.push_back(std::move(relay));
-    ScopeGuard rollback([this, session]() noexcept {
-        std::erase_if(relay_sessions_, [session](const auto &owned) { return owned.get() == session; });
-    });
-    asio::co_spawn(control_executor_, session->run(),
+    const auto position = track_relay(std::move(relay));
+    ScopeGuard rollback([&]() noexcept { remove_relay(position); });
+    auto &session = **position;
+    asio::co_spawn(control_executor_, session.run(),
                    asio::bind_cancellation_slot(
-                       session->cancellation_slot(), [self = shared_from_this(), session](std::exception_ptr error) {
+                       session.cancellation_slot(), [self = shared_from_this(), position](std::exception_ptr error) {
                            if (error)
                            {
                                PROXY_ERROR_PRINT("Relay task failed reason=%s", exception_description(error).c_str());
                            }
-                           std::erase_if(self->relay_sessions_,
-                                         [session](const auto &owned) { return owned.get() == session; });
+                           self->remove_relay(position);
                            if (self->relay_sessions_.empty())
                            {
                                self->relays_done_.cancel();
@@ -451,58 +523,67 @@ void RelayNode::handle_relay(CtrlCommand command, const AgentPeer &session, cons
             PROXY_DEBUG_PRINT("Relay attach ignored reason=%s", error.what());
             return;
         }
-        for (const auto &relay : relay_sessions_)
+        if (const auto it = endpoints_.find(request.uuid); it != endpoints_.end())
         {
-            if (relay->handle_attach(session, request))
-            {
-                return;
-            }
+            it->second->handle_attach(session, request);
         }
         break;
     }
     case CtrlCommand::RelayCancel:
     case CtrlCommand::RelayReject: {
         const auto &params = *message.params;
-        const CancelRequest request{
-            config::optional_unsigned(params, "request_id"), config::optional_unsigned(params, "uuid", true),
-            config::optional_string(
-                params, "reason", command == CtrlCommand::RelayReject ? "producer rejected relay" : "relay cancelled")};
-        for (const auto &relay : relay_sessions_)
+        const auto request = config::optional_unsigned(params, "request_id", true);
+        const auto uuid = config::optional_unsigned(params, "uuid", true);
+        if (request.has_value() == uuid.has_value() || (command == CtrlCommand::RelayReject && !uuid))
         {
-            if (relay->handle_cancel(command, session, request))
+            throw std::invalid_argument("invalid relay cancellation identity");
+        }
+        auto reason = config::optional_string(
+            params, "reason", command == CtrlCommand::RelayReject ? "producer rejected relay" : "relay cancelled");
+        if (uuid)
+        {
+            if (const auto it = endpoints_.find(*uuid); it != endpoints_.end())
             {
-                return;
+                it->second->handle_cancel(command, session, std::move(reason));
             }
+        }
+        else if (const auto it = requests_.find({session, *request}); it != requests_.end())
+        {
+            it->second->handle_cancel(command, session, std::move(reason));
         }
         break;
     }
     case CtrlCommand::RelayOpen: {
         const auto &params = *message.params;
-        const auto request = config::require_unsigned(params, "request_id");
+        const auto request = config::require_unsigned(params, "request_id", true);
         const auto service = config::message_service(params);
         const auto protocol = config::message_protocol(params);
         const bool multi = params.contains("path");
         try
         {
+            if (params.contains("uuid"))
+            {
+                throw std::invalid_argument("relay.open requires request_id only");
+            }
             RelayRequest values{service, protocol, request};
             if (multi)
             {
                 values.path = params.at("path").get<std::vector<std::string>>();
                 values.epoch = config::require_unsigned(params, "epoch", true);
-                values.uuid = config::optional_unsigned(params, "uuid", true);
                 const auto &path = values.path;
-                if (!request || path.size() < 2 || path.front() != config_.cluster.node_id ||
+                if (path.size() < 2 || path.front() != config_.cluster.node_id ||
                     values.epoch != topology_->epoch())
                 {
                     throw std::invalid_argument("invalid path or stale epoch");
                 }
-                for (const auto &relay : relay_sessions_)
-                {
-                    if (relay->handle_open(session, values))
-                    {
-                        return;
-                    }
-                }
+            }
+            if (const auto it = requests_.find({session, request}); it != requests_.end())
+            {
+                it->second->replay_open(values);
+                return;
+            }
+            if (multi)
+            {
                 start_relay(std::make_unique<MultiSession>(*this, session, std::move(values), true));
             }
             else
@@ -510,24 +591,15 @@ void RelayNode::handle_relay(CtrlCommand command, const AgentPeer &session, cons
                 const auto producer = registry_.find_service(service);
                 if (!producer || producer->protocol != protocol)
                 {
-                    throw std::runtime_error(!producer ? "service unavailable" : "service protocol mismatch");
+                    throw std::runtime_error(!producer ? relay_reason::service_unavailable : relay_reason::protocol_mismatch);
                 }
-                start_relay(std::make_unique<SingleSession>(*this, session, producer->session, std::move(values),
+                start_relay(std::make_unique<SingleSession>(*this, session, AgentPeer{"", producer->id, producer->accessor}, std::move(values),
                                                             producer->traffic));
             }
         }
         catch (const std::exception &error)
         {
-            njson values{{"request_id", request},
-                         {"service", service},
-                         {"protocol", relay_protocol_name(protocol)},
-                         {"reason", error.what()}};
-            if (multi)
-            {
-                values["path"] = params.at("path");
-                values["stage"] = "validate";
-            }
-            send_relay(session, CtrlMessage(CtrlCommand::RelayError, std::move(values)));
+            send_relay_error(session, request, service, protocol, error.what(), multi ? "validate" : "");
         }
         break;
     }
@@ -546,12 +618,10 @@ void RelayNode::handle_relay_peer(CtrlCommand command, const CtrlMessage &messag
         event.stage = config::optional_string(params, "stage", "control");
         event.reason = config::optional_string(params, "reason", "peer closed");
     }
-    for (const auto &relay : relay_sessions_)
+    if (const auto it = flows_.find({event.epoch, event.flow_id}); it != flows_.end())
     {
-        if (relay->handle_peer(command, event))
-        {
-            return;
-        }
+        it->second->handle_peer(command, event);
+        return;
     }
     if (command != CtrlCommand::RelayPeerOpen)
     {
@@ -569,7 +639,7 @@ void RelayNode::handle_relay_peer(CtrlCommand command, const CtrlMessage &messag
         const auto service = registry_.find_service(service_name);
         if (!service || service->protocol != protocol)
         {
-            throw std::runtime_error(!service ? "service unavailable" : "service protocol mismatch");
+            throw std::runtime_error(!service ? relay_reason::service_unavailable : relay_reason::protocol_mismatch);
         }
         RelayRequest request{service_name, protocol};
         request.epoch = event.epoch;
@@ -577,7 +647,7 @@ void RelayNode::handle_relay_peer(CtrlCommand command, const CtrlMessage &messag
         request.peer = event.source;
         request.accessor = config::optional_string(params, "accessor", "");
         start_relay(
-            std::make_unique<MultiSession>(*this, service->session, std::move(request), false, service->traffic));
+            std::make_unique<MultiSession>(*this, AgentPeer{"", service->id, service->accessor}, std::move(request), false, service->traffic));
     }
     catch (const std::exception &error)
     {
@@ -610,6 +680,27 @@ asio::awaitable<void> RelayNode::stop_relays()
     }
 }
 
+void RelayNode::send_relay_error(const AgentPeer &route, std::uint64_t request, const std::string &service,
+                                 RelayProtocol protocol, const std::string &reason, std::string_view stage,
+                                 std::string_view destination)
+{
+    njson values{{"request_id", request}, {"reason", reason}};
+    if (!stage.empty())
+    {
+        values["stage"] = stage;
+    }
+    if (reason == relay_reason::service_unavailable || reason == relay_reason::protocol_mismatch)
+    {
+        values["service"] = service;
+        values["protocol"] = relay_protocol_name(protocol);
+        if (!destination.empty())
+        {
+            values["destination"] = destination;
+        }
+    }
+    send_relay(route, CtrlMessage(CtrlCommand::RelayError, std::move(values)));
+}
+
 bool RelayNode::send_relay(const AgentPeer &route, CtrlMessage message)
 {
     auto &params = *message.params;
@@ -621,7 +712,7 @@ bool RelayNode::send_relay(const AgentPeer &route, CtrlMessage message)
     }
     if (route.node.empty())
     {
-        const auto session = route.local.lock();
+        const auto session = registry_.find_session(route.session_id);
         if (!session)
         {
             return false;
@@ -649,14 +740,9 @@ void RelayNode::handle_cluster_relay(CtrlCommand command, CtrlMessage message)
             handle_relay(command, AgentPeer{source, id, config::optional_string(params, "accessor", "")}, message);
         }
         return;
-    case CtrlCommand::RelayDetach: {
-        const AgentPeer peer{source, id, {}};
-        for (const auto &relay : relay_sessions_)
-        {
-            relay->control_disconnected(peer);
-        }
+    case CtrlCommand::RelayDetach:
+        detach({source, id, {}});
         return;
-    }
     case CtrlCommand::RelayOpened:
     case CtrlCommand::RelayReady:
     case CtrlCommand::RelayClosed:

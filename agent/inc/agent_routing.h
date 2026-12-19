@@ -8,6 +8,7 @@
 #include <chrono>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <unordered_set>
 
 class AgentRouting
 {
@@ -25,8 +26,25 @@ class AgentRouting
     bool set_required_targets(ProbeSet::Targets targets);
     void begin_request(std::uint64_t request_id, Clock::time_point now);
     bool request_pending(Clock::time_point now) const noexcept;
-    bool accept_snapshot(const nlohmann::json &snapshot, Clock::time_point now);
+    /** @brief Work required after accepting a snapshot on control_io. */
+    struct SnapshotChanges
+    {
+        bool targets = false;
+        bool sessions = false;
+    };
+    /**
+     * @brief Validate and replace the pending topology snapshot.
+     * @param snapshot Topology response including request identity.
+     * @param now Control-domain receipt time.
+     * @param changes Optional probe and session work to perform on success.
+     * @param primary Keep this connected Node as a probe target even during a membership change.
+     * @return True if the response replaced the snapshot.
+     */
+    bool accept_snapshot(const nlohmann::json &snapshot, Clock::time_point now, SnapshotChanges *changes = nullptr,
+                         std::string_view primary = {});
     void invalidate_snapshot();
+    /** @brief Copy validated membership for transfer_io without sharing mutable topology state. */
+    std::unordered_set<std::string> members() const;
     std::uint64_t epoch() const noexcept
     {
         return snapshot_.epoch;
@@ -37,7 +55,7 @@ class AgentRouting
     // Must be awaited on the Agent control io_context, like refresh_probes().
     asio::awaitable<void> close();
     /**
-     * @brief Reuse the destination cache or calculate and log candidate paths on control_io.
+     * @brief Select a configured, cached or minimum-cost path on control_io.
      * @param service Service name and protocol included in diagnostic logs.
      * @param destination Destination Node identity used as the shared cache key.
      * @param path Preferred complete Node path, checked before the automatic destination cache.
@@ -54,7 +72,6 @@ class AgentRouting
     static constexpr std::size_t MAX_SNAPSHOT_ENTRIES = 65536;
     static constexpr std::size_t MAX_SNAPSHOT_NODES = 1024;
 
-    static constexpr std::size_t MAX_LOGGED_CANDIDATES = 3;
     static constexpr std::size_t PATH_CACHE_CAPACITY = 16;
     static constexpr auto PATH_CACHE_TTL = std::chrono::seconds(15);
 
@@ -88,11 +105,11 @@ class AgentRouting
         std::uint64_t version = 0;
     };
 
-    /** @brief Compute one path per measured ingress to this destination, ordered by cost and Nodes. */
-    std::vector<RouteGraph::Path> candidate_paths(const std::string &destination, Clock::time_point now) const;
+    /** @brief Search all measured entries together for the lowest-cost route to one destination. */
+    std::optional<RouteGraph::Path> best_path(const std::string &destination, Clock::time_point now) const;
     /** @brief Check a validated nonempty path against current topology and measurements on control_io. */
     bool path_available(const std::vector<std::string> &path, const std::string &destination,
-                        Clock::time_point now) const;
+                        Clock::time_point now, bool configured) const;
     RouteGraph graph(Clock::time_point now) const;
     double bandwidth_penalty(const std::string &node, Clock::time_point now) const;
     std::vector<RouteGraph::Entry> measured_entries() const;

@@ -310,8 +310,8 @@ int main()
         expect_round_trip(second_probe, payload);
 
         udp::socket same_ip(probe_io, udp::endpoint(asio::ip::address_v4::loopback(), 0));
-        udp::socket other_ip(probe_io, udp::endpoint(asio::ip::make_address("127.0.0.2"), 0));
-        for (auto *client : {&same_ip, &other_ip})
+        udp::socket other_client(probe_io, udp::endpoint(asio::ip::make_address(alternate_udp_client), 0));
+        for (auto *client : {&same_ip, &other_client})
         {
             client->connect(probe.remote_endpoint());
             client->non_blocking(true);
@@ -320,7 +320,7 @@ int main()
         // Keep all three clients live and interleave them after the last sender changed.
         expect_round_trip(probe, payload);
         expect_round_trip(same_ip, BytesBuf{1, 3, 5});
-        expect_round_trip(other_ip, BytesBuf{2, 4, 6});
+        expect_round_trip(other_client, BytesBuf{2, 4, 6});
         expect_round_trip(probe, payload);
 
         // Idle cancellation must release the real Node pair and both Agent roles, including self-service.

@@ -12,7 +12,7 @@
 TEST_MEMBER(NodeConnection, channel_)
 TEST_MEMBER(RelayAgent, connection_)
 TEST_MEMBER(RelayAgent, control_)
-TEST_MEMBER(AgentControl, running_)
+TEST_MEMBER(AgentControl, registrations_)
 TEST_MEMBER(AgentControl, service_locations_)
 TEST_MEMBER(AgentControl, next_request_id_)
 
@@ -30,10 +30,10 @@ void require(bool value, const char *reason)
     }
 }
 
-template <class Predicate> asio::awaitable<void> wait_for(Predicate predicate)
+template <class Predicate> asio::awaitable<void> wait_for(Predicate predicate, Clock::duration timeout = 2s)
 {
     asio::steady_timer timer(co_await asio::this_coro::executor);
-    const auto deadline = Clock::now() + 2s;
+    const auto deadline = Clock::now() + timeout;
     while (!predicate())
     {
         require(Clock::now() < deadline, "Control connection condition timed out");
@@ -64,7 +64,8 @@ class Peer
             {
                 co_await channel->start({});
                 const auto identify = co_await channel->async_receive();
-                require(identify.type() == CtrlCommand::ServerIdentify, "Missing server.identify");
+                require(identify.type() == CtrlCommand::ServerIdentify && config::message_params(identify).empty(),
+                        "Expected a plain server.identify on every connection");
                 ++identified;
                 if (!hold_identification)
                 {
@@ -72,7 +73,9 @@ class Peer
                 }
                 while (acceptor.is_open())
                 {
-                    co_await channel->async_receive();
+                    auto message = co_await channel->async_receive();
+                    require(message.type() == CtrlCommand::ServiceRegister, "Producer submitted a discovery request");
+                    registrations.push_back(config::message_params(message));
                 }
             }
             catch (const asio::system_error &)
@@ -104,7 +107,54 @@ class Peer
     bool hold_identification = false;
     std::size_t accepted = 0;
     std::size_t identified = 0;
+    std::vector<njson> registrations;
 };
+
+asio::awaitable<void> verify_registration(Peer &peer, AgentControl &control)
+{
+    const auto &sent = peer.registrations;
+    const auto &pending = test_access::AgentControl_registrations_(control);
+    co_await wait_for([&] { return sent.size() == 4; });
+    const auto reply = [&](std::size_t index, std::string code, std::string reason) {
+        auto params = sent.at(index);
+        if (!code.empty())
+        {
+            params["code"] = code;
+        }
+        if (!reason.empty())
+        {
+            params["reason"] = reason;
+        }
+        peer.channel->send(CtrlMessage(reason.empty() ? CtrlCommand::ServiceOk : CtrlCommand::ServiceError,
+                                       std::move(params)));
+    };
+    const auto start = Clock::now();
+    reply(0, "name_conflict", "previous session");
+    reply(0, "", "");
+    reply(1, "global_limit", "busy");
+    reply(2, "session_limit", "service capacity reached");
+    reply(3, "", "service capacity reached"); // Diagnostic text alone cannot authorize a retry.
+    co_await wait_for([&] { return sent.size() >= 6; }, 6s);
+    require(Clock::now() - start >= 4s && pending.size() == 2, "Registration retries did not follow the discovery tick");
+    for (const auto i : {4U, 5U})
+    {
+        const auto original = sent[i].at("service") == "conflict" ? 0U : 1U;
+        require(sent[i].at("service") == sent[original].at("service") &&
+                    sent[i].at("protocol") == sent[original].at("protocol") &&
+                    sent[i].at("request_id") != sent[original].at("request_id"),
+                "Registration retry used a stale request or retried a terminal result");
+        if (original == 0)
+        {
+            reply(i, "name_conflict", "previous session");
+        }
+        else
+        {
+            reply(i, "", "");
+        }
+    }
+    co_await wait_for([&] { return pending.empty(); });
+    require(sent.size() == 6 && peer.accepted == 1, "Conflict deadline did not terminate retries on the live primary");
+}
 
 asio::awaitable<void> exercise(NodeConnection &connection, Peer &primary, Peer &entry,
                                std::shared_ptr<RelayAgent> agent)
@@ -114,7 +164,7 @@ asio::awaitable<void> exercise(NodeConnection &connection, Peer &primary, Peer &
     primary.identify_node();
     co_await wait_for([&] { return connection.ready(); });
     auto &control = test_access::RelayAgent_control_(*agent);
-    test_access::AgentControl_running_(control) = true;
+    co_await verify_registration(primary, control);
     const ServiceKey service{"ready-entry", RelayProtocol::Tcp};
     const auto request = test_access::AgentControl_next_request_id_(control);
     for (unsigned i = 0; i < 10; ++i)
@@ -144,10 +194,18 @@ asio::awaitable<void> exercise(NodeConnection &connection, Peer &primary, Peer &
     primary.hold_identification = false;
     primary.channel->disconnect();
     co_await wait_for([&] { return connection.ready() && connection.node_id() == primary.node; });
+    co_await wait_for([&] { return primary.registrations.size() == 10; });
+    auto rejected = primary.registrations.back();
+    rejected["code"] = "global_limit";
+    rejected["reason"] = "capacity exhausted";
+    primary.channel->send(CtrlMessage(CtrlCommand::ServiceError, std::move(rejected)));
+    const auto &registrations = test_access::AgentControl_registrations_(control);
+    co_await wait_for([&] { return registrations.at({"accepted", RelayProtocol::Tcp}).request == 0; });
     primary.hold_identification = true;
     primary.channel->disconnect();
     co_await wait_for([&] { return primary.identified == 3; });
     require(!connection.ready(), "Primary retry skipped identification");
+    require(registrations.empty(), "Pending registration survived control disconnect");
     const auto channel = test_access::NodeConnection_channel_(connection);
     co_await test_agent::stop_from_owner(agent);
     require(!connection.ready() && channel.expired(), "Stop did not drain the sole primary control");
@@ -176,11 +234,18 @@ int main()
         AgentConfig config;
         config.host = "127.0.0.1";
         config.port = primary.acceptor.local_endpoint().port();
+        config.reconnect_initial_delay = 50ms;
         config.channel.disconnect_timeout = 100ms;
+        config.channel.heartbeat_interval = 100ms;
+        config.channel.heartbeat_timeout = 500ms;
+        for (const auto name : {"conflict", "full", "limited", "accepted"})
+        {
+            config.services.push_back({name, "127.0.0.1", 1, RelayProtocol::Tcp});
+        }
         asio::io_context transfer(1);
         auto agent = std::make_shared<RelayAgent>(io, transfer, client, config);
         auto &connection = test_access::RelayAgent_connection_(*agent);
-        connection.start();
+        agent->start();
         auto primary_done = asio::co_spawn(io, primary.run(), asio::use_future);
         auto entry_done = asio::co_spawn(io, entry.run(), asio::use_future);
         auto result = asio::co_spawn(io, exercise(connection, primary, entry, agent), asio::use_future);
@@ -200,7 +265,7 @@ int main()
         const std::weak_ptr<RelayAgent> owner = agent;
         agent.reset();
         require(owner.expired(), "Drained connection or background task retained the Agent");
-        std::cout << "[PASS] Primary identification, ten logical entrances, reconnect cancellation, drain and owner release\n";
+        std::cout << "[PASS] Primary identification, Producer retries, ten logical entrances, reconnect and drain\n";
         return 0;
     }
     catch (const std::exception &error)

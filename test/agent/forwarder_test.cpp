@@ -20,6 +20,7 @@ TEST_MEMBER(AgentControl, running_)
 TEST_MEMBER(AgentControl, service_locations_)
 TEST_MEMBER(Forwarder, datagram_forwards_)
 TEST_MEMBER(Forwarder, relays_)
+TEST_MEMBER(Forwarder, udp_opening_)
 TEST_MEMBER(Forwarder, active_tasks_)
 TEST_MEMBER(AgentSession, data)
 TEST_MEMBER(AgentSession, reason)
@@ -66,6 +67,8 @@ asio::awaitable<CtrlMessage> command(TLSChannel &peer, CtrlCommand expected)
         if (message.type() == expected)
             co_return message;
         require(message.type() == CtrlCommand::RelayCancel, "Unexpected relay control command");
+        require(message.params->contains("uuid") != message.params->contains("request_id"),
+                "Cancellation must carry a single session identity");
     }
 }
 
@@ -82,7 +85,7 @@ asio::awaitable<Attached> attach(Forwarder &owner, TLSChannel &peer, const Serve
 {
     const auto opened = co_await command(peer, CtrlCommand::RelayOpen);
     const auto request = opened.params->at("request_id").get<std::uint64_t>();
-    njson endpoint{{"protocol", "udp"}, {"request_id", request}, {"uuid", uuid}, {"ticket", uuid + 1},
+    njson endpoint{{"request_id", request}, {"uuid", uuid}, {"ticket", uuid + 1},
                    {"session_id", uuid + 2}, {"network_ports", test_node_address("127.0.0.1").to_params().at("network_ports")},
                    {"data_port", node.local_endpoint().port()}};
     if (multi)
@@ -121,10 +124,10 @@ asio::awaitable<void> reply(udp::socket &node, const Attached &session, const By
 void ready(Forwarder &owner, const ServerRoute &route, const Attached &session)
 {
     owner.relay_message(route, CtrlMessage(CtrlCommand::RelayReady,
-                                          njson{{"protocol", "udp"}, {"uuid", session.uuid}}));
+                                          njson{{"uuid", session.uuid}}));
 }
 
-asio::awaitable<void> exercise(asio::io_context &control, asio::io_context &transfer,
+asio::awaitable<void> exercise(std::shared_ptr<RelayAgent> &agent, asio::io_context &control, asio::io_context &transfer,
                                asio::ssl::context &server_ssl, asio::ssl::context &client_ssl)
 {
     // Both contexts are pumped by one thread. Sessions still select through control_io.
@@ -140,7 +143,7 @@ asio::awaitable<void> exercise(asio::io_context &control, asio::io_context &tran
     config.relay_open_timeout = 300ms;
     config.forwards = {{"udp-test", "127.0.0.1", 0, RelayProtocol::Udp},
                        {"udp-test", "127.0.0.1", 0, RelayProtocol::Udp}};
-    auto agent = std::make_shared<RelayAgent>(control, transfer, client_ssl, config);
+    agent = std::make_shared<RelayAgent>(control, transfer, client_ssl, config);
     auto &owner = *test_access::RelayAgent_forwarder_(*agent);
     auto &connection = test_access::RelayAgent_connection_(*agent);
     test_access::NodeConnection_connected_(connection) = true;
@@ -160,7 +163,7 @@ asio::awaitable<void> exercise(asio::io_context &control, asio::io_context &tran
     udp::socket node(transfer, {asio::ip::address_v4::loopback(), 0});
     udp::socket a(transfer, {asio::ip::address_v4::loopback(), 0});
     udp::socket b(transfer, {asio::ip::address_v4::loopback(), 0});
-    udp::socket c(transfer, {asio::ip::make_address("127.0.0.2"), 0});
+    udp::socket c(transfer, {asio::ip::make_address(alternate_udp_client), 0});
     a.connect(forwards[0].listener_socket.local_endpoint());
     b.connect(a.remote_endpoint());
     c.connect(a.remote_endpoint());
@@ -180,10 +183,12 @@ asio::awaitable<void> exercise(asio::io_context &control, asio::io_context &tran
     require(!std::get<1>(test_access::AgentSession_data(*held)).first_packet,
             "First packet was retained after successful forwarding");
 
-    // Empty first packet and different-IP client both create their own associations.
+    // Empty first packet and an independent client both create their own associations.
     const BytesBuf empty;
     co_await b.async_send(asio::buffer(empty), asio::use_awaitable);
     const auto sb = co_await attach(owner, *peer, route, node, 200);
+    owner.relay_message(route, CtrlMessage(CtrlCommand::RelayError,
+                                          njson{{"request_id", 99999U}, {"uuid", sb.uuid}, {"reason", "unrelated"}}));
     ready(owner, route, sb);
     co_await forwarded(node, sb, empty);
     co_await c.async_send(asio::buffer(dropped), asio::use_awaitable);
@@ -238,8 +243,9 @@ asio::awaitable<void> exercise(asio::io_context &control, asio::io_context &tran
     co_await opening.async_send(asio::buffer(first), asio::use_awaitable);
     const auto sf = co_await attach(owner, *peer, route, node, 600);
     // Represent 99 other opening business tasks; together with sf this fills the fixed 100 slots.
-    for (std::uint64_t id = 10000; id < 10099; ++id)
-        sessions.emplace(id, sessions.at(sf.request));
+    auto &opening_count = test_access::Forwarder_udp_opening_(owner);
+    require(opening_count == 1, "Ready sessions consumed opening capacity");
+    opening_count += 99;
     udp::socket limited(transfer, udp::v4());
     limited.connect(b.remote_endpoint());
     co_await limited.async_send(asio::buffer(first), asio::use_awaitable);
@@ -249,7 +255,7 @@ asio::awaitable<void> exercise(asio::io_context &control, asio::io_context &tran
     co_await forwarded(node, sd, dropped);
     auto failed = sessions.at(sf.request);
     owner.relay_message(route, CtrlMessage(CtrlCommand::RelayError,
-        njson{{"protocol", "udp"}, {"request_id", sf.request}, {"reason", "test failure"}}));
+        njson{{"request_id", sf.request}, {"reason", "test failure"}}));
     co_await pause(10ms);
     require(!sessions.contains(sf.request) && !forwards[1].clients.contains(opening.local_endpoint()) &&
                 !std::get<1>(test_access::AgentSession_data(*failed)).first_packet,
@@ -267,7 +273,8 @@ asio::awaitable<void> exercise(asio::io_context &control, asio::io_context &tran
     ready(owner, route, after_ready);
     co_await forwarded(node, after_ready, first);
     require(after_ready.request != sf.request, "Ready UDP setup did not release opening capacity");
-    std::erase_if(sessions, [](const auto &entry) { return entry.first >= 10000; });
+    require(opening_count == 99, "Opening count drifted after failure or readiness");
+    opening_count -= 99;
 
     // Empty outbound packets alone also maintain the association.
     for (int i = 0; i < 5; ++i)
@@ -300,6 +307,8 @@ asio::awaitable<void> exercise(asio::io_context &control, asio::io_context &tran
             "Idle expiry retained sessions or client indexes");
     co_await reply(node, sd, dropped);
     co_await no_packet(a);
+    // Late replies to expired associations may leave ICMP port-unreachable errors on the mock socket.
+    node = udp::socket(transfer, {asio::ip::address_v4::loopback(), 0});
     co_await a.async_send(asio::buffer(first), asio::use_awaitable);
     const auto fresh = co_await attach(owner, *peer, route, node, 700);
     ready(owner, route, fresh);
@@ -322,8 +331,10 @@ asio::awaitable<void> exercise(asio::io_context &control, asio::io_context &tran
     for (const auto &[id, session] : sessions)
         require(!test_access::AgentSession_reason(*session).empty(), "Service migration left old sessions alive");
     owner.control_disconnected();
-    co_await owner.async_stop();
-    co_await owner.async_stop();
+    owner.stop();
+    owner.stop();
+    co_await owner.close();
+    co_await owner.close();
     require(sessions.empty() && forwards[0].clients.empty() && forwards[1].clients.empty() &&
                 test_access::Forwarder_active_tasks_(owner) == 0, "Shutdown did not drain UDP resources");
     for (;;)
@@ -348,7 +359,8 @@ asio::awaitable<void> exercise(asio::io_context &control, asio::io_context &tran
     config.udp_idle_timeout = 60s;
     auto second = std::make_unique<Forwarder>(*agent, transfer.get_executor(), client_ssl, config);
     second->start();
-    co_await second->async_stop();
+    second->stop();
+    co_await second->close();
     require(test_access::Forwarder_active_tasks_(*second) == 0, "Unstarted idle task prevented shutdown");
 }
 } // namespace
@@ -366,7 +378,9 @@ int main()
         client_ssl.use_certificate_chain_file((data / "tls_channel_test_client.pem").string());
         client_ssl.use_private_key_file((data / "tls_channel_test_client.key").string(), asio::ssl::context::pem);
         asio::io_context control(1), transfer(1);
-        auto result = asio::co_spawn(transfer, exercise(control, transfer, server_ssl, client_ssl), asio::use_future);
+        // Keep the owner alive until pumping stops, including assertion failures in exercise().
+        std::shared_ptr<RelayAgent> agent;
+        auto result = asio::co_spawn(transfer, exercise(agent, control, transfer, server_ssl, client_ssl), asio::use_future);
         const auto deadline = std::chrono::steady_clock::now() + 8s;
         while (result.wait_for(0ms) != std::future_status::ready)
         {

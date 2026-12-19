@@ -187,10 +187,10 @@ def main() -> None:
             # Allow discovery, control connections and a background poll without business traffic.
             ready(http)
             time.sleep(5.2)
-            assert 'Routes service=' not in consumer_output(), 'idle Agent still calculates service paths'
+            assert 'Route service=' not in consumer_output(), 'idle Agent still calculates service paths'
             for protocol, port in (('tcp', forward_tcp), ('tls', forward_tls)):
                 snapshot = ready(port)
-                prefix = f'Routes service=dashboard-{protocol}/{protocol} ->'
+                prefix = f'Route service=dashboard-{protocol}/{protocol} destination='
                 # Consecutive connections share the destination cache.
                 for _ in range(2):
                     before = consumer_output().count(prefix)
@@ -200,11 +200,14 @@ def main() -> None:
                     assert consumer_output().count(prefix) == before, 'cached destination was recalculated'
                 names = {s['service'] for n in snapshot['nodes'] for s in n['service_traffic']}
                 assert names == {'dashboard-tcp', 'dashboard-tls'}, names
+            measured = re.compile(
+                r'Route service=\S+ destination=(\S+) cost=(\d+(?:\.\d+)?(?:e[+-]?\d+)?) agent(?: -> \S+)* -> \1$',
+                re.MULTILINE)
             if probes_available:
                 deadline = time.monotonic() + 10
                 while time.monotonic() < deadline:
                     get(forward_tls, '/')
-                    if 'Route #1 cost=' in consumer_output():
+                    if measured.search(consumer_output()):
                         break
                     time.sleep(0.1)
                 else:
@@ -237,29 +240,12 @@ def main() -> None:
             consumer_log.seek(0)
             output = consumer_log.read()
             lines = output.splitlines()
-            calculations = [index for index, line in enumerate(lines) if 'Routes service=' in line]
+            calculations = [line for line in lines if 'Route service=' in line]
             assert calculations, 'missing route calculation result'
-            for index in calculations:
-                assert lines[index].startswith('[DEB]'), 'route diagnostics leaked into INF'
-                service = lines[index].split('Routes service=', 1)[1].split(' ->', 1)[0]
-                if 'candidates=0' in lines[index]:
-                    assert 'cost=unavailable' in lines[index], 'missing unavailable route result'
-                    continue
-                paths = []
-                for line in lines[index + 1:]:
-                    if 'Routes service=' in line:
-                        break
-                    if f'service={service}' in line and 'Route #' in line:
-                        paths.append(line)
-                assert paths, 'route calculation has no result'
-                assert len(paths) <= 3, 'too many logged route candidates'
-                costs = []
-                for rank, line in enumerate(paths, 1):
-                    match = re.search(r'Route #(\d+) cost=(\d+\.\d{3}) service=\S+: (agent -> .+?)(?: (\*))?$', line)
-                    assert match and int(match[1]) == rank, 'route candidates lack ranks or ASCII paths'
-                    assert (match[4] == '*') == (rank == 1), 'recommended route marker is not at the end of rank 1'
-                    costs.append(float(match[2]))
-                assert costs == sorted(costs), 'logged candidates are not ordered by cost'
+            for line in calculations:
+                assert line.startswith('[DEB]'), 'route diagnostics leaked into INF'
+                assert measured.search(line) or re.search(
+                    r'Route service=\S+ destination=\S+ cost=unavailable$', line), line
             assert 'Control [+]' in output, 'missing control connection log'
             relay_events = []
             for line in lines:

@@ -3,7 +3,8 @@
 #include <algorithm>
 #include <asio/experimental/awaitable_operators.hpp>
 #include <random>
-#include <vector>
+#include <map>
+#include <unordered_map>
 
 /**
  * @brief Define a master-room participant on control_io.
@@ -42,17 +43,18 @@ class ClusterRoom
     /** @brief Retain a participant and publish membership if its identity is already known. */
     void join(std::unique_ptr<ClusterParticipant> participant)
     {
-        const bool ready = !participant->node_id().empty();
-        participants_.push_back(std::move(participant));
-        if (ready)
+        auto *member = participant.get();
+        participants_.emplace(member, std::move(participant));
+        if (!member->node_id().empty())
         {
-            publish_members();
+            ready(*member);
         }
     }
 
-    /** @brief Publish membership after a remote participant finishes joining. */
-    void ready()
+    /** @brief Index an authenticated member exactly once, before publishing its presence. */
+    void ready(ClusterParticipant &member)
     {
+        members_.emplace(member.node_id(), &member);
         publish_members();
     }
 
@@ -60,16 +62,15 @@ class ClusterRoom
     bool available(std::string_view node_id) const
     {
         return !node_id.empty() && node_id.size() <= cluster_max_node_id_length &&
-               node_id != cluster_broadcast_target && std::ranges::none_of(participants_, [&](const auto &participant) {
-                   return participant->node_id() == node_id;
-               });
+               node_id != cluster_broadcast_target && !members_.contains(node_id);
     }
 
     /** @brief Release a participant, wake shutdown, and publish membership when appropriate. */
     void leave(ClusterParticipant &participant)
     {
         const auto was_ready = !participant.node_id().empty();
-        std::erase_if(participants_, [leaving = &participant](const auto &owned) { return owned.get() == leaving; });
+        members_.erase(participant.node_id());
+        participants_.erase(&participant);
         changed_.cancel();
         if (was_ready && !stopping_)
         {
@@ -108,29 +109,25 @@ class ClusterRoom
 
         if (target != cluster_broadcast_target)
         {
-            const auto participant = std::ranges::find_if(
-                participants_, [&](const auto &candidate) { return candidate->node_id() == target; });
-            if (participant != participants_.end())
+            if (const auto it = members_.find(target); it != members_.end())
             {
-                (*participant)->deliver(std::move(message));
+                it->second->deliver(std::move(message));
+            }
+            else
+            {
+                PROXY_DEBUG_PRINT("Cluster target unavailable target=%s command=%s", target.c_str(),
+                                  message.command.c_str());
             }
             return;
         }
-
-        for (const auto &participant : participants_)
-        {
-            if (!participant->node_id().empty() && participant->node_id() != source)
-            {
-                participant->deliver(message);
-            }
-        }
+        broadcast(source, std::move(message));
     }
 
     /** @brief Stop remote participants and await their removal before releasing the room. */
     asio::awaitable<void> async_stop()
     {
         stopping_ = true;
-        for (const auto &participant : participants_)
+        for (const auto &[_, participant] : participants_)
         {
             participant->stop();
         }
@@ -139,39 +136,57 @@ class ClusterRoom
             changed_.expires_at(std::chrono::steady_clock::time_point::max());
             co_await changed_.async_wait(use_nothrow_awaitable);
         }
+        members_.clear();
         participants_.clear();
     }
 
   private:
+    void broadcast(std::string_view source, CtrlMessage message)
+    {
+        // The last recipient can take ownership without a deep copy.
+        ClusterParticipant *last = nullptr;
+        for (const auto &[id, participant] : members_)
+        {
+            if (id == source)
+                continue;
+            if (last)
+                last->deliver(message);
+            last = participant;
+        }
+        if (last)
+            last->deliver(std::move(message));
+    }
+
     void publish_members()
     {
         njson members = njson::array();
-        for (const auto &participant : participants_)
+        for (const auto &[id, participant] : members_)
         {
-            if (!participant->node_id().empty())
-            {
-                auto member = participant->address().to_params();
-                member["node_id"] = participant->node_id();
-                members.push_back(std::move(member));
-            }
+            auto member = participant->address().to_params();
+            member["node_id"] = id;
+            members.push_back(std::move(member));
         }
-        std::sort(members.begin(), members.end(), [](const njson &left, const njson &right) {
-            return left.at("node_id").get_ref<const std::string &>() <
-                   right.at("node_id").get_ref<const std::string &>();
-        });
 
         ++version_;
         CtrlMessage message{CtrlCommand::TopologyMembers, njson{{"epoch", epoch_},
                                                                 {"version", version_},
                                                                 {"master", master_id_},
                                                                 {"members", std::move(members)},
-                                                                {"target", master_id_}}};
-        deliver(master_id_, message);
-        (*message.params)["target"] = cluster_broadcast_target;
-        deliver(master_id_, std::move(message));
+                                                                {"source", master_id_}}};
+        WireMessage::validate(message, cluster_max_message_length);
+        auto *master = members_.at(master_id_);
+        if (members_.size() == 1)
+            master->deliver(std::move(message));
+        else
+        {
+            master->deliver(message);
+            broadcast(master_id_, std::move(message));
+        }
     }
 
-    std::vector<std::unique_ptr<ClusterParticipant>> participants_;
+    std::unordered_map<ClusterParticipant *, std::unique_ptr<ClusterParticipant>> participants_;
+    // The owning entry outlives its immutable node_id and the borrowed index key.
+    std::map<std::string_view, ClusterParticipant *> members_;
     std::string master_id_;
     std::uint64_t epoch_;
     std::uint64_t version_ = 0;
@@ -253,7 +268,7 @@ class ClusterSession : public ClusterParticipant
                 address_ = NodeAddress::from_params(params, "cluster.join");
                 node_id_ = std::move(node_id);
                 deliver(CtrlMessage{CtrlCommand::ClusterJoined});
-                room_.ready();
+                room_.ready(*this);
                 PROXY_INFO_PRINT("Cluster [+] node=%s peer=%.*s address=%s", node_id_.c_str(),
                                  static_cast<int>(channel_->peer().size()), channel_->peer().data(),
                                  address_.address_for("default").c_str());

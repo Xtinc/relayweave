@@ -5,8 +5,9 @@
 #include "member_access.h"
 
 TEST_MEMBER(AgentRouting, probes_)
-TEST_MEMBER(AgentRouting, candidate_paths)
+TEST_MEMBER(AgentRouting, best_path)
 TEST_MEMBER(ProbeSet, resolved_)
+TEST_MEMBER(ProbeSet, addresses_)
 TEST_MEMBER(ProbeSet, icmp_)
 TEST_MEMBER(ICMP, sessions_)
 
@@ -19,11 +20,8 @@ struct Fixture : AgentRouting
     asio::io_context &io;
 };
 
-// Populate existing measurement state without opening raw sockets or changing
-// the production route calculator's inputs. All candidates use measured_entries().
-inline std::vector<RouteGraph::Path> candidates(AgentRouting &routing, asio::io_context &io, const std::string &destination,
-                                                AgentRouting::Clock::time_point now,
-                                                std::span<const RouteGraph::Entry> entries)
+// Inject samples without starting raw sockets or computing an unused route.
+inline void set_measurements(AgentRouting &routing, asio::io_context &io, std::span<const RouteGraph::Entry> entries)
 {
     auto &probes = test_access::AgentRouting_probes_(routing);
     auto &icmp = test_access::ProbeSet_icmp_(probes);
@@ -33,29 +31,26 @@ inline std::vector<RouteGraph::Path> candidates(AgentRouting &routing, asio::io_
         icmp.emplace(io, std::chrono::seconds(1), LinkQuality::scoring_timeout);
     }
     auto &sessions = test_access::ICMP_sessions_(*icmp);
-    sessions.clear();
+    // Live ICMP coroutines may still borrow sessions. Hide old samples by replacing only the ID mapping.
     resolved.clear();
+    auto &addresses = test_access::ProbeSet_addresses_(probes);
+    addresses.clear();
     const auto sampled = LinkQuality::Clock::now();
-    std::uint32_t address = 0x7f000001;
+    std::uint32_t address = 0xc0000201; // Synthetic TEST-NET-1 samples, separate from live loopback probes.
     for (const auto &entry : entries)
     {
         const asio::ip::address_v4 destination(address++);
         resolved[destination] = {entry.node};
+        addresses.emplace(entry.node, destination);
         auto &session = sessions.try_emplace(destination, io).first->second;
         auto &quality = session.state.quality;
+        quality = LinkQuality{};
         quality.record(true, entry.access_cost, sampled - LinkQuality::half_life);
         for (int sample = 0; sample < 32; ++sample)
         {
             quality.record(true, entry.access_cost, sampled);
         }
     }
-    return test_access::AgentRouting_candidate_paths(routing, destination, now);
-}
-inline std::vector<RouteGraph::Path> candidates(Fixture &routing, const std::string &destination,
-                                                AgentRouting::Clock::time_point now,
-                                                std::span<const RouteGraph::Entry> entries)
-{
-    return candidates(routing, routing.io, destination, now, entries);
 }
 } // namespace test_routing
 #endif

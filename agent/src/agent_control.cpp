@@ -2,8 +2,6 @@
 #include "agent_routing.h"
 #include "forwarder.h"
 #include "node_connection.h"
-#include <map>
-#include <unordered_set>
 
 AgentControl::AgentControl(asio::any_io_executor control_executor, asio::any_io_executor transfer_executor,
                            const AgentConfig &config, NodeConnection &connection, AgentRouting &routing,
@@ -21,11 +19,10 @@ AgentControl::AgentControl(asio::any_io_executor control_executor, asio::any_io_
 void AgentControl::start()
 {
     running_ = true;
-    if (config_.forwards.empty())
+    if (config_.forwards.empty() && config_.services.empty())
     {
         return;
     }
-    update_probe_targets();
     discovery_active_ = true;
     try
     {
@@ -48,6 +45,7 @@ void AgentControl::start()
 void AgentControl::stop()
 {
     running_ = false;
+    registrations_.clear();
     discovery_timer_.cancel();
 }
 
@@ -61,32 +59,48 @@ asio::awaitable<void> AgentControl::close()
 
 asio::awaitable<void> AgentControl::discovery_loop()
 {
-    auto next_poll = AgentRouting::Clock::now();
+    constexpr auto interval = std::chrono::seconds(5);
+    auto next_poll = Clock::now() + interval;
     while (running_)
     {
-        const auto now = AgentRouting::Clock::now();
+        const auto now = Clock::now();
         if (now >= next_poll)
         {
-            query_topology();
-            query_services(true);
-            next_poll = now + std::chrono::seconds(5);
-        }
-
-        try
-        {
-            if (!co_await routing_.refresh_probes())
+            next_poll = now + interval;
+            for (auto &[service, registration] : registrations_)
             {
-                continue;
+                if (!registration.request)
+                    register_service(service, registration);
+            }
+            if (!config_.forwards.empty())
+            {
+                query_topology();
+                query_services(true);
             }
         }
-        catch (const std::exception &exception)
+
+        if (!config_.forwards.empty())
         {
-            PROXY_ERROR_PRINT("Routing refresh failed reason=%s", exception.what());
+            try
+            {
+                if (!co_await routing_.refresh_probes())
+                {
+                    continue;
+                }
+            }
+            catch (const std::exception &exception)
+            {
+                PROXY_ERROR_PRINT("Routing refresh failed reason=%s", exception.what());
+            }
+            if (!running_)
+            {
+                break;
+            }
         }
-        if (!running_)
-        {
-            break;
-        }
+
+        // A Producer without forwards can sleep until a rejection needs a retry.
+        if (config_.forwards.empty())
+            next_poll = registrations_.empty() ? Clock::time_point::max() : Clock::now() + interval;
         discovery_timer_.expires_at(next_poll);
         const auto [error] = co_await discovery_timer_.async_wait(use_nothrow_awaitable);
         if (error && error != asio::error::operation_aborted)
@@ -120,7 +134,7 @@ void AgentControl::update_probe_targets()
     {
         if (!location.node.empty())
         {
-            targets.insert_or_assign(location.node, location.address);
+            targets.try_emplace(location.node, location.address);
         }
     }
 
@@ -130,14 +144,66 @@ void AgentControl::update_probe_targets()
     }
 }
 
-void AgentControl::connection_ready(const NodeConnection &connection)
+void AgentControl::register_service(const ServiceKey &service, Registration &registration)
+{
+    registration.request = allocate_request_id();
+    connection_.send(CtrlMessage{CtrlCommand::ServiceRegister,
+                                 njson{{"request_id", registration.request},
+                                       {"service", service.service},
+                                       {"protocol", relay_protocol_name(service.protocol)}}});
+}
+
+void AgentControl::registration_reply(CtrlCommand command, const njson &params)
+{
+    const auto request = config::optional_unsigned(params, "request_id").value_or(0);
+    if (!request || !params.contains("service") || !params.contains("protocol"))
+    {
+        PROXY_DEBUG_PRINT("Unmatched registration reply reason=%s",
+                          config::optional_string(params, "reason", "").c_str());
+        return;
+    }
+    const ServiceKey service{config::message_service(params), config::message_protocol(params)};
+    const auto pending = registrations_.find(service);
+    if (pending == registrations_.end() || pending->second.request != request)
+    {
+        return;
+    }
+    const auto protocol = relay_protocol_name(service.protocol);
+    if (command == CtrlCommand::ServiceOk)
+    {
+        registrations_.erase(pending);
+        PROXY_INFO_PRINT("Service registered service=%s/%s -> %s", service.service.c_str(), protocol.data(),
+                         connection_.node_id().c_str());
+        return;
+    }
+
+    const auto reason = config::optional_string(params, "reason", "registration rejected");
+    const auto code = config::optional_string(params, "code", "");
+    auto &registration = pending->second;
+    const auto now = Clock::now();
+    if (code == "name_conflict" && registration.conflict_deadline == Clock::time_point::max())
+        registration.conflict_deadline = now + config_.channel.heartbeat_timeout;
+
+    if (code == "global_limit" || (code == "name_conflict" && now < registration.conflict_deadline))
+    {
+        registration.request = 0;
+        if (discovery_timer_.expiry() == Clock::time_point::max())
+            discovery_timer_.cancel();
+        PROXY_DEBUG_PRINT("Service registration deferred service=%s/%s reason=%s", service.service.c_str(),
+                          protocol.data(), reason.c_str());
+        return;
+    }
+    registrations_.erase(pending);
+    PROXY_ERROR_PRINT("Service registration rejected service=%s/%s node=%s reason=%s", service.service.c_str(),
+                      protocol.data(), connection_.node_id().c_str(), reason.c_str());
+}
+
+void AgentControl::connection_ready()
 {
     for (const auto &service : config_.services)
     {
-        connection.send(
-            CtrlMessage{CtrlCommand::ServiceRegister, njson{{"request_id", allocate_request_id()},
-                                                            {"service", service.name},
-                                                            {"protocol", relay_protocol_name(service.protocol)}}});
+        const ServiceKey key{service.name, service.protocol};
+        register_service(key, registrations_[key]);
     }
 
     if (!config_.forwards.empty())
@@ -150,6 +216,7 @@ void AgentControl::connection_ready(const NodeConnection &connection)
 
 void AgentControl::connection_closed()
 {
+    registrations_.clear();
     asio::post(transfer_executor_, [&forwarder = forwarder_] { forwarder.control_disconnected(); });
     if (config_.forwards.empty())
     {
@@ -157,12 +224,10 @@ void AgentControl::connection_closed()
     }
 
     routing_.invalidate_snapshot();
-    discovery_timer_.cancel();
     for (auto &[service, location] : service_locations_)
     {
         location = ServiceLocation{};
     }
-    update_probe_targets();
 }
 
 void AgentControl::query_services(bool refresh)
@@ -209,16 +274,7 @@ void AgentControl::locate_service(const njson &params)
                });
 }
 
-void AgentControl::forget_service(const ServiceKey &service, std::string reason)
-{
-    service_locations_.at(service) = ServiceLocation{};
-    update_probe_targets();
-    asio::post(transfer_executor_, [&forwarder = forwarder_, service, reason = std::move(reason)] {
-        forwarder.clear_service(service, reason);
-    });
-}
-
-void AgentControl::handle_control_message(const NodeConnection &connection, CtrlMessage message)
+void AgentControl::handle_control_message(CtrlMessage message)
 {
     const auto &params = config::message_params(message);
     const auto command = message.type();
@@ -226,19 +282,19 @@ void AgentControl::handle_control_message(const NodeConnection &connection, Ctrl
     {
     case CtrlCommand::RelayError: {
         const auto reason = config::optional_string(params, "reason", "relay failed");
-        if (reason == "service unavailable" || reason == "service protocol mismatch")
+        if (reason == relay_reason::service_unavailable || reason == relay_reason::protocol_mismatch)
         {
             const ServiceKey service{config::message_service(params), config::message_protocol(params)};
             const auto destination = service_locations_.find(service);
-            auto failed_destination = params.at("node_id").get<std::string>();
-            if (params.contains("path"))
-            {
-                const auto path = params.at("path").get<std::vector<std::string>>();
-                failed_destination = path.empty() ? std::string{} : path.back();
-            }
+            const auto failed_destination =
+                config::optional_string(params, "destination", params.at("node_id").get<std::string>());
             if (destination != service_locations_.end() && destination->second.node == failed_destination)
             {
-                forget_service(service, reason);
+                destination->second = ServiceLocation{};
+                update_probe_targets();
+                asio::post(transfer_executor_, [&forwarder = forwarder_, service, reason] {
+                    forwarder.clear_service(service, reason);
+                });
                 query_services();
             }
         }
@@ -248,7 +304,7 @@ void AgentControl::handle_control_message(const NodeConnection &connection, Ctrl
     case CtrlCommand::RelayOpened:
     case CtrlCommand::RelayReady:
     case CtrlCommand::RelayClosed: {
-        auto route = connection.route();
+        auto route = connection_.route();
         route.node = params.at("node_id").get<std::string>();
         asio::post(transfer_executor_,
                    [&forwarder = forwarder_, route = std::move(route), message = std::move(message)]() mutable {
@@ -260,30 +316,35 @@ void AgentControl::handle_control_message(const NodeConnection &connection, Ctrl
     case CtrlCommand::TopologySnapshot: {
         try
         {
-            const auto old_epoch = routing_.epoch();
-            if (routing_.accept_snapshot(params, AgentRouting::Clock::now()))
+            AgentRouting::SnapshotChanges changes;
+            if (!routing_.accept_snapshot(params, AgentRouting::Clock::now(), &changes, connection_.node_id()))
             {
-                if (old_epoch != routing_.epoch())
-                {
-                    asio::post(transfer_executor_,
-                               [&forwarder = forwarder_] { forwarder.invalidate_relays("topology epoch changed"); });
-                }
-                std::unordered_set<std::string> nodes;
-                for (const auto &node : params.at("nodes"))
-                {
-                    nodes.insert(node.at("node_id").get<std::string>());
-                }
-                for (const auto &[service, location] : service_locations_)
+                return;
+            }
+            if (changes.targets)
+            {
+                discovery_timer_.cancel();
+            }
+            if (changes.sessions)
+            {
+                auto nodes = routing_.members();
+                bool removed = false;
+                for (auto &[service, location] : service_locations_)
                 {
                     if (!location.node.empty() && !nodes.contains(location.node))
                     {
-                        forget_service(service, "service node unavailable");
+                        location = ServiceLocation{};
+                        removed = true;
                     }
                 }
-                query_services();
+                if (removed)
+                {
+                    query_services();
+                }
                 asio::post(transfer_executor_,
-                           [&forwarder = forwarder_, nodes = std::move(nodes)] { forwarder.retain_nodes(nodes); });
-                discovery_timer_.cancel();
+                           [&forwarder = forwarder_, nodes = std::move(nodes), epoch = routing_.epoch()] {
+                               forwarder.retain_nodes(nodes, epoch);
+                           });
             }
         }
         catch (const std::exception &exception)
@@ -293,32 +354,14 @@ void AgentControl::handle_control_message(const NodeConnection &connection, Ctrl
         return;
     }
 
-    case CtrlCommand::ServiceOk: {
-        const auto protocol = config::message_protocol(params);
-        PROXY_INFO_PRINT("Service registered service=%s/%s -> %s", config::message_service(params).c_str(),
-                         relay_protocol_name(protocol).data(), connection.node_id().c_str());
+    case CtrlCommand::ServiceOk:
+    case CtrlCommand::ServiceError:
+        registration_reply(command, params);
         return;
-    }
 
     case CtrlCommand::ServiceLocated:
         locate_service(params);
         return;
-
-    case CtrlCommand::ServiceError: {
-        const auto reason = config::optional_string(params, "reason", "service unavailable");
-        if (params.contains("service") && params.contains("protocol"))
-        {
-            const ServiceKey service{config::message_service(params), config::message_protocol(params)};
-            const auto location = service_locations_.find(service);
-            const auto request = config::optional_unsigned(params, "request_id").value_or(0);
-            if (location != service_locations_.end() && request && location->second.request == request)
-            {
-                forget_service(service, reason);
-            }
-        }
-        PROXY_DEBUG_PRINT("Service discovery failed reason=%s", reason.c_str());
-        return;
-    }
 
     default:
         break;
@@ -344,7 +387,7 @@ asio::awaitable<RelaySelection> AgentControl::select_relay(ServiceKey service, s
     if (!running_ || location == service_locations_.end() || location->second.node != destination ||
         destination.empty())
     {
-        throw std::runtime_error("service unavailable");
+        throw std::runtime_error(relay_reason::service_unavailable);
     }
     if (std::chrono::steady_clock::now() >= deadline)
     {

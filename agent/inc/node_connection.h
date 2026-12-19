@@ -5,12 +5,12 @@
 #include "async_event.h"
 
 struct AgentConfig;
-class RelayAgent;
+class AgentControl;
 
 /**
  * @brief Own the Agent's sole primary control connection and its complete retry/drain lifecycle.
  * @details RelayAgent owns this object directly. Mutable state and operations require control_io;
- * start() may also run before workers. The borrowed Agent, configuration and TLS context outlive
+ * start() may also run before workers. The borrowed control, configuration and TLS context outlive
  * close(). Business sessions borrow the active TLSChannel through a weak pointer.
  */
 class NodeConnection
@@ -18,15 +18,16 @@ class NodeConnection
   public:
     /**
      * @brief Configure the primary connection without starting I/O.
-     * @param agent Owning Agent, borrowed through shutdown.
      * @param executor Single-threaded control executor.
      * @param ssl_context Client TLS context, borrowed through shutdown.
      * @param config Immutable Agent configuration, borrowed through shutdown.
      */
-    NodeConnection(RelayAgent &agent, asio::any_io_executor executor, asio::ssl::context &ssl_context,
-                   const AgentConfig &config);
-    /** @brief Start the primary connection once, before workers or on control_io. */
-    void start();
+    NodeConnection(asio::any_io_executor executor, asio::ssl::context &ssl_context, const AgentConfig &config);
+    /**
+     * @brief Start the primary connection once, before workers or on control_io.
+     * @param control Receiver of connection events and replies, borrowed until close() completes.
+     */
+    void start(AgentControl &control);
     /** @brief Cancel DNS, connect, retry and the primary TLS channel on control_io. */
     void stop();
     /**
@@ -68,8 +69,7 @@ class NodeConnection
         asio::steady_timer retry;
     };
     /** @brief Run identified receive/retry cycles, report terminal failure, and notify drainage on control_io. */
-    asio::awaitable<void> run();
-    RelayAgent &agent_;
+    asio::awaitable<void> run(AgentControl &control);
     asio::any_io_executor executor_;
     asio::ssl::context &ssl_context_;
     const AgentConfig &config_;

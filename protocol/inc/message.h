@@ -15,6 +15,14 @@
 using njson = nlohmann::json;
 using BytesBuf = std::vector<uint8_t>;
 
+// Wire reasons interpreted by both Agent and Node. Keep their spelling stable across versions.
+namespace relay_reason
+{
+inline constexpr char service_unavailable[] = "service unavailable";
+inline constexpr char protocol_mismatch[] = "service protocol mismatch";
+inline constexpr char stream_complete[] = "stream complete";
+}
+
 enum class RelayProtocol
 {
     Tcp,

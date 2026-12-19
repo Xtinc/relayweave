@@ -144,14 +144,23 @@ class RelayNode : public std::enable_shared_from_this<RelayNode>
     void cluster_failed(std::string reason);
     void handle_control_message(SessionId id, const ControlSessionPtr &session, const CtrlMessage &message);
     SessionId allocate_session_id();
+    void detach(const AgentPeer &peer);
 
     void handle_relay(CtrlCommand command, const AgentPeer &session, const CtrlMessage &message);
     /** @brief Send a business notification directly or back through the Agent's primary Node. */
     bool send_relay(const AgentPeer &route, CtrlMessage message);
+    void send_relay_error(const AgentPeer &route, std::uint64_t request, const std::string &service,
+                          RelayProtocol protocol, const std::string &reason, std::string_view stage = {},
+                          std::string_view destination = {});
     /** @brief Route incoming business messages without creating remote control sessions. */
     void handle_cluster_relay(CtrlCommand command, CtrlMessage message);
     void handle_relay_peer(CtrlCommand command, const CtrlMessage &message);
     void start_relay(std::unique_ptr<NodeSession> relay);
+    NodeSessionList::iterator track_relay(std::unique_ptr<NodeSession> relay);
+    void bind_endpoint(NodeSession &relay);
+    void bind_flow(MultiSession &relay);
+    void release_request(NodeSession &session) noexcept;
+    void remove_relay(NodeSessionList::iterator position) noexcept;
     void invalidate_relays(std::string reason = {});
     /** @brief Drain control-owned tasks on control_io before transfer executors are stopped. */
     asio::awaitable<bool> stop_control();
@@ -184,7 +193,19 @@ class RelayNode : public std::enable_shared_from_this<RelayNode>
     std::shared_ptr<NodeMetrics> metrics_;
     std::unique_ptr<Topology> topology_;
     std::unique_ptr<NodeLinkMgr> nodelink_mgr_;
+    // All indices borrow stable session storage on control_io until the root task drains.
+    struct RequestKey
+    {
+        const AgentPeer &peer;
+        std::uint64_t request;
+        bool operator<(const RequestKey &other) const noexcept;
+    };
     NodeSessionList relay_sessions_;
+    std::map<RequestKey, NodeSession *> requests_;
+    std::map<std::uint64_t, NodeSession *> endpoints_;
+    std::map<std::pair<std::uint64_t, std::uint64_t>, MultiSession *> flows_;
+    std::size_t udp_count_ = 0;
+    std::size_t multi_count_ = 0;
     std::unique_ptr<NodeControl> control_;
 };
 

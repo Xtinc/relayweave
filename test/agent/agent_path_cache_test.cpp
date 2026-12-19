@@ -84,7 +84,7 @@ class LogCapture
     void expect_calculations(std::size_t expected) const
     {
         const auto log = read();
-        const std::string marker = "Routes service=";
+        const std::string marker = "Route service=";
         std::size_t count = 0;
         for (auto offset = log.find(marker); offset != std::string::npos;
              offset = log.find(marker, offset + marker.size()))
@@ -231,9 +231,16 @@ class ControlPeer
                     topology_request = config::require_unsigned(params, "request_id", true);
                     break; // Hold the response so expiry is not masked by automatic refresh.
                 case CtrlCommand::RelayOpen: {
-                    auto failure = params;
-                    failure["reason"] =
-                        std::exchange(stale_next_open, false) ? "service unavailable" : "test rejection";
+                    njson failure{{"request_id", params.at("request_id")}, {"node_id", params.at("node_id")},
+                                  {"reason", "test rejection"}};
+                    if (std::exchange(stale_next_open, false))
+                    {
+                        failure["reason"] = "service unavailable";
+                        failure["service"] = params.at("service");
+                        failure["protocol"] = params.at("protocol");
+                        if (params.contains("path"))
+                            failure["destination"] = params.at("path").back();
+                    }
                     current->send(CtrlMessage{CtrlCommand::RelayError, std::move(failure)});
                     ++opens;
                     break;

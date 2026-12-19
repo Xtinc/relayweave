@@ -1,25 +1,25 @@
 #include "registry_mgr.h"
 #include <algorithm>
 
-std::string_view RegistryMgr::result2string(Result result)
+RegistryMgr::Diagnostic RegistryMgr::describe(Result result)
 {
     using enum Result;
     switch (result)
     {
     case Result::NameConflict:
-        return "service name is already registered";
+        return {"name_conflict", "service name is already registered"};
     case Result::SessionLimitReached:
-        return "session service capacity reached";
+        return {"session_limit", "session service capacity reached"};
     case Result::GlobalLimitReached:
-        return "service capacity reached";
+        return {"global_limit", "service capacity reached"};
     case Result::RegistryStopped:
-        return "server stopping";
+        return {"registry_stopped", "server stopping"};
     case Result::Registered:
-        return "service registered";
+        return {"registered", "service registered"};
     default:
         break;
     }
-    return "unknown";
+    return {"unknown", "unknown"};
 }
 
 RegistryMgr::RegistryMgr(std::size_t max_sessions, std::size_t max_services, std::size_t max_services_per_session)
@@ -115,7 +115,7 @@ std::optional<RegistryMgr::Service> RegistryMgr::find_service(const std::string 
     auto session = session_entry->second.lock();
     if (!session)
         return std::nullopt;
-    return Service{std::move(session), registered->protocol, registered->traffic};
+    return Service{*owner, std::string(session->peer()), registered->protocol, registered->traffic};
 }
 
 void RegistryMgr::sample_traffic()

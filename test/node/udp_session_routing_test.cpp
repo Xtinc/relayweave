@@ -229,7 +229,8 @@ asio::awaitable<void> verify_routing(asio::ssl::context &producer_context, asio:
 
     consumer->send(CtrlMessage{"relay.cancel", njson{{"uuid", tcp_uuid}}});
     const auto tcp_cancelled = co_await receive_command(consumer, "relay.error");
-    require(params_of(tcp_cancelled).at("protocol") == "tcp", "TCP cancellation reached the wrong manager");
+    require(params_of(tcp_cancelled) == njson{{"request_id", 10U}, {"node_id", params_of(tcp_opened).at("node_id")},
+                                              {"reason", "relay cancelled"}}, "TCP cancellation reached the wrong manager");
     co_await receive_command(producer, "relay.closed");
     consumer->send(CtrlMessage{
         "relay.open", njson{{"request_id", 12U}, {"service", "tcp-session"}, {"protocol", "tcp"}}});
@@ -239,7 +240,7 @@ asio::awaitable<void> verify_routing(asio::ssl::context &producer_context, asio:
     require(replacement_uuid > udp_uuid, "Relay UUIDs were not monotonic across alternating protocols");
     producer->send(CtrlMessage{"relay.reject", njson{{"uuid", replacement_uuid}}});
     const auto tcp_rejected = co_await receive_command(consumer, "relay.error");
-    require(params_of(tcp_rejected).at("protocol") == "tcp", "TCP rejection reached the wrong manager");
+    require(params_of(tcp_rejected).at("request_id") == 12U && !params_of(tcp_rejected).contains("uuid"), "TCP rejection reached the wrong manager");
     co_await receive_command(producer, "relay.closed");
 
     udp::socket producer_socket(executor, udp::endpoint(udp::v4(), 0));
@@ -360,7 +361,8 @@ asio::awaitable<void> verify_routing(asio::ssl::context &producer_context, asio:
 
     co_await producer->async_disconnect();
     const auto closed = co_await receive_command(consumer, "relay.closed");
-    require(params_of(closed).at("protocol") == "udp", "UDP close notification lost its protocol");
+    require(params_of(closed).at("uuid") == udp_uuid && !params_of(closed).contains("request_id"),
+            "UDP close notification did not identify only the endpoint");
     co_await send_datagram(consumer_socket, server, udp_datagram(consumer_id, early_payload));
     co_await require_no_datagram(producer_socket, "Expired UDP session ID remained routable");
 

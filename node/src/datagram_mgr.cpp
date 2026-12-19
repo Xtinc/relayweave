@@ -281,7 +281,7 @@ void DatagramMgr::stop()
 
 asio::awaitable<void> DatagramMgr::receive_datagram()
 {
-    std::array<std::uint8_t, DatagramHeader::maximum_wire_payload + 1> buffer{};
+    std::array<std::uint8_t, DatagramHeader::maximum_wire_payload + 1> buffer;
     for (;;)
     {
         udp::endpoint source;

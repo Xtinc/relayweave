@@ -159,7 +159,7 @@ Agent 在所选地址变化时更新探测目标并清除路径缓存；已知�
    - Master 使用单字节无符号整数（`uint8_t`）按位（`1 << node_index`）跟踪各节点在 `FlowPrepare`、`FlowCommit`、`FlowClose` 阶段的确认应答，通过 `O(1)` 位操作更新事务确认进度。
 3. **事件驱动的 Flow 生命周期管理**：
    - Flow 路径在两阶段提交成功后持续有效，直至显式关闭或授权失效，不依赖周期性的心跳续租机制。
-   - Flow 触发释放的典型事件包括：控制连接断开（发起端或对端 Agent 掉线）；Master 纪元变化、路径节点离线或地址变化导致授权失效；承载 Flow 的物理 NodeLink 异常中断；业务数据传输完成（双向 FIN/EOF）、会话取消或进程停机触发显式关闭。
+   - Flow 触发释放的典型事件包括：Agent 主动释放或主控断开；Master 纪元变化、路径节点离线或地址变化导致授权失效；承载 Flow 的物理 NodeLink 异常中断；业务数据传输完成（双向 FIN/EOF）、会话取消或进程停机触发显式关闭。
 4. **端到端半关闭语义完整传递**：
    - TCP 与 TLS 业务在中继路径上完全保留标准 BSD Socket 的双向半关闭（Half-Close）能力。
    - TCP 写半关闭沿路径传递为对向 EOF 或 Flow `Fin` 帧；TLS 两端 Agent 用加密零长度业务帧传递单向 FIN，双向业务排空并完成 TLS 关闭后才向 Node 传递 TCP EOF。
@@ -248,11 +248,11 @@ flowchart TD
   - 跨域信令触发：使用 `asio::post(target_executor, ...)` 或 `asio::dispatch`。
   - 跨域流式数据传递：使用 Asio 实验性并发通道 `asio::experimental::concurrent_channel`，其内部实现保证了不同执行域之间线程安全的数据推送与非阻塞等待。
 
-RelayNode 在业务消息入口完成字段解析：`RelayRequest` 用于建立及 open 重试，`CancelRequest` 用于取消/拒绝，`PeerEvent` 用于 peer 事件，attach 沿用 `RelayAttach`。NodeSession 接收这些普通值类型，不再读取入站 JSON。NodeSession 基类保存公共身份、期限、进度和停止原因；两个具体类各自的 run 主持完整根控制生命周期，SingleSession、MultiSession 是 Node 独占持有的具体会话，自身保存差异状态并运行业务，不再持有模式 variant 或 Router 回指。Single 直接保存 AttachPair，Multi 直接保存 AttachInfo。数据阶段直接调用 SessionTransfer；JSON 只在输入、输出边界出现，不作为内部请求镜像。
+RelayNode 在业务消息入口完成字段解析：`RelayRequest` 用于建立及 open 重试，取消和拒绝直接传递命令、来源与原因，`PeerEvent` 用于 peer 事件，attach 沿用 `RelayAttach`。NodeSession 接收这些普通值类型，不再读取入站 JSON。NodeSession 基类保存公共身份、期限、进度和停止原因；两个具体类各自的 run 主持完整根控制生命周期，SingleSession、MultiSession 是 Node 独占持有的具体会话，自身保存差异状态并运行业务，不再持有模式 variant 或 Router 回指。Single 直接保存 AttachPair，Multi 直接保存 AttachInfo。数据阶段直接调用 SessionTransfer；JSON 只在输入、输出边界出现，不作为内部请求镜像。
 
 NodeSession 由 Node 会话容器独占持有，根协程完成处理器只借用会话地址；具体会话的 run 排空控制子协程、数据任务与 Flow 后才从容器删除它。代理的 ProxySession 使用同样的独占模型。NodeLink 待认证 socket 由握手协程的 unique_ptr 独占，accepting_ 只是停机时用于关闭 socket 的借用索引；握手结束先撤销索引，再销毁或移交 socket。远端 Flow 请求由 NodeLinkMgr 的 pending_opens_ 按值持有，open_flow 的非 Master 分支只借用容器条目；应答和失效处理更新结果并唤醒等待，不提前删除，等待退出时由同一清理范围移除条目。
 
-AgentSession 保留共享所有权：除会话主协程之外，共享 UDP 监听任务还会独立等待向该会话发送数据，主协程可能先移除注册表。Flow 端口与协议双向关系则是「协议状态强持有端口、端口弱引用协议」，跨域投递只临时持有它们。排队载荷只延长 PMR 资源寿命，不延长整个协议或 Node 寿命。完整的持有者、释放时点及审计依据见附录 C.2。
+AgentSession 保留共享所有权：除会话主协程之外，共享 UDP 监听任务还会独立等待向该会话发送数据，Forwarder 可能在会话主协程完成时先移除注册表中的条目。Flow 端口与协议双向关系则是「协议状态强持有端口、端口弱引用协议」，跨域投递只临时持有它们。排队载荷只延长 PMR 资源寿命，不延长整个协议或 Node 寿命。完整的持有者、释放时点及审计依据见附录 C.2。
 
 #### 配对状态与跨域准备
 
@@ -286,7 +286,7 @@ classDiagram
 
 ### 2.2 RelayAgent 部件拓扑与双执行域
 
-`RelayAgent` 按值持有唯一 `NodeConnection`，不再通过连接管理器包装；连接对象在 start 时创建在途操作，在停止后等待任务与 TLS 通道排空。
+`RelayAgent` 按值持有唯一 `NodeConnection`。连接对象启动时借用 `AgentControl`，直接向它报告主控就绪、消息和断开事件。停止时等待连接任务与 TLS 通道排空后再释放所借用的组件。
 
 RelayAgent 采用精炼的双执行域架构，将轻量的控制管理与高吞吐的业务转发彻底解耦：
 
@@ -345,9 +345,9 @@ UDP 本地 forward 按 `(forward_id, 客户端 IP, 客户端端口)` 查找独�
 
 首包到来且服务可用、共享容量与建立并发允许时，先保存一份实际长度的 `optional<BytesBuf>` 首包并同步安装索引，再异步开始选路和 attach。建立过程中后续报文直接丢弃，不覆盖首包或延长绝对建立期限；零长度首包也会被保存。attach 返回并收到 ready 后按最终路径的载荷上限检查首包，超长则丢弃，否则发送；缓存保持到异步发送完成，随后清空并开放正常本地转发。原始报文不拼接、不拆分、不自动重放，未准入客户端没有额外等待表。没有预建会话池、自动重建或逐客户端重试定时器；新报文可在旧关联排空后重新触发建立。
 
-Consumer UDP 会话的建立中、运行中和关闭中状态均占用 Agent 原有 1000 个共享会话额度，每会话至多保存一份首包（最大 65499 字节），释放任务时清空首包与 endpoint 索引。新客户端准入时从现有会话容器统计尚未 ready 的 Consumer UDP 会话，同一 Agent 所有 UDP forward 共用建立并发上限，代码固定为 100 个，不提供配置项。ready 会话、TCP/TLS 和 Producer 不占用该建立额度；失败会话排空移除后释放额度。达到上限时直接丢弃新客户端报文，不排队。没有时间窗口、速率限制或独立计数器；此并发上限不代替集群总消息预算。
+Agent 在创建会话前检查 1000 个共享会话额度。建立、运行和关闭中的会话都占用额度，直到任务排空。所有 UDP forward 另共享 100 个 Consumer UDP 建立额度，达到上限时丢弃新客户端报文，不排队。Forwarder 在传输域启动这类会话时增加计数，在标记 Ready 时同步释放，建立失败则在排空时释放。每个会话至多保存一份首包（最大 65499 字节），释放任务时清空首包与 endpoint 索引。
 
-一个由 Forwarder 持有并排空的 idle 任务扫描已完成首包处理的 Consumer UDP 会话，检查周期为 idle timeout 与 1 秒的较小值。合法出站业务报文成功发送、通过长度/session 校验的入站业务报文更新活动时间，空包也算活动；建立期间丢弃、超长或无效报文不续期。默认空闲 60 秒后通过现有 cancel 链路释放两端会话、目标 socket、Node 配对和 Flow。服务下线、服务所在 Node 改变或控制断开时取消原关联；重复的同位置通知不重建会话。关联索引在任务排空后按 endpoint 和 request ID 同时匹配删除，迟到通知不会复活已关闭会话，也不把用过的会话换绑给其他客户端。直接接入 Node 的其他 UDP 客户端仍不具备 Node 通用 idle 回收。
+一个由 Forwarder 持有并排空的 idle 任务扫描已完成首包处理的 Consumer UDP 会话，检查周期为 idle timeout 与 1 秒的较小值。合法出站业务报文成功发送、通过长度/session 校验的入站业务报文更新活动时间，空包也算活动；建立期间丢弃、超长或无效报文不续期。默认空闲 60 秒后通过现有 cancel 链路释放两端会话、目标 socket、Node 配对和 Flow。服务下线、服务所在 Node 改变或主控断开时取消原关联；重复的同位置通知不重建会话。关联索引在任务排空后按 endpoint 和 request ID 同时匹配删除，迟到通知不会复活已关闭会话，也不把用过的会话换绑给其他客户端。
 
 ### 2.3 核心辅助与状态管理组件
 
@@ -421,10 +421,10 @@ flowchart TB
 Master 的 `ClusterRoom` 作为集群内部的控制交换矩阵，提供两类消息投递模式：
 - **定向交付（Unicast）**：源节点在消息参数中指定 `target`。Master 查表，移除 `target` 并按连接身份写入 `source`，将消息投递至目标节点的专用控制连接，用于首末节点握手（`RelayPeerOpen` / `RelayPeerReady`）等。目标可为发送者自身，包括 Master 本机。
 - **全网广播（Broadcast）**：通过 `target: "all"` 分发服务/状态查询、会话解绑和成员通知。Master 一律向已加入的其他参与者投递，排除认证 source，不按业务命令分类。发布方自行完成需要的本地处理。
-- **成员发布**：`publish_members()` 先通过定向交付将成员表应用到本机 Master，再广播给其他节点。每个节点仍只应用一次；通用路由层不为 `topology.members` 设置特殊回送规则。
+- **成员发布**　`ClusterRoom` 按 `node_id` 索引已入会成员，未入会连接仍计入连接容量。`publish_members()` 按索引顺序生成一份成员表，先交付本机 Master，再广播给其余成员。
 - **拓扑查询**：Master 本地直接生成快照；Slave 仅向 `topology_.master_id()` 单播 `topology.query`，Master 按原 session/request 路由返回快照。尚未获知 Master 时不提交无目标查询，发现端沿用原有查询周期。该路径不增加缓存、目录或后台任务。
 
-广播不承担来源节点的本地处理：服务查询先查本地注册表，集群状态查询先回复本机状态，控制断开先清理本地会话。回送只会重复这些工作；成员发布复用定向交付完成本地应用后即可使用相同广播规则。Slave 发起的每次广播因此少一次跨节点回送，Master 发起的广播少一次本地派发。成员变化时多一次本机定向路由，跨节点消息数量不变；无需增加业务命令特例、回送开关或状态。
+服务查询先查本地注册表，集群状态查询先回复本机状态，控制断开先处理本地会话。广播统一排除认证来源，避免重复执行这些操作。
 
 ---
 
@@ -436,7 +436,19 @@ RelayWeave 采用分布式的服务发现架构，服务注册在节点本地集
 
 - **服务声明**：运行在服务端侧的 Producer Agent 启动后，向其接入的 RelayNode 发送 `service.register` 报文，包含 `request_id`、服务名（`service`）与协议（`tcp`/`tls`/`udp`）；本地目标地址仅保存在 Agent 配置中。
 - **注册存储**：RelayNode 的 `RegistryMgr` 组件管理本机服务条目，为服务分配内部识别上下文，成功后向 Agent 回复 `service.ok`。若 Registry 检测到注册冲突或容量超限，回复 `service.error`；非法消息字段会在参数校验阶段抛出错误。
-- **连接断开级联注销**：Producer Agent 与 Node 之间的控制连接断开时，`RegistryMgr` 自动将该 Agent 声明的所有服务条目清空，并在集群内广播 `relay.detach`（携带 `agent_session_id`）以清理关联中继；服务目录由后续查询重新确认，防止流量路由至空端点。
+- **控制断开**　Node 注销本连接的服务，取消仍在建立或运行的业务，并将离线通知发给其他节点。
+
+**Producer 注册恢复**
+
+AgentControl 在 control_io 上为每个待确认或待重试的服务保存一条记录。每次提交使用新的 request_id，只有服务名、协议和当前请求号全部匹配的回复才生效。service.ok 移除记录。service.error 只处理注册，不影响同一 Agent 的消费端服务位置。Node 即时裁决，不保存失败请求，也不抢占已有服务。
+
+| service.error 的 code | 当前主控连接上的处理 |
+|---|---|
+| name_conflict | 从第一次冲突起等待旧连接释放，窗口长度为 `channel.heartbeat_timeout_ms`。窗口内继续安排重试，窗口到期后收到冲突回复则停止 |
+| global_limit | 在每个发现周期重试，直至成功或连接关闭 |
+| session_limit、registry_stopped 或未知错误 | 记录错误，当前连接不再重试 |
+
+注册重试与服务发现共用 5 秒周期和 `discovery_timer_`。已发出请求的服务等待回复，只有明确可重试的失败才重新提交。纯 Producer 不轮询拓扑或探测，没有待处理注册时休眠。断线和停止清空注册记录，主控重新就绪后按配置顺序重新注册。缺少 `code` 时记录错误，不解析诊断文本。
 
 #### 3.2.2 节点地址发布与 Agent 服务发现全流程
 
@@ -445,7 +457,7 @@ RelayWeave 采用分布式的服务发现架构，服务注册在节点本地集
    - NodeLink 按双方共同标签选址，Agent 按自身 `network_label` 选址；未匹配时使用 `default`。
 2. **服务发现流程 (`ServiceLookup`)**：
    - Consumer Agent 连接就绪后为配置的 forwards 查询服务；发现循环每 5 秒对未解析条目重试 `service.lookup` 并查询拓扑，得到映射后才供本地业务选择。
-   - Node 优先检索本地 `RegistryMgr`；若本地未注册，则通过集群控制网向各节点查询，获取注册了该服务的宿主节点（Egress Node）。
+   - Node 先查本地 `RegistryMgr`，未命中时携带原 `session_id` 和 `request_id` 广播查询。回复按 `requester_node` 和仍在线的控制会话回送，Agent 只接受当前请求的结果。
    - 查询成功后，Node 向 Agent 返回 `service.located` 报文，包含 `request_id`、`service`、`protocol`、`node_id` 与 `network_ports`；按 Agent 标签选出的地址用于探测，不再携带未使用的控制端口。
    - 集群返回的 `topology.snapshot` 仅在认证后的 `source` 等于当前 Master 时回送给 Agent；随后继续验证 requester、会话及快照结构。
    - Consumer Agent 将发现结果记录在 `service_locations_` 映射表中，并据此更新链路探测目标。
@@ -464,7 +476,9 @@ flowchart TD
 
 每个具体会话只有 run() 一个控制侧收尾入口：Multi 使用同控制域的原生并行组监视 Flow 关闭，并在进入收尾前排空两支；数据任务停止确认后 ingress 才释放 Flow。Single 则停止数据任务后执行原有 Agent 关闭通知。Ready 里程碑保留历史进度，close_reason_ 的存在表示会话进入结束流程，同时保存首次原因（允许空字符串），不再另存停止布尔值；正常完成原因只在根任务收尾时生成。SessionTransfer 的共享持有仅用于其独立任务和晚到停止处理，两个具体类不另建共享会话所有者；取消信号通过根任务的原生并行组传播到阶段和定时器等待。
 
-`handle_open`、`handle_cancel`、`handle_attach`、`handle_peer` 只接收解析后的参数，继续检查真实 Agent 身份、角色、请求冲突与阶段。取消同时携带 request_id 与 UUID 时仍按任一键匹配，并保留会话容器的遍历次序；Single 不新增 open 去重。cancel/reject 的可选编号和原因、peer.close 的 stage/reason 在匹配前校验，非法 Agent 控制报文经现有异常路径关闭对应连接，非法集群报文由接收边界记录并隔离；该校验不依赖是否存在对应会话。省略原因使用原默认值，显式空原因保留。peer.open 在未命中已有会话后才解析创建所需字段，重复 open 仍可由现有身份直接消费；attach 的非法报文继续按原策略忽略。
+RelayNode 以 (AgentPeer, request_id) 唯一标识一次单跳或多跳打开请求。相同请求在端点安装前等待原任务继续，已通知后只向 Consumer 重发原接入信息。服务、协议、路径或 epoch 冲突时返回错误。多跳会话发出终态通知后即释放请求号，端点、Flow 与会话额度仍保留到排空完成。接入按 UUID 分派，Peer 消息按 (epoch, flow_id) 分派。会话继续检查来源、角色、接入凭据和阶段。
+
+取消必须且只能携带一个非零编号，拒绝只接受 UUID。取消和拒绝的编号与原因、peer.close 的 stage/reason 均在匹配前校验。非法 Agent 控制报文经现有异常路径关闭对应连接，非法集群报文由接收边界记录并隔离；该校验不依赖是否存在对应会话。省略原因使用原默认值，显式空原因保留。peer.open 在未命中已有会话后才解析创建所需字段，重复 open 仍可由现有身份直接消费；attach 的非法报文继续按原策略忽略。
 
 主控代转的请求在逻辑入口 Node 解析，异常走集群隔离路径；路由层只校验投递元数据，不重复解析业务字段，也不新增跨节点关闭 Agent 连接的协议。
 
@@ -624,7 +638,7 @@ flowchart LR
 
 - **心跳机制**：双向周期性发送 `ping` 控制帧（默认间隔 5s），对端必须立即回复 `pong`。
 - **失联判定**：当持续未收到心跳响应的时间达到 `heartbeat_timeout_ms`（默认 20s）时，`TLSChannel` 主动切断 TCP 连接，触发物理 Socket `close()` 并向拥有者抛出断线异常。
-
+- **断线重连**　Agent 取消旧连接关联的业务，重新连接并执行 `server.identify`。主控就绪后重新注册和发现服务，新业务重新建流。
 
 ## 4. 路由面：链路测量与路径决策
 
@@ -869,12 +883,13 @@ C_{\mathrm{path}}=C_{\mathrm{access}}(v_0)+P_{\mathrm{bandwidth}}(v_0)
 +\sum_{i=1}^{n-1}\left(C_{\mathrm{route}}(v_{i-1},v_i)+P_{\mathrm{bandwidth}}(v_i)+2\right)
 $$
 
-Agent 对每个可测入口计算到目的节点的候选路径，按总成本排序；成本相同则按节点序列字典序择优。这样，入口接入、每跳质量、节点资源余量与额外中继开销均纳入同一决策尺度。
+Agent 将各入口的接入成本与带宽惩罚相加，通过一次多源最短路径搜索选出最低成本路径。成本相同按节点序列字典序择优。调试日志复用同一次搜索结果，输出所选路径和成本。
 
 #### 4.3.3 Agent 路径决策与多节点候选路由缓存
 
 - **跳数深度约束**：`RouteGraph::shortest_paths` 在搜索中接受 `max_nodes` 参数（Agent 端默认配置为 4，协议最大支持 8）。超过最大节点深度的路径分支被剪枝。
-- **LRU 缓存机制**：Agent 将计算得到的最优路径（如 `agent -> node-shanghai -> node-tokyo -> target`）缓存在本地 LRU 缓存中（容量 16，TTL 15 秒）。在拓扑无显著变化或会话重连时直接命中，避免频繁触发重复的图遍历计算。
+- **LRU 缓存机制**：Agent 将计算得到的最优路径（如 `agent -> node-shanghai -> node-tokyo -> target`）缓存在本地 LRU 缓存中（容量 16，TTL 15 秒）。命中多跳路径时检查快照年龄、入口探测、每条有向边及其源节点报告。任一失效就重新选路。仅成本变化时沿用缓存且不续期。单跳和空结果保留直达回退。
+- AgentRouting 先剔除快照外的服务探测目标，保留当前主控地址。成员、地址或必要探测目标发生变化时只合并一次目标集合。首份快照、epoch 变化、节点移除或仍有服务指向快照外的节点时，AgentControl 批量清除离线位置并通知 Forwarder。仅指标变化且服务位置有效时，跳过会话扫描。epoch 改变只取消尚未就绪且提交旧 epoch 的多跳 Consumer。首份快照不会打断仍在线的单跳建连。节点移除和主控断开仍按各自规则处理。
 
 #### 4.3.4 Consumer 配置优先路径
 
@@ -1405,7 +1420,7 @@ sequenceDiagram
     M-->>Ingress: flow.opened（open_flow 成功）
     Ingress->>Egress: relay.peer.open（集群单播：epoch, flow_id, service）
     Ingress->>Ingress: install_endpoint（分配 Ingress uuid/ticket）
-    Ingress->>C: relay.opened（data_port, uuid, ticket）
+    Ingress->>C: relay.opened（request_id, data_port, uuid, ticket）
     Egress->>Egress: install_endpoint（分配 Egress uuid/ticket）
     Egress->>P: relay.offer（data_port, uuid, ticket）
     opt TCP 业务
@@ -1417,8 +1432,9 @@ sequenceDiagram
     Egress->>Egress: bind_stream_flow（尾端挂接 FlowStream）
     Egress->>Ingress: relay.peer.attached（集群单播）
     Ingress->>Ingress: activate() 激活本地端点
-    Ingress->>C: relay.ready
     Ingress->>Egress: relay.peer.ready（集群单播）
+    Ingress->>C: relay.ready
+    Note over C,Egress: 不同连接的接收顺序没有保证
     Egress->>Egress: activate() 激活本地端点
     Egress->>P: relay.ready
     opt TLS 业务
@@ -1476,11 +1492,10 @@ sequenceDiagram
 
 | 异常故障场景 | 检测与触发机制 | 自动化收敛与自愈行为 |
 |---|---|---|
-| **Agent 异常离线** | TCP RST 或 `TLSChannel` 心跳超时（20s）。 | Node 请求对应的 `NodeSession` 取消；数据任务关闭关联端点并排空，多节点完成必要的 peer/Flow 收尾；根控制任务返回后才移除会话。 |
+| **Agent 异常离线** | 控制通道关闭或心跳超时 | 注销服务并取消关联业务，按既有 peer、Flow 和数据任务的顺序排空。 |
 | **中继节点崩溃/离线** | Master 检测到 Slave 集群控制连接断开。 | 1. Master 将该节点从活跃列表中剔除，**递增成员版本 `version`**；<br>2. Master 向全网存活节点广播 `topology.members`；<br>3. 各节点收到新拓扑后，**立即作废所有包含离线节点或基于旧授权构建的 Flow**，数据通道丢弃旧帧并清理；<br>4. Agent 收到拓扑失效通知，在本地清空路由缓存，重新运行 Dijkstra 计算新的替代路径。 |
-| **慢客户端导致流控窗口耗尽** | 接收端停止返还信用，发送端 `sent_bytes == send_limit`。 | 发送端按信用与有界队列施加背压，等待对端消费后继续；建立期限只用于建立阶段，运行中的连接错误、显式取消或控制失联沿原清理链路释放 Flow。 |
+| **慢客户端导致流控窗口耗尽** | 接收端停止返还信用，发送端 `sent_bytes == send_limit`。 | 发送端按信用与有界队列施加背压，等待对端消费后继续；建立期限只用于建立阶段，运行中的连接错误、显式取消或控制恢复失败沿原清理链路释放 Flow。 |
 | **网络分区导致 Master 失联** | Slave 节点的 `ClusterMgr::slave_loop()` 连续超时。 | Slave 节点停止接纳新的多节点 `relay.open` 请求（降级为仅支持单节点本地 Relay）；ClusterMgr 启动固定 5 秒间隔自动重连；一旦重连成功并同步新成员列表，自动恢复全功能。 |
-
 
 ## 8. 运行时生命周期与资源模型
 
@@ -1514,11 +1529,12 @@ flowchart TD
 
 #### 8.1.2 RelayAgent 停机顺序与任务排空
 
-RelayAgent 调用 `agent.stop()` 同样遵循结构化排空：
-1. 在控制域停止服务发现轮询定时器（`discovery_timer_.cancel()`）、探测刷新与连接管理，并向传输域投递存活会话失效通知；
-2. 等待发现、探测和控制连接后台任务排空；
-3. 在传输域等待 `Forwarder::async_stop()` 完成，关闭本地监听（`forwards`）并排空存活会话；
-4. 由主程序释放工作守卫、汇聚线程并销毁组件。
+RelayAgent 停机时按以下顺序排空任务。
+
+1. 在控制域停止服务发现、探测刷新和连接管理，同时向传输域投递 `Forwarder::stop()`，关闭本地监听并取消存活会话。
+2. 等待发现、探测和控制连接后台任务排空。即使传输任务已全部结束，Forwarder 仍持有传输域工作守卫。
+3. 在传输域执行 `Forwarder::close()`，等待传输任务排空后释放该守卫。
+4. 主程序释放其余工作守卫，汇聚线程并销毁组件。
 
 ---
 
@@ -1778,7 +1794,7 @@ RelayAgent 负责声明导出的服务（`services`）或本地监听端口映�
 
 系统遵循统一结构化日志规范，以便于在生产环境中实现日志集中收集、分析与全链路排障：
 - **`[INF]`（关键进展）**：仅记录监听启动、控制连接建立/断开、服务注册/发现、中继业务建立/关闭等里程碑事件。
-- **`[DEB]`（诊断细节）**：记录 TLS 握手协商参数、候选路由评分排序、关闭细化原因等。
+- **`[DEB]`（诊断细节）**：记录 TLS 握手协商参数、所选路径和成本、关闭细化原因等。
 - **`[ERR]`（真实故障）**：记录 I/O 异常、鉴权失败、超时断开，必须携带具体阶段、端点与原始错误描述。
 - **标准关系符号**：
   - `[+]`：连接或会话已建立
@@ -1789,9 +1805,7 @@ RelayAgent 负责声明导出的服务（`services`）或本地监听端口映�
   ```text
   [DEB] handle_tls_handshake(142): TLS handshake complete role=client peer=203.0.113.10:18443 version=TLSv1.3 cipher=TLS_AES_256_GCM_SHA384
   [INF] run_control_session(89): Control [+] node=master-1 peer=203.0.113.10:18443
-  [DEB] select_path(215): Routes service=prod-ssh -> node-3 candidates=2 max_nodes=4
-  [DEB] select_path(220): Route #1 cost=42.150 service=prod-ssh: agent -> node-1 -> node-3 *
-  [DEB] select_path(221): Route #2 cost=58.320 service=prod-ssh: agent -> node-1 -> node-2 -> node-3
+  [DEB] select_path(376): Route service=prod-ssh/tcp destination=node-3 cost=42.15 agent -> node-1 -> node-3
   [INF] start_relay(312): Relay [+] tcp consumer service=prod-ssh uuid=1048576
   [INF] bridge_done(450): Relay [x] tcp consumer service=prod-ssh uuid=1048576 reason=I/O ended
   [ERR] fail_flow(512): Relay open failed tcp service=prod-ssh request_id=42 uuid=0 reason=service unavailable
@@ -1825,9 +1839,9 @@ Node 地址元数据统一为 `network_ports: [{label, address}, ...]`，遵守 
 | `0x01000005` | `RelayReady` | `"relay.ready"` | Node 向两端 Agent 发送的双向桥接就绪通知 |
 | `0x01000006` | `RelayReject` | `"relay.reject"` | 会话拒绝报文 |
 | `0x01000007` | `RelayCancel` | `"relay.cancel"` | 会话取消报文 |
-| `0x01000008` | `RelayClosed` | `"relay.closed"` | 会话正常关闭报文 |
-| `0x01000009` | `RelayError` | `"relay.error"` | 会话异常错误通知 |
-| `0x0100000A` | `RelayDetach` | `"relay.detach"` | 会话解绑通知 |
+| `0x01000008` | `RelayClosed` | `"relay.closed"` | 端点关闭通知 |
+| `0x01000009` | `RelayError` | `"relay.error"` | Consumer 建立请求失败通知 |
+| `0x0100000A` | `RelayDetach` | `"relay.detach"` | 按来源节点和 `agent_session_id` 清理关联会话 |
 | `0x01010001` | `RelayPeerOpen` | `"relay.peer.open"` | Ingress Node 向 Egress Node 发起的集群单播首末协商 |
 | `0x01010002` | `RelayPeerAttached` | `"relay.peer.attached"` | Egress 节点通知数据端口已接入 |
 | `0x01010003` | `RelayPeerReady` | `"relay.peer.ready"` | Ingress 节点通知首端已准备并激活，允许尾端推进 |
@@ -1883,14 +1897,33 @@ Node 地址元数据统一为 `network_ports: [{label, address}, ...]`，遵守 
 
 #### A.2.1 Relay 业务控制消息 (Agent <-> Node)
 
+编号均为非零无符号整数。`request_id` 由 Consumer 分配，作用域是该 Agent 的控制连接。`uuid` 由接入 Node 分配，作用域是该 Node。`relay.opened` 同时携带这两个编号，按请求定位并安装端点。其他消息按下表使用唯一查找键。新旧协议不能混用，集群内 Node 和 Agent 需同步升级。
+
+| 消息 | 查找键 | 处理规则 |
+|---|---|---|
+| `relay.open` | `request_id` | 携带服务和协议，多跳增加 `path` 与 `epoch`。禁止携带 UUID。 |
+| `relay.opened` | `request_id` | 返回 Consumer 端点，服务和协议沿用原请求。 |
+| `relay.offer` | `uuid` | 携带 Producer 端点、服务和协议。 |
+| `relay.ready` | `uuid` | 只发送 `node_id` 与 `uuid`。 |
+| `relay.cancel` | `request_id` 或 `uuid` | Consumer 尚未取得端点时使用请求号，取得后使用 UUID。Producer 只使用 UUID。可附 `reason`。 |
+| `relay.reject` | `uuid` | Producer 在 Ready 前拒绝接入，可附 `reason`。 |
+| `relay.error` | `request_id` | 通知 Consumer 建立失败，携带 `reason`，可附 `stage`。服务不可用或协议不匹配时附 `service` 和 `protocol`，多跳另附 `destination` 用于校验缓存位置。 |
+| `relay.closed` | `uuid` | 通知端点关闭，携带 `reason`，多跳附 `stage`。 |
+
+同一 Agent 承担单跳两端角色时，已发出接入信息的建立失败会先收到 Consumer 的 `relay.error`，再收到 Producer 的 `relay.closed`。就绪时只需一次 `relay.ready`。已就绪的单跳 TCP/TLS 通过数据流结束，UDP 使用 `relay.closed`。
+
+下例展示多跳请求与两端的接入信息，UDP 端点另含 `session_id`。
+
 ##### 1. `relay.open` (Consumer Agent -> Ingress Node)
 ```json
 {
   "command": "relay.open",
   "params": {
+    "node_id": "node-1",
     "service": "prod-ssh",
     "protocol": "tcp",
     "request_id": 1001,
+    "epoch": 17,
     "path": ["node-1", "node-2", "node-3"]
   }
 }
@@ -1901,10 +1934,14 @@ Node 地址元数据统一为 `network_ports: [{label, address}, ...]`，遵守 
 {
   "command": "relay.opened",
   "params": {
+    "node_id": "node-1",
     "request_id": 1001,
     "uuid": 1048576,
     "ticket": 9876543210,
-    "port": 18444
+    "epoch": 17,
+    "flow_id": 39,
+    "network_ports": [{"label": "default", "address": "203.0.113.10"}],
+    "data_port": 18444
   }
 }
 ```
@@ -1914,20 +1951,25 @@ Node 地址元数据统一为 `network_ports: [{label, address}, ...]`，遵守 
 {
   "command": "relay.offer",
   "params": {
+    "node_id": "node-3",
     "service": "prod-ssh",
     "protocol": "tcp",
-    "uuid": 1048576,
-    "ticket": 9876543210,
-    "port": 18444
+    "uuid": 2048,
+    "ticket": 1234567890,
+    "epoch": 17,
+    "flow_id": 39,
+    "network_ports": [{"label": "default", "address": "203.0.113.30"}],
+    "data_port": 18444
   }
 }
 ```
 
-##### 4. `relay.ready` (Node -> Agent 双向)
+##### 4. `relay.ready` (Node -> Agent)
 ```json
 {
   "command": "relay.ready",
   "params": {
+    "node_id": "node-1",
     "uuid": 1048576
   }
 }
@@ -2068,13 +2110,29 @@ Commit、Close 和以上回复均不携带 path、addresses、links、transport�
 }
 ```
 
+注册回复回显 request_id、service、protocol。失败回复还包含稳定的 code 和诊断文本 reason，恢复策略见 §3.2.1。
+
+```json
+{
+  "command": "service.error",
+  "params": {
+    "request_id": 1,
+    "service": "prod-ssh",
+    "protocol": "tcp",
+    "code": "name_conflict",
+    "reason": "service name is already registered"
+  }
+}
+```
+
 ##### 2. `service.lookup` (Consumer Agent -> Node)
 ```json
 {
   "command": "service.lookup",
   "params": {
     "request_id": 52,
-    "service": "prod-ssh"
+    "service": "prod-ssh",
+    "protocol": "tcp"
   }
 }
 ```
@@ -2120,7 +2178,6 @@ Commit、Close 和以上回复均不携带 path、addresses、links、transport�
 | **`agent/inc/node_connection.h`**<br>`agent/src/node_connection.cpp` | `NodeConnection` | `control_io` | 直接拥有唯一主控连接、重连与停止排空。 |
 | **`agent/inc/forwarder.h`**<br>`agent/src/forwarder.cpp` | `Forwarder` | `transfer_io` | 本地端口监听器（TCP/UDP）与 `AgentSession` 管理中心。 |
 | **`agent/inc/agent_session.h`**<br>`agent/src/agent_session.cpp` | `AgentSession` | `transfer_io` | 客户端业务连接会话，执行本地 Socket 与远端 Node 数据端口桥接。 |
-
 
 ## 附录 C. 会话工程约束与所有权审计 (Engineering Invariants)
 
@@ -2191,7 +2248,7 @@ flowchart TD
 | SessionTransfer | 会话、原生完成处理器、晚到停止投递 | stop 等待完成；晚到处理仅访问自身信号/通道，不访问借用的管理器或协议。 |
 | RelayPair / PendingConnection | 查找表与挂起的 prepare/run/bind/setup | 移除查找项后在途操作仍需持有；关闭取消 I/O 并唤醒等待，最后一项操作退出后释放。Pair 不持有任务或管理器。 |
 | ServiceTraffic | 注册表、活动 pair、正在发送的本地 UDP 报文 | 服务注销不删除仍在使用的统计；最后一次业务访问后释放，无会话回指。 |
-| AgentSession | Forwarder 注册表、会话主任务、共享 UDP 监听中的独立发送 | 主任务可先撤销注册；监听发送另持有会话到发送完成。Forwarder 析构前排空全部任务。 |
+| AgentSession | Forwarder 注册表、主任务完成处理器、共享 UDP 监听中的独立发送 | 主任务完成时由 Forwarder 一并释放索引、关联和容量。监听发送另持有会话到发送完成。Forwarder 析构前排空全部任务。 |
 | TLSChannel | 会话任务、内部收发/关闭任务及跨域投递 | disconnect 排空后释放；Agent 路由、控制注册表等弱引用 channel，避免强引用循环。 |
 | FlowProtocol | NodeLinkMgr、协议后台任务、跨域命令与通知等待 | stop 汇合协议任务；FlowStream / FlowDatagram 弱引用协议，端口及导出载荷可比协议活得更久。 |
 | NodeLink / FlowState | 路由表、建立/转发任务及尚未写出的 Frame | 关闭先清表并取消或丢弃队列；Frame.owner 仅用于 Link 写入，Flow 自有队列不保留 owner，Flow 不持有 NodeLink。 |
@@ -2231,7 +2288,7 @@ SessionTransfer 通过 `RelayTransport&` 借用管理器，通过可空 `FlowPro
 | 边界 | 处理责任 |
 |---|---|
 | Agent 控制入口与 Forwarder | 控制入口验证 params 对象；Offer 解析失败回复 Reject，匹配会话处理失败调用 fail，立即取消并排空。不把非法端点异常放出 transfer 线程；request_id 要求无符号整数，浮点同值不能匹配。 |
-| RelayNode / 具体 NodeSession | 入口集中解析 open、cancel/reject、attach 和 peer 事件，会话接收普通值并核对真实 AgentPeer、角色、UUID、ticket、期限、冲突和阶段；授权冲突取消相应会话。根任务保留原始首因并统一收尾，完成处理器只报告逃逸异常及移除会话。 |
+| RelayNode / 具体 NodeSession | 入口集中解析 open、cancel/reject、attach 和 peer 事件，Node 索引定位匹配的请求或端点，会话核对真实 AgentPeer、角色、ticket、期限、冲突和阶段；授权冲突取消相应会话。根任务保留原始首因并统一收尾，完成处理器只报告逃逸异常及移除会话。 |
 | SessionTransfer | 暂存原异常，禁用取消，在数据域关闭 pair 后原样交付；stop 只负责排空。清理中存在 await，不能以普通析构代替。 |
 | StreamPipeline | greeting 任务独立清理 pending；转发错误直接传播，远端路径尽力提交 RESET，RESET 提交失败不覆盖原始异常。prepare/run 持有 pair 跨挂起，不能用无持有的直接返回缩短其寿命。 |
 | DatagramMgr 安装 | 单一回滚范围覆盖 pair、bindings 和 UUID；后续插入分配失败时全部撤销，不留下已归还 UUID 的残余 pair。 |
@@ -2246,7 +2303,7 @@ SessionTransfer 通过 `RelayTransport&` 借用管理器，通过可空 `FlowPro
 
 ## 附录 D. 后续演进与已知边界 (Evolution & Open Issues)
 
-本附录保留原审视、复审与改进计划的问题编号，并按后续实施结果归并。状态以 2026-11-06 已记录的最终实现为基准；未实施目标不写入正文的现有能力，历史源码行号不作为长期索引。
+本附录保留原审视、复审与改进计划的问题编号，按当前实现列出结果。历次构建与性能数据见附录 E。
 
 ### D.1 改进项与实施状态
 
@@ -2258,44 +2315,33 @@ SessionTransfer 通过 `RelayTransport&` 借用管理器，通过可空 `FlowPro
 | 04 / B 及后续会话改造 | 减少连续跨域协程链 | 已完成。最终采用一次启动的 SessionTransfer、有界阶段通道及完整 Single/Multi run；早期单跳 4 次、多跳 5 次调用仅是中间版本数据。 |
 | 05 / C | 内部状态强类型化 | 已完成。LinkParams、FlowParams、RelayRequest、RelayEndpoint 在边界解析，核心推进不保存 JSON 镜像。 |
 | 06 / C | Flow 后续事务载荷精简 | 已完成。Prepare 保留完整路径，后续仅传身份与诊断；Link 后续消息仍传完整双端参数，因频率低而保留；见 3.4、附录 A。 |
-| 07 / D | 广播收敛与集群消息预算 | 第一批完成：TopologyQuery 定向、广播排除认证来源、成员表本机应用。查询合并、消息预算与准入仍暂缓；见 D.2。 |
-| 08 / D | 会话分派索引与准入计数 | 未实施。RelayNode、Forwarder、ClusterRoom 仍有全表扫描；见 D.2。 |
+| 07 / D | 集群消息 | 保留定向拓扑查询、广播排除来源与实际溢出处理。服务查询独立回送，删除队列统计和提前准入。见 D.2。 |
+| 08 / D | 会话分派索引与准入计数 | RelayNode、Forwarder 和 ClusterRoom 均已实施。见 D.2。 |
 | 09 / E | 缓冲与复制优化 | 已完成并继续简化。最终 TCP/TLS 入口复用 32 KiB 读取缓冲，按实长复制入池；中间的 truncate/capacity/memory_charge 已再删除；见 5.6。 |
 | 10 / A | 拓扑快照 Master 授权 | 已完成。校验认证 source 等于当前 Master，继续校验 requester/session 和快照结构；见 3.2。 |
 | 11 / F | 普通 Agent UDP 多客户端隔离 | 已完成。完整 endpoint 索引、按需建流与首包缓存；不使用预建池；见 2.2。 |
-| 12 / F、H | UDP 回收及有限收尾 | Agent UDP 双向 idle、多跳 Finished 和 TLS 收尾期限已完成；直接接入 Node 的通用 UDP idle 独立保留。 |
+| 12 / F、H | UDP 回收及有限收尾 | Consumer UDP 由 Agent 统一按双向空闲时间回收。保留多跳 Finished 和 TLS 收尾期限。 |
 | 13 / A | 线程调度与命名 | 已完成。移除 Linux SCHED_RR 与 Windows ABOVE_NORMAL 的自动提升，仅保留职责线程名；不新增未经测量的调优配置。 |
-| 14 / G | primary 控制闪断与业务解耦 | 未实施。Agent 控制断开仍取消关联业务，Node 仍广播 RelayDetach；见 D.2。 |
+| 14 / G | 主控断线处理 | 取消跨主控连接续接。断开时释放原业务，Agent 自动重连、注册和发现服务。 |
 | 15 / H | Agent 端到端 TLS 与统一流式接入 | 已完成。控制 mTLS、编号绑定、统一 TCP 管道、TLS 1.3 双向 RPK；多跳 Node 不再解密业务；见第 6、7 章。 |
 
 原 A/B/C/E 批次的删除与合并不能因后续新功能再恢复冗余包装。后续变更按范围清晰的小批实施，代码、必要测试、CMake、样例与当前文档同步更新；性能结论依赖可比较测量，安全和生命周期结论依赖身份、错误及回收验证。
 
-### D.2 未完成项的范围与验收
+### D.2 控制消息与会话管理
 
-#### D.2.1 集群消息预算、查询收敛与分派索引
+#### D.2.1 集群消息与索引
 
-**Master 出站队列满后停止是保留的失败策略。** 默认 `channel.max_queued_messages = 100`，本地 Master 的 send/broadcast 提交失败会触发 `master control outbound queue full`，由所有者执行停机。尚未实施的是正常业务突发的预算与准入，不能通过无限扩容、取消队列或静默丢弃关键事务消息替代。
+服务查询按原控制会话与请求号转发，Node 不保存等待列表。Master 使用有界出站队列，实际溢出时关闭控制连接并清理待发消息。拓扑查询和广播规则见 3.1，注册重试和服务发现见 3.2。
 
-控制消息经过三条不同路径：Master 本地提交先进入 outbound_channel_；Slave 入站在认证后直接由 ClusterRoom 路由，消耗目标 TLSChannel 写队列；TopologyMembers 由 room 直接发布。减少广播不能直接等同于降低 Master 本地出站队列高水位。
+ClusterRoom 用参与者容器管理所有连接寿命，用有序 `node_id` 索引定位已加入成员，单播和重复入会检查为 `O(log N)`。离开时先删除借用键，再销毁参与者。成员表沿索引生成，无需另行排序。
 
-后续实施要求如下：
+RelayNode 在控制域统一维护 (AgentPeer, request_id)、uuid、(epoch, flow_id) 三类会话索引。握手未成功的控制连接退出时跳过业务会话扫描和集群离线广播。具体会话继续验证来源、角色和接入凭据。TCP/TLS 共用额度由总数减去 UDP 数得到，多跳另计。关闭未排空仍占额，启动失败回滚及任务完成共用移除逻辑。Forwarder 在传输域按 request_id 和 (node_id, uuid) 分派，同一 Agent 可以同时持有两个角色。建立错误只匹配 Consumer 请求。就绪和关闭按节点内 UUID 通知该端点的所有本地角色。
 
-1. **先测量消息预算**：记录队列高水位、消息数量/字节数及建流、失败回滚和关闭突发；分别覆盖共享 Link 已存在与冷启动建链。
-2. **再收敛服务发现**：服务未命中时仍会广播，Consumer 沿用 5 秒发现周期。按实际重复率评估在途查询合并，明确有界等待者、过期、会话断开及关联规则；没有一致性目录时不能改成任意节点单播。
-3. **按预算控制准入和推进**：给关闭、失败回滚及必要通知留出容量，保持提交顺序与有界等待；主动压满时仍验证所有者收到失败并停机。
-4. **独立推进索引与计数**：RelayNode 按 Agent 请求、端点、peer Flow 身份分派并维护协议/多跳计数；Forwarder 的 UUID 索引允许同一 Agent 双角色；ClusterRoom 索引已加入 node_id，同时保留未加入连接的准入和排空。关闭未排空仍占额，所有失败路径同步撤销索引。
+#### D.2.2 UDP 回收与缓冲
 
-单条分派扫描为 `O(N)`，不能笼统称作 `O(N²)`。索引优化验收应在扩大并发后比较分派与准入耗时，覆盖重复/冲突请求、迟到消息、同 Agent 双角色、取消范围和关闭中容量。
+Consumer UDP 关联由 Agent 按 `relay.udp_idle_timeout_ms` 回收，默认 60000 毫秒，取消沿既有控制链路释放对端资源。
 
-#### D.2.2 primary 闪断恢复与 UDP 通用回收
-
-primary 恢复需先定义短暂失联宽限期、控制身份重绑定、服务归属和业务终态同步，再联动 Agent/Node。建立中的请求与已 Ready 的业务分开处理；仅删除 Agent 的 cancel 调用不能建立恢复语义。验收目标是在数据路径、epoch 和授权仍有效时容忍短暂控制断线，超期或验证失败则有界清理；不承诺 Master 重启后旧 Flow 存活。
-
-普通 Agent Consumer UDP 已通过双向 idle 和既有 cancel 链路回收 Node 配对与 Flow。直接接入 Node 且长期不取消的其他客户端尚无通用 idle，DatagramMgr 的本地会话仍等待 finished。此项独立评估，不能把 Agent 的 60 秒 idle 套用于 SOCKS5 仍存活的 TCP 关联，或误写成 Node 的全局能力。
-
-#### D.2.3 UDP 大缓冲与内存测量
-
-UDP 发送/接收任务仍有约 64 KiB 的协程内数组，涉及公共 UDP 复制、Agent、DatagramMgr 和 SOCKS5 UDP。它们均在循环外复用，不是每包分配，也不会作为小包的完整池块排队；但每个存活任务确实有常驻成本。后续优化应同时测量协程帧、载荷、队列、池缓存及内核缓冲，不能仅将数组搬到堆上便宣称总内存降低。
+Node 共享接收任务使用 65508 字节的缓冲区。公共 UDP 双向复制分别保留 `maximum_user_payload + 1` 和 `maximum_wire_payload + 1` 字节。额外一字节用于识别超长报文。缓冲在循环外复用，接收后只访问实际长度，无需预先清零。此改动不缩小协程帧。总内存还包括队列、池缓存和内核缓冲，需以并发压测单独衡量。
 
 ### D.3 复审核验发现的处置
 
@@ -2304,8 +2350,8 @@ UDP 发送/接收任务仍有约 64 KiB 的协程内数组，涉及公共 UDP �
 | 0.1 / 广播来源 | 文档和测试声称排除来源，实际 deliver 缺少过滤 | 2026-11-02 成对修复来源排除与成员表本机应用。撤回旧完成声明；显式自单播保留，过滤依据认证来源，不信任消息自报 source。 |
 | 0.2 / Agent 异常 | 非法端点可能击穿 transfer 线程并缺少清理信令 | 已修复；非法 Offer 拒绝，匹配会话异常触发 fail/cancel，测试要求在 500 ms 内观察清理信令，不能靠原 30 秒建立超时掩盖。 |
 | 0.3 / 初始化与短读 | move 后读取构造参数；64 字节小包占用 32 KiB 池块 | 已修复构造依赖和移交顺序，短读改为按实际长度入池；64 字节载荷按现有分档占用 384 字节窗口。 |
-| N1 | 广播为每个参与者深拷贝完整 JSON | 仍保留，约为 `O(N × 报文大小)` 的控制域开销；并入 07，评估最后一份移动或不可变共享的收益及复杂度。 |
-| N2 | 单播目标不存在时静默丢弃 | 仍保留，事务可能等待原绝对期限才失败；后续评估按命令记录诊断，不在本次引入回执协议。 |
+| N1 | 广播重复深拷贝 | 最后一个接收者直接接管报文，其余接收者保留独立副本。 |
+| N2 | 单播目标缺失 | 记录目标与命令的调试日志，事务仍使用原有绝对期限。 |
 | N3 | 状态查询自回送防护不一致 | 随统一广播来源排除删除多余自来源判断；服务查询无需新增同类特判。 |
 | N4 | room 停机等待没有独立显式期限 | 依赖各 TLSChannel disconnect_timeout 和 reader 完成回调移除参与者；属于隐含边界观察项，不直接认定为无限泄漏。 |
 | N5 | 成员发布为 `O(N)` 消息乘 `O(N)` 全量表 | 仍保留，成员频繁变化时总字节量约 `O(N²)`；与每次少一次回送的收益分开测量。 |
@@ -2322,7 +2368,7 @@ UDP 发送/接收任务仍有约 64 KiB 的协程内数组，涉及公共 UDP �
 | J4 | attach 重复 UUID 检查 | 当时重复层次已清理；控制器随后删除，最终由具体会话统一验证身份、UUID、角色、ticket 和期限，数据域仍复核资源。 |
 | J5 | attach 异常在会话遍历内静默吞掉 | 已在 RelayNode 入口解析一次并记录格式错误，经专用接口传递强类型请求。 |
 | J6 | RelayProtocol 同时表示服务协议与链路传输 | 保留现有枚举和本地 UDP/非 UDP 归一化；远端声明的 TLS Link 仍拒绝。未新增 flow_transport 映射函数。 |
-| J7 | 建流容量仍按全表扫描 | 与 08 合流，未实施额外计数器。 |
+| J7 | 建流容量检查 | 已随 08 在 RelayNode 维护协议和多跳计数，在 Forwarder 维护 UDP 建立计数。 |
 | J8 | bindings_done_ 用 timer 表示绑定任务归零 | 随 SessionTransfer 删除逐 attach 任务、位图和该等待对象，原替换建议失去对象，不再单独待办。 |
 | J9 | Agent attach 协程职责较多 | 保留观察，触及该流程时再决定拆分；TLS 目标连接必须晚于认证，UDP 重发与 Ready 等待受同一建立期限约束。 |
 | J10 | TLS 关闭四步串联 | 已提取 finish_tls，共用固定收尾 deadline；close_notify、载体半关闭、EOF 和 SSL 缓冲校验保留，见 2.2。 |
@@ -2332,7 +2378,7 @@ UDP 发送/接收任务仍有约 64 KiB 的协程内数组，涉及公共 UDP �
 
 ## 附录 E. 实施验证与性能测量 (Validation & Measurements)
 
-本附录归并 2026-10-29 至 2026-11-06 的改造验证记录。**下列构建、测试次数与性能数据均为历史实测，不代表本次文档整理重新执行了相应检查。** 同一项目在不同阶段新增了测试，52 项与 53 项的总数不可直接比较；相关子集通过也不等同于全量、跨平台或服务部署验收。
+本附录保留 2026-10-29 至 2026-11-06 的历史实测。不同阶段的测试总数随用例增减而变化。
 
 ### E.1 分阶段验收与关键覆盖
 
@@ -2391,7 +2437,7 @@ UDP 发送/接收任务仍有约 64 KiB 的协程内数组，涉及公共 UDP �
 | Master 普通广播 | N − 1 次跨节点传输及一次本机派发 | 跨节点数不变，省去本机派发 |
 | 成员表一次发布 | N − 1 次跨节点传输，本机依赖回送 | 网络数量不变，本机显式定向应用 |
 
-每条新邻接 Link 的 Prepare/Prepared/Connect/Ready 各双端一条，共 8 条阶段消息；P 节点 Flow 的 Prepare/Prepared、Commit/Committed、Close/Closed 共 6P 条。复用已有 Link 不支付前者；远端入口另有 Open/Opened/CloseRequest，流式每端另有一次 control attach。此口径包含本机提交，不等于跨节点传输次数或瞬时排队量，也不含全部 Agent/peer 协调。消息预算与过载准入仍未完成压测验收。
+每条新邻接 Link 的 Prepare/Prepared/Connect/Ready 各双端一条，共 8 条阶段消息；P 节点 Flow 的 Prepare/Prepared、Commit/Committed、Close/Closed 共 6P 条。复用已有 Link 不支付前者；远端入口另有 Open/Opened/CloseRequest，流式每端另有一次 control attach。此口径包含本机提交，不等于跨节点传输次数或瞬时排队量，也不含全部 Agent/peer 协调。
 
 ### E.3 缓冲优化的中间版本对照
 

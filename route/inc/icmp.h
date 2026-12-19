@@ -52,6 +52,8 @@ class ICMP
     }
 
     std::vector<Metrics> metrics() const;
+    /** @brief Assess one resolved target on the probe executor. Returns empty for an unknown target. */
+    std::optional<LinkQuality::Assessment> assessment(asio::ip::address_v4 destination) const;
     asio::awaitable<void> close();
 
   private:

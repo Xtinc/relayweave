@@ -466,7 +466,9 @@ void verify_slave_stop_boundaries(asio::ssl::context &context)
         else
         {
             slave->start();
-            const auto deadline = std::chrono::steady_clock::now() + 2s;
+            // Loopback refusal can take over 2 s on Windows. Allow the 5 s connect deadline
+            // before checking that stop interrupts backoff within the separate 1 s budget.
+            const auto deadline = std::chrono::steady_clock::now() + 6s;
             while (test_access::ClusterMgr_retry_timer_(*slave).expiry() <= std::chrono::steady_clock::now() &&
                    std::chrono::steady_clock::now() < deadline)
             {
@@ -592,6 +594,17 @@ asio::awaitable<void> verify_public_queries(const std::shared_ptr<TLSChannel> &p
     remote->send(CtrlMessage(CtrlCommand::ServiceLookup,
                              njson{{"request_id", 201U}, {"service", "observer-service"}, {"protocol", "tcp"}}));
     const auto query = co_await peer_query(peer, 201U);
+    // The same service and request ID on another connection must retain its own reply route.
+    auto other = co_await connect(client_context, master_port);
+    other->send(CtrlMessage(CtrlCommand::ServiceLookup,
+                            njson{{"request_id", 201U}, {"service", "observer-service"}, {"protocol", "tcp"}}));
+    const auto independent = co_await peer_query(peer, 201U);
+    require(independent.params->at("session_id") != query.params->at("session_id"),
+            "Independent service lookups shared a control session");
+    peer->send(located_reply(independent));
+    const auto other_reply = co_await client_reply(other, CtrlCommand::ServiceLocated);
+    require(other_reply.params->at("request_id") == 201U, "Independent lookup lost its request ID");
+    co_await other->async_disconnect();
     auto forged_snapshot = snapshot;
     forged_snapshot["target"] = query.params->at("source");
     forged_snapshot["requester_node"] = query.params->at("source");
@@ -648,7 +661,7 @@ asio::awaitable<void> verify_public_queries(const std::shared_ptr<TLSChannel> &p
     for (const auto command : {CtrlCommand::RelayCancel, CtrlCommand::RelayReject})
     {
         auto invalid = co_await connect(client_context, slave_port);
-        invalid->send(CtrlMessage(command, njson{{"reason", false}}));
+        invalid->send(CtrlMessage(command, njson{{"uuid", 1U}, {"reason", false}}));
         bool closed = false;
         try
         {
@@ -726,7 +739,7 @@ void verify_relay_node(asio::ssl::context &context, asio::ssl::context &client_c
         peer->send(CtrlMessage(CtrlCommand::RelayPeerClose,
                               njson{{"target", "slave"}, {"epoch", epoch}, {"flow_id", 1U}, {"reason", false}}));
         peer->send(CtrlMessage(CtrlCommand::RelayCancel,
-                              njson{{"target", "slave"}, {"agent_session_id", 1U}, {"reason", false}}));
+                              njson{{"target", "slave"}, {"agent_session_id", 1U}, {"uuid", 1U}, {"reason", false}}));
         for (const auto &target : {"slave", "test-master"})
         {
             peer->send(CtrlMessage{CtrlCommand::ServerStatusQuery,

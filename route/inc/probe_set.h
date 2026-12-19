@@ -27,6 +27,8 @@ class ProbeSet
     // False means targets changed during an await; refresh again immediately.
     asio::awaitable<bool> refresh();
     std::vector<Metric> metrics() const;
+    /** @brief Assess one resolved target on the probe executor. Returns empty for an unknown target. */
+    std::optional<LinkQuality::Assessment> assessment(const std::string &node) const;
     void stop();
     asio::awaitable<void> close();
 
@@ -42,6 +44,7 @@ class ProbeSet
     asio::steady_timer finished_wait_;
     Targets targets_;
     std::map<asio::ip::address_v4, std::vector<std::string>> resolved_;
+    std::map<std::string, asio::ip::address_v4> addresses_;
     std::optional<ICMP> icmp_;
     ICMP::History history_;
     std::uint64_t revision_ = 0;
