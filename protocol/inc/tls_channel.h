@@ -57,29 +57,24 @@ class PeerBlacklist
     /**
      * @brief Initialize the listener's common aging clock without starting a timer.
      * @param listener Listener name copied for ban and capacity diagnostics.
-     * @param now Initial steady-clock round boundary; injectable for deterministic tests.
      */
-    explicit PeerBlacklist(std::string_view listener, Clock::time_point now = Clock::now());
+    explicit PeerBlacklist(std::string_view listener);
 
     /**
      * @brief Age all entries, then reject and extend an active ban by one round, capped at 720.
      * @param address IPv4 source of a newly accepted TCP socket, independent of its source port.
-     * @param now Current steady-clock time; must not precede previous calls.
      * @return True when the socket must be rejected; false for loopback, an allowed or expired source.
      * @pre Call exactly once per accepted socket, on this listener's executor.
      */
-    bool blocked(asio::ip::address_v4 address, Clock::time_point now = Clock::now());
+    bool blocked(asio::ip::address_v4 address);
 
     /**
      * @brief Record one connection ending before authentication or authorization, banning on the fifth this round.
      * @param address IPv4 source captured before transferring ownership of the accepted socket.
      * @param reason Diagnostic reason used only when a new ban is installed.
-     * @param now Current steady-clock time; must not precede previous calls.
-     * @return True only for a newly installed ban; false for loopback, below threshold, while banned, or at capacity.
      * @pre Call at most once per failed connection, on this listener's executor.
      */
-    bool record_failure(asio::ip::address_v4 address, std::string_view reason,
-                        Clock::time_point now = Clock::now());
+    void record_failure(asio::ip::address_v4 address, std::string_view reason);
 
   private:
     struct Entry
@@ -92,7 +87,7 @@ class PeerBlacklist
     void age(Clock::time_point now);
 
     std::string listener_;
-    Clock::time_point round_at_;
+    Clock::time_point round_at_ = Clock::now();
     std::map<std::uint32_t, Entry> entries_;
     bool capacity_reported_ = false;
 };

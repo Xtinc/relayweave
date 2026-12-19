@@ -173,7 +173,7 @@ static void drain_failure_preserves_stopping()
     ShutdownNode f;
     f.start();
     auto &topology = *test_access::RelayNode_topology_(*f.node);
-    require_shutdown(asio::co_spawn(f.control, topology.close(), asio::use_future).get(), "Topology did not close");
+    asio::co_spawn(f.control, topology.close(), asio::use_future).get();
     asio::post(f.control, asio::use_future([&] {
         test_access::Topology_drain_error_(topology) =
             std::make_exception_ptr(std::runtime_error("injected drain failure"));
@@ -215,7 +215,7 @@ static void concurrent_module_close()
                          "Repeated cluster stop returned before its loop finished");
     };
     auto close_topology = [&]() -> asio::awaitable<void> {
-        require_shutdown(co_await topology.close(), "Topology close failed");
+        co_await topology.close();
         using State = std::remove_reference_t<decltype(test_access::Topology_state_(topology))>;
         require_shutdown(test_access::Topology_state_(topology) == State::Stopped,
                          "Topology close returned before its task finished");
@@ -239,7 +239,7 @@ static void failed_start_drains_published_tasks()
     ShutdownNode f;
     auto &topology = *test_access::RelayNode_topology_(*f.node);
     // Reject Topology startup after listeners and the cluster loop have already been published.
-    require_shutdown(asio::co_spawn(f.control, topology.close(), asio::use_future).get(), "Topology did not close");
+    asio::co_spawn(f.control, topology.close(), asio::use_future).get();
     bool failed = false;
     try
     {

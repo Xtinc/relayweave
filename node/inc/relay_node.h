@@ -143,7 +143,6 @@ class RelayNode : public std::enable_shared_from_this<RelayNode>
     /** @brief Stop admission and invalidate business state before notifying the external owner. */
     void cluster_failed(std::string reason);
     void handle_control_message(SessionId id, const ControlSessionPtr &session, const CtrlMessage &message);
-    SessionId allocate_session_id();
     void detach(const AgentPeer &peer);
 
     void handle_relay(CtrlCommand command, const AgentPeer &session, const CtrlMessage &message);

@@ -3,7 +3,6 @@
 
 #include <chrono>
 #include <cstddef>
-#include <functional>
 #include <list>
 #include <stdexcept>
 #include <unordered_map>
@@ -11,7 +10,7 @@
 
 // Caller must serialize access. Hits update recency, but never renew the TTL.
 // Expired entries are removed lazily on get().
-template <class Key, class Value, class Hash = std::hash<Key>, class KeyEqual = std::equal_to<Key>>
+template <class Key, class Value>
 class LRUCache
 {
   public:
@@ -19,9 +18,9 @@ class LRUCache
 
     LRUCache(std::size_t capacity, Clock::duration ttl) : capacity_(capacity), ttl_(ttl)
     {
-        if (ttl <= Clock::duration::zero())
+        if (!capacity || ttl <= Clock::duration::zero())
         {
-            throw std::invalid_argument("LRUCache TTL must be positive");
+            throw std::invalid_argument("LRUCache capacity and TTL must be positive");
         }
     }
 
@@ -52,10 +51,6 @@ class LRUCache
 
     void put(Key key, Value value, Clock::time_point now = Clock::now())
     {
-        if (capacity_ == 0)
-        {
-            return;
-        }
         if (const auto found = index_.find(key); found != index_.end())
         {
             const auto entry = found->second;
@@ -99,7 +94,7 @@ class LRUCache
     const std::size_t capacity_;
     const Clock::duration ttl_;
     std::list<Entry> entries_;
-    std::unordered_map<Key, typename std::list<Entry>::iterator, Hash, KeyEqual> index_;
+    std::unordered_map<Key, typename std::list<Entry>::iterator> index_;
 };
 
 #endif

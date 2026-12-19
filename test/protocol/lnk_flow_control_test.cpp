@@ -685,10 +685,12 @@ void link_close()
     check(payloads.expired(), "Link closure retained dependent Flow payloads on an adjacent Link");
     check(!flows.contains(10) && !flows.contains(20) && flows.contains(30),
           "Link closure removed the wrong Flows");
-    check(downstream->phase == lnk::NodeLink::Phase::Ready && downstream->writes.size() == 1 &&
+    check(downstream->phase == lnk::NodeLink::Phase::Ready && !downstream->writes.empty() &&
           downstream->writes.front().owner == survivor && downstream->credits.size() == 1 &&
           downstream->credits.contains({30, false}),
           "Link closure changed a healthy Flow's queued traffic or credit");
+    downstream->writes.pop();
+    check(downstream->writes.empty(), "Link closure retained other queued traffic");
 }
 
 void run()

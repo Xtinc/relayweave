@@ -2,7 +2,8 @@
 
 测试按被验证的组件分组；需要完整 Agent、Node 或 Proxy 链路的场景归入 `integration/`。
 测试夹具、私有状态访问和参考实现只存在于测试目录，不给业务类增加测试接口。
-Agent 路由测试通过夹具检查多源最短路径搜索和等成本选择；生产接口只提供目的节点选路，不为测试保留探测模式或全目的候选查询。
+`dual_index_map` 验证分组配额、重复键复用、整组删除、有序遍历和构造失败回滚。`node_status` 验证会话 ID、满额重试、协议冲突、过期会话、注销与名称复用。
+路由测试用穷举结果逐个核对多源搜索的目的路径、成本和等成本选择。Agent 测试覆盖同版本快照复用且不续期、迟到目标清理、跨 epoch 更新、直达与多跳带宽计费、过期边和缓存失效，Node 测试覆盖多份报告合并、快照复用与版本更新。
 
 | 目录 | 内容 | CTest 标签 |
 |---|---|---|
@@ -10,12 +11,12 @@ Agent 路由测试通过夹具检查多源最短路径搜索和等成本选择�
 | `protocol/` | 控制/二进制编解码、mTLS、FlowProtocol/NodeLink、Stream/Datagram 端点、TCP/TLS/UDP 复制 | `protocol`，按用例区分 `unit` / `integration` |
 | `route/` | 链路质量、路径算法、DNS 探测生命周期、真实 ICMP | `routing`，真实 ICMP 另标 `icmp` |
 | `agent/` | Agent/Session/Forwarder 生命周期、唯一主控制连接、路由组装和缓存 | `agent`，路由相关另标 `routing` |
-| `node/` | 配置/统计、启动停止、集群控制、共享 NodeLink、Flow、UDP session 路由、拓扑 | `node`，集群相关另标 `cluster` |
+| `node/` | 配置/统计、服务注册与会话注销、启动停止、集群控制、共享 NodeLink、Flow、UDP session 路由、拓扑 | `node`，集群相关另标 `cluster` |
 | `proxy/` | HTTP、CONNECT、SOCKS5 TCP/UDP、报文边界与关联隔离、容量、408/504 超时、停止与监听回滚 | `proxy`、`integration` |
 | `integration/` | 单/多节点 TCP/TLS/UDP、恢复、迁移及 Proxy 完整链路 | `end_to_end`、`integration` |
 | `deployment/` | Deb 控制脚本换行与执行、能力校验、证书校验与配置 dry-run | `deployment`、`integration` |
 | `tools/` | ICMP/TLS 手动诊断、真实 Dashboard 服务 smoke | 手动运行，不注册 CTest |
-| `support/` | 公共夹具、资源定位和容器对拍参考实现 | 不单独运行 |
+| `support/` | 公共夹具和资源定位 | 不单独运行 |
 | `data/` | 测试证书和配置样本 | 只供测试使用 |
 
 `unit` 用例不要求网络权限；使用真实 socket、跨执行域异步交互或进程的用例标为
@@ -66,6 +67,8 @@ build/test/tools/test_tls_channel_peer client localhost 18443
 
 ## 回归边界与整理原则
 
+- 链路质量与拓扑（`link_quality`、`topology`、`agent_routing`）覆盖零 RTT、全丢包、EMA 重置后保留成功时间、不可用链路保留诊断成本、RTT 和抖动成对传输，以及带宽信息缺失和过期。Dashboard 的 `test_dashboard.py` 另测成对解析与 API 输出。
+
 - Agent 主连接（`node_connection`）：真实 mTLS 后仍等待节点识别；十个逻辑入口共用直接持有的 primary；重连重新识别节点身份、未识别连接停止排空及所有者释放。注册用例覆盖错误码分类、5 秒发现周期重试、过期请求、冲突窗口和断开清理，缺少错误码时不按诊断文本重试。
 - Agent 停止（`agent_lifecycle`）：所有者线程顺序调用阻塞 stop，等待控制侧与业务侧排空；完成后重复调用直接返回；排空失败保持 Stopping、保留元数据，解决失败后可再次调用完成排空，最终释放 Agent。
 - Agent 进程（`agent_process`）：真实可执行文件处理 SIGTERM/SIGINT 后阻塞停止并释放监听；启动失败时仍排空、join worker 并返回原异常。
@@ -78,7 +81,7 @@ build/test/tools/test_tls_channel_peer client localhost 18443
   未匹配会话的非法 cancel/reject 关闭对应 Agent 连接，健康 Agent 可继续查询；非法 peer.close 被隔离后，同一集群连接继续处理状态查询。
   最大 256 字节身份与接近 16 MiB − 1 KiB 上限的输入可单播和广播；本地超限提交被拒绝，绕过发送入口的远端超限消息被丢弃，来源及健康目标仍能继续通信。
 - 控制编解码（`relay_protocol`）：混合数据类型的保守大小估算和超限拒绝；单帧、分片及拒绝后恢复继续由既有编解码回归覆盖。
-- 运行指标（`node_metrics`）：启动前的无效队列值和运行时间、三个执行域采样、控制探针同时采样服务流量、转发字节计入可用率、分域取消后回调释放且不重调度；`node_flows` 继续验证真实转发计数。
+- 运行指标（`node_metrics`）：启动前的无效队列值和运行时间、三个执行域采样、分别用本地服务流量和中继转发流量使带宽饱和，检查首轮可用率已计入本轮采样值，分域取消后回调释放且不重调度；`node_flows` 继续验证真实转发计数。
 - IPv4 黑名单（`peer_blacklist`、`node_blacklist`）：非回环地址的共同分钟轮次、五次阈值、30 轮首次封禁、每次拒绝续一轮及 720 轮剩余上限、容量和入口隔离；`127.0.0.0/8` 全网段豁免且不占用容量，相邻网段及私网地址仍参与封禁。真实 socket 覆盖四个 TCP 入口，验证回环来源的 EOF/RST、超时、证书和协议错误仍被拒绝，但不累计失败或封禁，后续合法控制连接及停机排空正常。Windows 的 socket 用例使用 `127.0.0.1`，其他平台还使用 `127.0.0.2` 和 `127.0.0.3`。`peer_blacklist` 在各平台独立验证整个回环网段的边界。
 - 关闭（`node_shutdown`）：普通运行故障不污染后续正常关闭结果、关闭返回 false 后仍排空其余模块、并发/重复结果一致、无法排空的异常保持 Stopping 并可重试、取消及启动失败清理；Master 队列溢出只通知所有者一次并保留失败退出结果，覆盖通知到达时所有者已开始停机的情况。`node_flows` 验证溢出断连在所有者停机前释放远端 Flow 接收者。
 - 进程（`node_process`，Unix/Python）：真实 SIGTERM、未完成 TCP/TLS setup、启动失败退出码与端口重绑，验证线程 join 收尾。

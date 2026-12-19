@@ -172,28 +172,29 @@ std::vector<ProbeSet::Metric> ProbeSet::metrics() const
     {
         return result;
     }
-    for (const auto &metric : icmp_->metrics())
+    result.reserve(addresses_.size());
+    const auto now = ICMP::Clock::now();
+    for (const auto &[address, ids] : resolved_)
     {
-        const auto found = resolved_.find(metric.destination);
-        if (found != resolved_.end())
+        if (ids.empty())
+            continue;
+        if (const auto metric = icmp_->metric(address, now))
         {
-            for (const auto &id : found->second)
-            {
-                result.push_back({id, metric.transmitted, metric.assessment});
-            }
+            for (const auto &id : ids)
+                result.push_back({id, metric->transmitted, metric->assessment});
         }
     }
     return result;
 }
 
-std::optional<LinkQuality::Assessment> ProbeSet::assessment(const std::string &node) const
+std::optional<ICMP::Metrics> ProbeSet::metric(const std::string &node) const
 {
     const auto found = addresses_.find(node);
     if (state_ != State::Open || !icmp_ || found == addresses_.end())
     {
         return std::nullopt;
     }
-    return icmp_->assessment(found->second);
+    return icmp_->metric(found->second);
 }
 
 void ProbeSet::stop()

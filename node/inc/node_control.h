@@ -113,7 +113,7 @@ class NodeControl
      * @param node_id Unique nonempty cluster Node identity.
      * @param network_ports Labeled Node addresses borrowed from the owning Node configuration through destruction.
      */
-    NodeControl(RegistryMgr &registry, ClusterMgr &cluster, const Topology &topology, const NodeMetrics &metrics,
+    NodeControl(RegistryMgr &registry, ClusterMgr &cluster, Topology &topology, const NodeMetrics &metrics,
                 const NodeSessionList &relays, std::string node_id, const NodeAddress &network_ports);
     /**
      * @brief Handle a public client command; return false if the command belongs elsewhere.
@@ -155,7 +155,7 @@ class NodeControl
 
     RegistryMgr &registry_;
     ClusterMgr &cluster_;
-    const Topology &topology_;
+    Topology &topology_;
     const NodeMetrics &metrics_;
     const NodeSessionList &relay_sessions_;
     std::string node_id_;

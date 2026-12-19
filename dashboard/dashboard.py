@@ -230,8 +230,8 @@ def _topology_snapshot(snap, now: float, connected: bool) -> dict | None:
             {
                 "source": link.source,
                 "destination": link.destination,
-                "rtt_ms": link.rtt_ms,
-                "jitter_ms": link.jitter_ms,
+                "rtt_ms": link.rtt.mean_ms if link.rtt else None,
+                "jitter_ms": link.rtt.jitter_ms if link.rtt else None,
                 "loss_rate": link.loss_rate,
                 "transmitted": link.transmitted,
                 "received": link.received,

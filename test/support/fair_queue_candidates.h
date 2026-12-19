@@ -56,11 +56,6 @@ template <class Tag, class T, class Hash, template <class...> class Storage> cla
         assert(!empty());
         return entries_.front().value;
     }
-    const T &front() const
-    {
-        assert(!empty());
-        return entries_.front().value;
-    }
     void pop()
     {
         assert(!empty());
@@ -70,10 +65,10 @@ template <class Tag, class T, class Hash, template <class...> class Storage> cla
         }
         entries_.pop_front();
     }
-    std::size_t erase(const Tag &tag)
+    void erase(const Tag &tag)
     {
         cached_ = false;
-        return std::erase_if(entries_, [&](const Entry &entry) { return entry.tag == tag; });
+        std::erase_if(entries_, [&](const Entry &entry) { return entry.tag == tag; });
     }
     void clear() noexcept
     {
@@ -83,10 +78,6 @@ template <class Tag, class T, class Hash, template <class...> class Storage> cla
     bool empty() const noexcept
     {
         return entries_.empty();
-    }
-    std::size_t size() const noexcept
-    {
-        return entries_.size();
     }
 
   private:
@@ -157,15 +148,9 @@ template <class Tag, class T, class Hash = std::hash<Tag>> class LinkedFairQueue
             tail_ = candidate.get();
         }
         last_inserted_ = candidate.release();
-        ++size_;
     }
 
     T &front()
-    {
-        assert(!empty());
-        return head_->value;
-    }
-    const T &front() const
     {
         assert(!empty());
         return head_->value;
@@ -175,9 +160,8 @@ template <class Tag, class T, class Hash = std::hash<Tag>> class LinkedFairQueue
         assert(!empty());
         unlink(head_);
     }
-    std::size_t erase(const Tag &tag)
+    void erase(const Tag &tag)
     {
-        std::size_t removed = 0;
         auto current = head_;
         while (current)
         {
@@ -185,11 +169,9 @@ template <class Tag, class T, class Hash = std::hash<Tag>> class LinkedFairQueue
             if (current->tag == tag)
             {
                 unlink(current);
-                ++removed;
             }
             current = next;
         }
-        return removed;
     }
     void clear() noexcept
     {
@@ -201,10 +183,6 @@ template <class Tag, class T, class Hash = std::hash<Tag>> class LinkedFairQueue
     bool empty() const noexcept
     {
         return head_ == nullptr;
-    }
-    std::size_t size() const noexcept
-    {
-        return size_;
     }
 
   private:
@@ -231,13 +209,11 @@ template <class Tag, class T, class Hash = std::hash<Tag>> class LinkedFairQueue
             tail_ = node->previous;
         }
         delete node;
-        --size_;
     }
 
     Node *head_ = nullptr;
     Node *tail_ = nullptr;
     Node *last_inserted_ = nullptr;
-    std::size_t size_ = 0;
 };
 
 #endif

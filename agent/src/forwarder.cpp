@@ -410,7 +410,7 @@ void Forwarder::relay_message(ServerRoute route, CtrlMessage message)
                                                         std::string{}, Clock::now() + relay_open_timeout_);
             relay->target = target->second;
             relay->selection.server = route;
-            relay->endpoint = AgentSession::RelayEndpoint::from_params(p, protocol, session_options_.network_label);
+            relay->install_endpoint(p);
             start_relay(std::move(relay));
         }
         catch (const std::exception &error)

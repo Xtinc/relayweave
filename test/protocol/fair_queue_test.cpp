@@ -68,18 +68,20 @@ template <template <class, class, class> class Queue, class Hash> static void ex
     {
         for (int tag = 0; tag < 3; ++tag)
         {
-            const auto &view = std::as_const(queue);
-            require(view.front() == Item{tag, sequence}, "bursts did not interleave by tag");
+            require(!queue.empty() && queue.front() == Item{tag, sequence}, "bursts did not interleave by tag");
             queue.pop();
         }
     }
-    require(queue.empty() && queue.size() == 0, "drained queue is not empty");
+    require(queue.empty(), "drained queue is not empty");
     queue.push(0, Item{0, 0});
     queue.push(1, Item{1, 0});
     queue.push(0, Item{0, 1});
-    require(queue.erase(0) == 2 && queue.erase(0) == 0 && queue.size() == 1,
-            "erase returned an incorrect count");
-    require(queue.front() == Item{1, 0}, "erase changed surviving data");
+    queue.erase(0);
+    queue.erase(0);
+    require(!queue.empty() && queue.front() == Item{1, 0}, "erase changed surviving data");
+    queue.pop();
+    require(queue.empty(), "erase left matching items");
+    queue.push(1, Item{1, 1});
     queue.clear();
     queue.clear();
     queue.push(2, Item{2, 0});
@@ -114,15 +116,15 @@ template <template <class, class, class> class Queue, class Hash> static void tr
         else if (operation < 9 && operation >= 5)
         {
             const auto tag = operation - 5;
-            const auto erased = std::erase_if(reference, [tag](Item value) { return value.tag == tag; });
-            require(queue.erase(tag) == erased, "erase disagrees with reference");
+            std::erase_if(reference, [tag](Item value) { return value.tag == tag; });
+            queue.erase(tag);
         }
         else if (operation == 9)
         {
             queue.clear();
             reference.clear();
         }
-        require(queue.size() == reference.size() && queue.empty() == reference.empty(), "queue size diverged");
+        require(queue.empty() == reference.empty(), "queue emptiness diverged");
         if (!reference.empty())
         {
             require(queue.front() == reference.front(), "front diverged after mutation");
@@ -130,7 +132,7 @@ template <template <class, class, class> class Queue, class Hash> static void tr
     }
     for (const auto value : reference)
     {
-        require(queue.front() == value, "drain lost or duplicated data");
+        require(!queue.empty() && queue.front() == value, "drain lost or duplicated data");
         queue.pop();
     }
     require(queue.empty(), "drain left extra data");
@@ -294,8 +296,8 @@ static void flow_identity()
     queue.push({first.get(), false}, lnk::Frame{{LnkFrType::Data, false, 0, 7, 1}, {}, first});
     queue.push({first.get(), true}, lnk::Frame{{LnkFrType::Fin, true, 0, 7, 1}, {}, first});
     queue.push({second.get(), false}, lnk::Frame{{LnkFrType::Data, false, 0, 7, 1}, {}, second});
-    require(queue.erase({first.get(), false}) == 1 && queue.size() == 2,
-            "identity erasure confused directions or same-ID Flow instances");
+    queue.erase({first.get(), false});
+    require(!queue.empty(), "Erasing a direction removed all frames");
     auto in_flight = std::move(queue.front());
     queue.pop();
     require(in_flight.owner == first && in_flight.header.reverse, "direction FIFO or owner changed");
@@ -303,6 +305,7 @@ static void flow_identity()
     require(!first_lifetime.expired(), "dequeue destroyed an in-flight Flow");
     in_flight.owner.reset();
     require(first_lifetime.expired(), "in-flight completion retained a closed Flow");
+    require(!queue.empty() && queue.front().owner == second, "Erasing a direction affected another Flow");
     second.reset();
     require(!second_lifetime.expired(), "queue did not retain the other Flow");
     queue.clear();

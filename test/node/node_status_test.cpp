@@ -1,4 +1,5 @@
 #include "node_common.h"
+#include "registry_mgr.h"
 #include <limits>
 #include <iostream>
 #include <stdexcept>
@@ -11,6 +12,49 @@ void require(bool condition, const std::string &message)
 {
     if (!condition)
         throw std::runtime_error(message);
+}
+
+void verify_service_ownership()
+{
+    using Result = RegistryMgr::Result;
+    asio::io_context io;
+    asio::ssl::context ssl(asio::ssl::context::tls);
+    auto first = std::make_shared<TLSChannel>(asio::ip::tcp::socket(io), ssl, TLSChannelRole::S);
+    auto second = std::make_shared<TLSChannel>(asio::ip::tcp::socket(io), ssl, TLSChannelRole::S);
+    RegistryMgr registry(2, 3, 2);
+    const auto a = registry.add(first);
+    const auto b = registry.add(second);
+    require(a && b && a != b && registry.full() && registry.find_session(a) == first &&
+                registry.find_session(b) == second, "Session admission returned invalid IDs");
+    const auto add = [&](RegistryMgr::SessionId id, const char *name) {
+        return registry.register_service(id, name, RelayProtocol::Tcp);
+    };
+    require(add(a, "z") == Result::Registered && add(a, "a") == Result::Registered &&
+                add(a, "extra") == Result::SessionLimitReached && add(a, "a") == Result::Registered &&
+                add(b, "m") == Result::Registered,
+            "Registration lost the per-owner limit");
+    auto original = registry.find_service("a");
+    require(original && add(a, "a") == Result::Registered &&
+                registry.find_service("a")->traffic == original->traffic &&
+                registry.register_service(a, "a", RelayProtocol::Udp) == Result::NameConflict &&
+                add(b, "a") == Result::NameConflict && add(b, "extra") == Result::GlobalLimitReached,
+            "Full registry lost registration identity or limits");
+    require(registry.service_names() == std::vector<std::string>{"a", "m", "z"} &&
+                registry.traffic_report().at(1).at("service") == "m", "Registry output is not ordered");
+    registry.remove(a);
+    require(!registry.full() && !registry.find_session(a) && !registry.has_service("a", RelayProtocol::Tcp) &&
+                add(a, "offline") == Result::RegistryStopped, "Disconnected session survived removal");
+    require(registry.service_names() == std::vector<std::string>{"m"} && add(b, "a") == Result::Registered,
+            "Removal did not release exactly the owner's names");
+    registry.remove(a);
+    auto replacement = registry.find_service("a");
+    require(replacement && replacement->peer.session_id == b && replacement->traffic != original->traffic,
+            "Reused name retained old ownership or accounting");
+    require(registry.has_service("a", RelayProtocol::Tcp) && !registry.has_service("a", RelayProtocol::Udp),
+            "Discovery ignored the registered protocol");
+    second.reset();
+    require(!registry.has_service("a", RelayProtocol::Tcp) && !registry.find_service("a"),
+            "Expired session was still discoverable");
 }
 
 void verify_service_traffic_ema()
@@ -119,6 +163,7 @@ int main()
 {
     try
     {
+        verify_service_ownership();
         verify_service_traffic_ema();
         verify_status_fragmentation();
         std::cout << "[PASS] Node traffic sampling, accessor lifetime and large status fragmentation\n";

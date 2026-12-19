@@ -217,9 +217,13 @@ asio::awaitable<void> exercise(std::shared_ptr<RelayAgent> &agent, asio::io_cont
     udp::socket oversized(transfer, udp::v4());
     oversized.connect(a.remote_endpoint());
     const BytesBuf too_large(LnkFrameHeader::maximum_payload + 1, 0xaa);
+    co_await a.async_send(asio::buffer(too_large), asio::use_awaitable);
+    co_await forwarded(node, sd, too_large);
     co_await oversized.async_send(asio::buffer(too_large), asio::use_awaitable);
     const auto se = co_await attach(owner, *peer, route, node, 500, true);
     ready(owner, route, se);
+    co_await no_packet(node);
+    co_await oversized.async_send(asio::buffer(too_large), asio::use_awaitable);
     co_await no_packet(node);
     co_await oversized.async_send(asio::buffer(first), asio::use_awaitable);
     co_await forwarded(node, se, first);

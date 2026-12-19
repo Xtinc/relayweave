@@ -53,11 +53,6 @@ template <class Tag, class T, class Hash = std::hash<Tag>> class FairQueue
         assert(!empty());
         return entries_.front().value;
     }
-    const T &front() const
-    {
-        assert(!empty());
-        return entries_.front().value;
-    }
     void pop()
     {
         assert(!empty());
@@ -67,10 +62,10 @@ template <class Tag, class T, class Hash = std::hash<Tag>> class FairQueue
         }
         entries_.pop_front();
     }
-    std::size_t erase(const Tag &tag)
+    void erase(const Tag &tag)
     {
         last_inserted_ = entries_.end();
-        return std::erase_if(entries_, [&](const Entry &entry) { return entry.tag == tag; });
+        std::erase_if(entries_, [&](const Entry &entry) { return entry.tag == tag; });
     }
     void clear() noexcept
     {
@@ -81,10 +76,6 @@ template <class Tag, class T, class Hash = std::hash<Tag>> class FairQueue
     bool empty() const noexcept
     {
         return entries_.empty();
-    }
-    std::size_t size() const noexcept
-    {
-        return entries_.size();
     }
 
   private:

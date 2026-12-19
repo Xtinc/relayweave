@@ -497,7 +497,7 @@ void configure_tls_rpk(asio::ssl::context &context, asio::ssl::context &identity
     SSL_CTX_set_cert_verify_callback(ctx, verify_rpk, ctx);
 }
 
-PeerBlacklist::PeerBlacklist(std::string_view listener, Clock::time_point now) : listener_(listener), round_at_(now)
+PeerBlacklist::PeerBlacklist(std::string_view listener) : listener_(listener)
 {
 }
 
@@ -524,13 +524,13 @@ void PeerBlacklist::age(Clock::time_point now)
     capacity_reported_ = false;
 }
 
-bool PeerBlacklist::blocked(asio::ip::address_v4 address, Clock::time_point now)
+bool PeerBlacklist::blocked(asio::ip::address_v4 address)
 {
     if (address.is_loopback())
     {
         return false;
     }
-    age(now);
+    age(Clock::now());
     const auto found = entries_.find(address.to_uint());
     if (found == entries_.end() || found->second.rounds == 0)
     {
@@ -543,13 +543,13 @@ bool PeerBlacklist::blocked(asio::ip::address_v4 address, Clock::time_point now)
     return true;
 }
 
-bool PeerBlacklist::record_failure(asio::ip::address_v4 address, std::string_view reason, Clock::time_point now)
+void PeerBlacklist::record_failure(asio::ip::address_v4 address, std::string_view reason)
 {
     if (address.is_loopback())
     {
-        return false;
+        return;
     }
-    age(now);
+    age(Clock::now());
     auto found = entries_.find(address.to_uint());
     if (found == entries_.end())
     {
@@ -560,19 +560,18 @@ bool PeerBlacklist::record_failure(asio::ip::address_v4 address, std::string_vie
                 capacity_reported_ = true;
                 PROXY_ERROR_PRINT("Blacklist full listener=%s limit=%zu", listener_.c_str(), capacity);
             }
-            return false;
+            return;
         }
         found = entries_.try_emplace(address.to_uint()).first;
     }
     auto &entry = found->second;
     if (entry.rounds != 0 || ++entry.failures < failure_limit)
     {
-        return false;
+        return;
     }
     entry.failures = 0;
     entry.rounds = initial_rounds;
     PROXY_INFO_PRINT("Blacklist ban listener=%s ip=%s failures=%u rounds=%u reason=%.*s", listener_.c_str(),
                      address.to_string().c_str(), static_cast<unsigned int>(failure_limit),
                      static_cast<unsigned int>(initial_rounds), static_cast<int>(reason.size()), reason.data());
-    return true;
 }

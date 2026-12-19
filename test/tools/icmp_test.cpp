@@ -51,10 +51,10 @@ void print_metrics(std::string_view target, const ICMP::Metrics &metrics)
     std::cout << "\n--- " << target << " ping metrics ---\n"
               << metrics.transmitted << " packets transmitted, " << metrics.assessment.total_received << " received, "
               << std::fixed << std::setprecision(1) << probe_metrics.loss_rate * 100.0 << "% packet loss\n";
-    if (probe_metrics.rtt_ms && probe_metrics.jitter_ms)
+    if (const auto &rtt = probe_metrics.rtt)
     {
-        std::cout << std::setprecision(3) << "rtt_ema_30s = " << *probe_metrics.rtt_ms
-                  << " ms, rtt_stddev_ema_30s = " << *probe_metrics.jitter_ms << " ms\n";
+        std::cout << std::setprecision(3) << "rtt_ema_30s = " << rtt->mean_ms
+                  << " ms, rtt_stddev_ema_30s = " << rtt->jitter_ms << " ms\n";
         if (metrics.assessment.quality.cost)
         {
             std::cout << "quality_cost = " << *metrics.assessment.quality.cost
@@ -72,12 +72,13 @@ asio::awaitable<void> start(std::string target, asio::io_context &io_context,
 
     icmp->run({destination});
     asio::steady_timer wait(io_context);
-    while (icmp->metrics().front().assessment.total_completed < count)
+    while (icmp->metric(destination).value().assessment.total_completed < count)
     {
         wait.expires_after(std::chrono::milliseconds(10));
         co_await wait.async_wait(asio::use_awaitable);
     }
     co_await icmp->close();
+    print_metrics(target, icmp->metric(destination).value());
 }
 } // namespace
 
@@ -98,7 +99,6 @@ int main(int argc, char **argv)
         auto result = asio::co_spawn(io_context, start(argv[1], io_context, count, icmp), asio::use_future);
         io_context.run();
         result.get();
-        print_metrics(argv[1], icmp->metrics().front());
         return 0;
     }
     catch (const std::exception &error)

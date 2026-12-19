@@ -7,6 +7,7 @@
 #include "route_graph.h"
 #include <chrono>
 #include <nlohmann/json.hpp>
+#include <map>
 #include <optional>
 #include <unordered_set>
 
@@ -21,7 +22,7 @@ class AgentRouting
      * @param max_nodes Maximum real Nodes per path, in [1, 8].
      * @param network_label Local Agent label used for every Node address selection.
      */
-    AgentRouting(asio::io_context &io, std::size_t max_nodes, std::string network_label = "default");
+    AgentRouting(asio::io_context &io, std::size_t max_nodes, std::string network_label);
     // Returns true only when the required targets changed.
     bool set_required_targets(ProbeSet::Targets targets);
     void begin_request(std::uint64_t request_id, Clock::time_point now);
@@ -33,15 +34,14 @@ class AgentRouting
         bool sessions = false;
     };
     /**
-     * @brief Validate and replace the pending topology snapshot.
+     * @brief Accept the pending response and reuse the topology for an unchanged epoch and version.
      * @param snapshot Topology response including request identity.
      * @param now Control-domain receipt time.
-     * @param changes Optional probe and session work to perform on success.
      * @param primary Keep this connected Node as a probe target even during a membership change.
-     * @return True if the response replaced the snapshot.
+     * @return Probe and session work on success, or no value for an ignored response.
      */
-    bool accept_snapshot(const nlohmann::json &snapshot, Clock::time_point now, SnapshotChanges *changes = nullptr,
-                         std::string_view primary = {});
+    std::optional<SnapshotChanges> accept_snapshot(const nlohmann::json &snapshot, Clock::time_point now,
+                                                    std::string_view primary);
     void invalidate_snapshot();
     /** @brief Copy validated membership for transfer_io without sharing mutable topology state. */
     std::unordered_set<std::string> members() const;
@@ -63,7 +63,7 @@ class AgentRouting
      * @return Best Node sequence, or empty when no measured route is available.
      */
     std::vector<std::string> select_path(const ServiceKey &service, const std::string &destination,
-                                         const std::vector<std::string> &path = {});
+                                         const std::vector<std::string> &path);
 
   private:
     static constexpr auto REQUEST_TIMEOUT = std::chrono::seconds(10);
@@ -81,28 +81,42 @@ class AgentRouting
         Clock::time_point started;
     };
 
+    struct Link
+    {
+        LinkQuality::Summary quality;
+        std::chrono::milliseconds age;
+
+        std::chrono::milliseconds current_age(std::chrono::milliseconds elapsed) const noexcept;
+    };
+
     struct Node
     {
         std::string address;
         std::chrono::milliseconds report_age;
-        std::optional<double> available;
-    };
+        double bandwidth_penalty = 0.0;
+        std::map<std::string, Link> outgoing{};
 
-    struct Link
-    {
-        std::string from;
-        std::string to;
-        LinkQuality::Summary quality;
-        std::chrono::milliseconds age;
+        bool fresh(std::chrono::milliseconds elapsed) const noexcept
+        {
+            return report_age < SNAPSHOT_EXPIRY - elapsed;
+        }
     };
 
     struct Snapshot
     {
         std::map<std::string, Node> nodes;
-        std::vector<Link> links;
         Clock::time_point created;
         std::uint64_t epoch = 0;
         std::uint64_t version = 0;
+
+        void parse(const nlohmann::json &raw_nodes, const nlohmann::json &links, std::string_view label);
+
+        std::chrono::milliseconds elapsed(Clock::time_point now) const noexcept
+        {
+            if (now < created)
+                return SNAPSHOT_EXPIRY;
+            return std::chrono::duration_cast<std::chrono::milliseconds>(now - created);
+        }
     };
 
     /** @brief Search all measured entries together for the lowest-cost route to one destination. */
@@ -110,9 +124,6 @@ class AgentRouting
     /** @brief Check a validated nonempty path against current topology and measurements on control_io. */
     bool path_available(const std::vector<std::string> &path, const std::string &destination,
                         Clock::time_point now, bool configured) const;
-    RouteGraph graph(Clock::time_point now) const;
-    double bandwidth_penalty(const std::string &node, Clock::time_point now) const;
-    std::vector<RouteGraph::Entry> measured_entries() const;
     void update_targets();
 
     // Destination cache has its own TTL; routine snapshot/probe updates retain valid entries.

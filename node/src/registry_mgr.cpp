@@ -1,5 +1,5 @@
 #include "registry_mgr.h"
-#include <algorithm>
+#include <cassert>
 
 RegistryMgr::Diagnostic RegistryMgr::describe(Result result)
 {
@@ -37,27 +37,15 @@ std::size_t RegistryMgr::session_count() noexcept
     return sessions_.size();
 }
 
-bool RegistryMgr::contains(SessionId id) noexcept
+RegistryMgr::SessionId RegistryMgr::add(const ControlSessionPtr &session)
 {
-    return sessions_.contains(id);
-}
-
-void RegistryMgr::add(SessionId id, const ControlSessionPtr &session)
-{
-    if (full())
+    assert(session && !full());
+    SessionId id;
+    do
     {
-        throw std::logic_error("Control session registry is full or stopped");
-    }
-
-    if (id == 0 || !session)
-    {
-        throw std::invalid_argument("Control session ID and session must be valid");
-    }
-
-    if (!sessions_.emplace(id, session).second)
-    {
-        throw std::logic_error("Control session ID is already registered");
-    }
+        id = generate_random_id();
+    } while (!sessions_.try_emplace(id, session).second);
+    return id;
 }
 
 void RegistryMgr::remove(SessionId id) noexcept
@@ -74,88 +62,64 @@ ControlSessionPtr RegistryMgr::find_session(SessionId id) const
 
 RegistryMgr::Result RegistryMgr::register_service(SessionId id, const std::string &service, RelayProtocol protocol)
 {
-    const auto session = sessions_.find(id);
-    if (stopped_ || session == sessions_.end())
-    {
+    if (!sessions_.contains(id))
         return Result::RegistryStopped;
-    }
 
-    if (const auto existing = services_.find_primary(service))
-    {
-        const auto owner = services_.secondary_key(service);
-        if (owner && *owner == id && existing->protocol == protocol)
-        {
-            return Result::Registered;
-        }
-        return Result::NameConflict;
-    }
+    // A full registry still accepts an identical registration and reports conflicts by name.
+    const bool full = services_.size() >= max_services_;
+    const auto *entry = services_.try_emplace(service, id, full ? 0 : max_services_per_session_, protocol);
+    if (!entry)
+        return full ? Result::GlobalLimitReached : Result::SessionLimitReached;
+    return entry->secondary == id && entry->value.protocol == protocol ? Result::Registered : Result::NameConflict;
+}
 
-    if (services_.size() >= max_services_)
-    {
-        return Result::GlobalLimitReached;
-    }
-    if (services_.count_secondary(id) >= max_services_per_session_)
-    {
-        return Result::SessionLimitReached;
-    }
-
-    services_.insert(service, id, ServiceEntry{protocol, std::make_shared<ServiceTraffic>()});
-    return Result::Registered;
+bool RegistryMgr::has_service(const std::string &service, RelayProtocol protocol) const
+{
+    const auto *entry = services_.find(service);
+    return entry && entry->value.protocol == protocol && find_session(entry->secondary);
 }
 
 std::optional<RegistryMgr::Service> RegistryMgr::find_service(const std::string &service)
 {
-    const auto registered = services_.find_primary(service);
-    const auto owner = services_.secondary_key(service);
-    if (!registered || !owner)
+    const auto *entry = services_.find(service);
+    if (!entry)
         return std::nullopt;
-    const auto session_entry = sessions_.find(*owner);
-    if (session_entry == sessions_.end())
-        return std::nullopt;
-    auto session = session_entry->second.lock();
+    auto session = find_session(entry->secondary);
     if (!session)
         return std::nullopt;
-    return Service{*owner, std::string(session->peer()), registered->protocol, registered->traffic};
+    return Service{{"", entry->secondary, std::string(session->peer())}, entry->value.protocol, entry->value.traffic};
 }
 
-void RegistryMgr::sample_traffic()
+double RegistryMgr::sample_traffic(ServiceTraffic::TimePoint now)
 {
-    const auto now = ServiceTraffic::Clock::now();
-    services_.for_each([now](const std::string &, ServiceEntry &service) { service.traffic->sample(now); });
+    double total = 0;
+    services_.for_each([&](const auto &, const ServiceEntry &service) {
+        service.traffic->sample(now);
+        total += static_cast<double>(service.traffic->rx_bytes_per_second());
+    });
+    return total;
 }
 
 njson RegistryMgr::traffic_report()
 {
     njson report = njson::array();
-    for (const auto &name : service_names())
-    {
-        const auto service = services_.find_primary(name);
+    services_.for_each([&](const std::string &name, const ServiceEntry &service) {
         report.push_back(njson{{"service", name},
-                               {"protocol", relay_protocol_name(service->protocol)},
-                               {"rx_bytes", service->traffic->rx.total()},
-                               {"tx_bytes", service->traffic->tx.total()},
-                               {"rx_bytes_per_second", service->traffic->rx_bytes_per_second()},
-                               {"tx_bytes_per_second", service->traffic->tx_bytes_per_second()},
-                               {"accessors", service->traffic->accessors()}});
-    }
-    return report;
-}
-
-double RegistryMgr::bytes_per_second()
-{
-    double total = 0;
-    services_.for_each([&](const std::string &, const ServiceEntry &service) {
-        total += static_cast<double>(service.traffic->rx_bytes_per_second());
+                               {"protocol", relay_protocol_name(service.protocol)},
+                               {"rx_bytes", service.traffic->rx.total()},
+                               {"tx_bytes", service.traffic->tx.total()},
+                               {"rx_bytes_per_second", service.traffic->rx_bytes_per_second()},
+                               {"tx_bytes_per_second", service.traffic->tx_bytes_per_second()},
+                               {"accessors", service.traffic->accessors()}});
     });
-    return total;
+    return report;
 }
 
 std::vector<std::string> RegistryMgr::service_names()
 {
     std::vector<std::string> names;
     names.reserve(services_.size());
-    services_.for_each([&](const std::string &name, ServiceEntry &) { names.push_back(name); });
-    std::ranges::sort(names);
+    services_.for_each([&](const std::string &name, const auto &) { names.push_back(name); });
     return names;
 }
 

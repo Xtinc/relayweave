@@ -28,7 +28,7 @@ class ProbeSet
     asio::awaitable<bool> refresh();
     std::vector<Metric> metrics() const;
     /** @brief Assess one resolved target on the probe executor. Returns empty for an unknown target. */
-    std::optional<LinkQuality::Assessment> assessment(const std::string &node) const;
+    std::optional<ICMP::Metrics> metric(const std::string &node) const;
     void stop();
     asio::awaitable<void> close();
 

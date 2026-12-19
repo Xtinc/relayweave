@@ -41,15 +41,16 @@ asio::awaitable<void> verify(asio::io_context &io)
     ICMP concurrent(io, 100ms, 80ms);
     probes.run({loopback, other});
     concurrent.run({loopback});
-    while (!std::ranges::all_of(probes.metrics(), [](const auto &metric) { return metric.assessment.total_received >= 3; }) ||
-           concurrent.metrics().front().assessment.total_received < 3)
+    while (probes.metric(loopback)->assessment.total_received < 3 || probes.metric(other)->assessment.total_received < 3 ||
+           concurrent.metric(loopback)->assessment.total_received < 3)
         co_await wait(1ms);
     co_await probes.close();
     co_await concurrent.close();
-    require(concurrent.metrics().front().assessment.total_received >= 3,
+    require(concurrent.metric(loopback)->assessment.total_received >= 3,
             "Concurrent ICMP instances interfered with one another");
-    for (const auto &metric : probes.metrics())
+    for (const auto address : {loopback, other})
     {
+        const auto metric = probes.metric(address).value();
         require(metric.transmitted >= 3 && metric.assessment.total_received >= 3 &&
                     metric.assessment.total_completed == metric.assessment.total_received,
                 "Concurrent loopback probes did not complete successfully");
@@ -58,13 +59,13 @@ asio::awaitable<void> verify(asio::io_context &io)
     }
 
     const auto previous = probes.history().at(loopback);
-    const auto previous_metrics = probes.metrics().front();
+    const auto previous_metrics = probes.metric(loopback).value();
     ICMP resumed(io, 100ms, 80ms);
     resumed.run({loopback}, probes.history());
-    while (resumed.metrics().front().assessment.total_received < previous_metrics.assessment.total_received + 2)
+    while (resumed.metric(loopback)->assessment.total_received < previous_metrics.assessment.total_received + 2)
         co_await wait(1ms);
     co_await resumed.close();
-    const auto restored = resumed.metrics().front();
+    const auto restored = resumed.metric(loopback).value();
     require(restored.transmitted >= previous.transmitted + 2 &&
                 restored.assessment.total_completed >= previous_metrics.assessment.total_completed + 2 &&
                 restored.assessment.total_received == restored.assessment.total_completed,
@@ -76,11 +77,11 @@ asio::awaitable<void> verify(asio::io_context &io)
     cancelled_send_history.at(loopback).transmitted += 2;
     ICMP retained_sends(io, 100ms, 80ms);
     retained_sends.run({loopback}, cancelled_send_history);
-    const auto initial = retained_sends.metrics().front();
-    while (retained_sends.metrics().front().assessment.total_received < previous_metrics.assessment.total_received + 1)
+    const auto initial = retained_sends.metric(loopback).value();
+    while (retained_sends.metric(loopback)->assessment.total_received < previous_metrics.assessment.total_received + 1)
         co_await wait(1ms);
     co_await retained_sends.close();
-    const auto retained = retained_sends.metrics().front();
+    const auto retained = retained_sends.metric(loopback).value();
     const auto baseline = cancelled_send_history.at(loopback).transmitted;
     require(initial.transmitted >= baseline && initial.transmitted <= baseline + 1 &&
                 initial.assessment.total_completed == previous_metrics.assessment.total_completed,
@@ -102,12 +103,12 @@ asio::awaitable<void> verify(asio::io_context &io)
                 metrics[1].assessment.total_received == 1, "Aliases did not share a real probe");
         const auto completed = metrics[0].assessment.total_completed;
         shared.set_targets({{"renamed", "127.0.0.1"}, {"bad", "::1"}});
-        require(shared.metrics().empty() && !shared.assessment("A") && !shared.assessment("alias"),
+        require(shared.metrics().empty() && !shared.metric("A") && !shared.metric("alias"),
                 "Removed identities remained visible before DNS completed");
         require(co_await shared.refresh(), "Partial resolution did not complete");
         co_await wait(100ms);
         metrics = shared.metrics();
-        require(metrics.size() == 1 && metrics[0].node_id == "renamed" && shared.assessment("renamed") &&
+        require(metrics.size() == 1 && metrics[0].node_id == "renamed" && shared.metric("renamed") &&
                 metrics[0].assessment.total_completed == completed,
                 "Identity update or failed DNS rebuilt the healthy probe");
         require(co_await shared.refresh(), "Failed DNS retry did not complete");
@@ -150,7 +151,7 @@ asio::awaitable<void> verify(asio::io_context &io)
         std::rethrow_exception(shared_failure);
     }
 
-    AgentRouting routing(io, 2);
+    AgentRouting routing(io, 2, "default");
     routing.set_required_targets({{"entry", "127.0.0.1"}});
     auto now = AgentRouting::Clock::now();
     routing.begin_request(1, now);
@@ -166,7 +167,7 @@ asio::awaitable<void> verify(asio::io_context &io)
                                {{"node_id", "service"}, {"network_ports", test_node_address("unresolved.invalid").to_params().at("network_ports")}, {"report_age_ms", 0u}}})},
         {"links", Json::array({{{"source", "entry"}, {"destination", "service"},
                                {"age_ms", 0u}, {"quality", quality_json(quality)}}})}};
-    routing.accept_snapshot(snapshot, now);
+    routing.accept_snapshot(snapshot, now, "entry");
     std::exception_ptr failure;
     try
     {
@@ -182,7 +183,7 @@ asio::awaitable<void> verify(asio::io_context &io)
         updated["snapshot_version"] = 2u;
         updated["nodes"][1].update(test_node_address("127.0.0.2").to_params());
         routing.begin_request(2, AgentRouting::Clock::now());
-        require(routing.accept_snapshot(updated, AgentRouting::Clock::now()), "Address update was rejected");
+        require(routing.accept_snapshot(updated, AgentRouting::Clock::now(), "entry").has_value(), "Address update was rejected");
         require(co_await routing.refresh_probes(), "Service discovery did not apply new targets");
         co_await wait(200ms);
         path = best_candidate(routing, "service");
@@ -200,12 +201,12 @@ asio::awaitable<void> verify(asio::io_context &io)
     }
     require(!best_candidate(routing, "service"), "Closed Agent retained a usable local route");
 
-    AgentRouting candidates(io, 2);
+    AgentRouting candidates(io, 2, "default");
     now = AgentRouting::Clock::now();
     candidates.begin_request(1, now);
     auto measured_snapshot = snapshot;
     measured_snapshot["nodes"][1].update(test_node_address("127.0.0.2").to_params());
-    candidates.accept_snapshot(measured_snapshot, now);
+    candidates.accept_snapshot(measured_snapshot, now, "entry");
     failure = nullptr;
     try
     {
@@ -225,7 +226,7 @@ asio::awaitable<void> verify(asio::io_context &io)
         std::rethrow_exception(failure);
     }
 
-    auto changed = std::make_shared<AgentRouting>(io, 2);
+    auto changed = std::make_shared<AgentRouting>(io, 2, "default");
     changed->set_required_targets({{"entry", "localhost"}});
     asio::post(io, [changed] { changed->set_required_targets({{"service", "127.0.0.1"}}); });
     failure = nullptr;
@@ -263,9 +264,9 @@ asio::awaitable<void> verify(asio::io_context &io)
     ICMP cancelled(io, 100ms, 80ms);
     cancelled.run({loopback});
     co_await asio::post(io, asio::use_awaitable);
-    const auto before = cancelled.metrics().front().assessment.total_completed;
+    const auto before = cancelled.metric(loopback)->assessment.total_completed;
     co_await cancelled.close();
-    require(!cancelled.active() && cancelled.metrics().front().assessment.total_completed == before,
+    require(!cancelled.active() && cancelled.metric(loopback)->assessment.total_completed == before,
             "Shutdown counted an unfinished probe as loss");
 }
 }

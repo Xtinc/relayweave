@@ -119,6 +119,7 @@ asio::awaitable<void> exercise(asio::io_context &control, asio::io_context &tran
         legacy["data_address"] = "127.0.0.1";
         invalid.push_back(std::move(legacy));
         add("ticket", 0U);
+        add("flow_id", 0U);
         auto missing = endpoint_params(protocol);
         missing.erase("ticket");
         invalid.push_back(std::move(missing));

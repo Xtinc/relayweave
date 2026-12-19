@@ -7,6 +7,7 @@
 #include <iostream>
 
 TEST_MEMBER(Topology, probes_)
+TEST_MEMBER(Topology, publish_report)
 TEST_MEMBER(ProbeSet, targets_)
 
 namespace
@@ -72,6 +73,7 @@ int main()
         NodeMetrics metrics(control_io.get_executor(), tcp_io.get_executor(), udp_io.get_executor(), registry, 100);
         Topology topology(control_io, "master", true, *cluster, metrics);
 
+        require(!topology.snapshot_message(54), "Snapshot existed before membership");
         stage = "update members";
         topology.update_members(njson{{"source", "master"},
                                       {"master", "master"},
@@ -116,10 +118,51 @@ int main()
                     params.at("nodes").at(1).at("available") == 1.0, "Topology lost bandwidth availability");
 
         const auto version = params.at("snapshot_version").get<std::uint64_t>();
+        require(version == 1, "Reports before the first query should produce a single snapshot");
         topology.update_report(report("slave", 1, njson::array({link("master", 99.0, 9.0, 0.4)}), 99));
         snapshot = topology.snapshot_message(56);
-        require(config::message_params(*snapshot).at("snapshot_version") == version,
+        require(snapshot->params->at("request_id") == 56 && snapshot->params->at("snapshot_version") == version,
                 "Duplicate report sequence changed the immutable snapshot");
+
+        stage = "paired RTT diagnostics";
+        for (const auto *field : {"rtt_ms", "jitter_ms"})
+        {
+            auto partial = link("master", 1.0, 0.0, 0.0);
+            partial[field] = nullptr;
+            bool rejected = false;
+            try { topology.update_report(report("slave", 2, njson::array({partial}), 21)); }
+            catch (const std::invalid_argument &) { rejected = true; }
+            require(rejected, "Report accepted only one RTT statistic");
+        }
+        auto unknown = link("master", 0.0, 0.0, 1.0);
+        unknown["rtt_ms"] = unknown["jitter_ms"] = unknown["age_ms"] = nullptr;
+        unknown["received"] = 0U;
+        unknown["quality"] = quality_json({});
+        topology.update_report(report("slave", 2, njson::array({unknown}), 21));
+        snapshot = topology.snapshot_message(57);
+        Topology::validate_snapshot(*snapshot->params, "topology.snapshot");
+        require(snapshot->params->at("snapshot_version") == version + 1, "New report did not refresh the snapshot");
+        auto &links = snapshot->params->at("links");
+        require(links[0].at("rtt_ms") == 12.0 && links[0].at("jitter_ms") == 1.0 &&
+                    links[1].at("rtt_ms").is_null() && links[1].at("jitter_ms").is_null() &&
+                    links[1].at("age_ms").is_null() && links[1].at("loss_rate") == 1.0,
+                "Snapshot lost RTT measurements or invented an absent measurement");
+        links[1]["jitter_ms"] = 0.0;
+        bool rejected_partial = false;
+        try { Topology::validate_snapshot(*snapshot->params, "topology.snapshot"); }
+        catch (const std::invalid_argument &) { rejected_partial = true; }
+        require(rejected_partial, "Snapshot accepted jitter without RTT");
+
+        stage = "local Master report";
+        test_access::Topology_publish_report(topology);
+        const auto local = topology.snapshot_message(58);
+        const auto &local_params = config::message_params(*local);
+        Topology::validate_snapshot(local_params, "topology.snapshot");
+        const auto &master = local_params.at("nodes").at(0);
+        require(local_params.at("snapshot_version") == version + 2 && master.at("available") == metrics.available() &&
+                    master.at("control_queue_delay_us") == metrics.queue_delays().control_queue_delay_us &&
+                    local_params.at("links").size() == 1 && local_params.at("links")[0].at("source") == "slave",
+                "Local publication did not replace only the Master's report");
 
         stage = "label addresses and probes";
         const auto a = test_node_address({{"default", "192.0.2.1"}, {"vpc-a", "10.20.0.1"}});
@@ -160,6 +203,8 @@ int main()
         membership["version"] = 2U;
         membership["members"][1]["network_ports"][1]["label"] = "vpc-b";
         require(labeled.update_members(membership), "Updated membership was ignored");
+        const auto changed = labeled.snapshot_message(58);
+        require(changed->params->at("snapshot_version") == 2, "Membership did not invalidate cached topology");
         membership["version"] = 1U;
         require(!labeled.update_members(membership), "Stale membership triggered session revalidation");
         require(targets.at("slave") == "192.0.2.2", "Label changes did not replace probe targets");

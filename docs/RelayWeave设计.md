@@ -19,7 +19,7 @@
 
 RelayWeave 是一套专为多云互联、边缘上云与内网穿透场景设计的高性能、低延迟、高韧性网络中继编排系统。在复杂的广域网环境中，跨云或跨地域公网直连往往面临丢包率高、跨国/跨区抖动剧烈、NAT/防火墙隔离以及链路单点故障难以快速自愈等痛点。
 
-RelayWeave 通过在不同区域服务器上构建中继节点覆盖网（Overlay Mesh），结合持续的主动质量探测、有界最短路径计算（Dijkstra）、逐跳信用背压流控（Hop-by-Hop Credit Flow Control）以及硬件友好的定长二进制分帧机制，实现跨网络拓扑的高吞吐、透明中继传输。
+RelayWeave 通过在不同区域服务器上构建中继节点覆盖网（Overlay Mesh），结合持续的主动质量探测、按节点数分层的有界最短路径计算、逐跳信用背压流控（Hop-by-Hop Credit Flow Control）以及硬件友好的定长二进制分帧机制，实现跨网络拓扑的高吞吐、透明中继传输。
 
 系统核心设计目标包括：
 
@@ -335,7 +335,7 @@ Agent 和 Node 工作线程保留普通调度策略，仅通过 `set_current_thr
 
 ---
 
-AgentSession 用 `optional<RelayEndpoint>` 表示尚未获得或已获得的接入端点。地址、端口、uuid、ticket、UDP session 与可选 Flow ID 在消息入口完整校验后安装。旧 TLS framing 协商已删除。Forwarder 直接访问这些字段完成原有消息分派和去重；已有 ServiceKey 和 RelaySelection 继续拥有服务协议、选路及 epoch，不将整份 Node 报文留在会话中。
+AgentSession 用 `optional<RelayEndpoint>` 表示尚未获得或已获得的接入端点。端点保存地址、端口、uuid 和 ticket。安装前校验可选的 `flow_id`，UDP 另校验 `session_id`，直接生成报文头并按是否经过多跳设置载荷上限。会话只保留转发需要的结果。Forwarder 使用端点完成消息分派和去重，ServiceKey 和 RelaySelection 保存服务协议、选路及 epoch。
 
 业务会话使用一个固定的 `relay.open_timeout_ms` 截止时间，覆盖选路、Node 信令、数据接入、TLS 认证和服务确认。阶段限制只用于 DNS/TCP 连接（`server.connect_timeout_ms`）和实际 TLS 握手（`channel.handshake_timeout_ms`），取其与剩余建立预算的较小值。读取连接编号、发送 UDP attach、TLS 服务名和确认字节均直接使用原始建立截止时间，不为每次协议收发重新套用 connect timeout；宣布业务 Ready 前统一检查取消与总期限。
 
@@ -351,19 +351,19 @@ Agent 在创建会话前检查 1000 个共享会话额度。建立、运行和�
 
 ### 2.3 核心辅助与状态管理组件
 
-#### 2.3.1 DualIndexMap 双向安全状态索引
+#### 2.3.1 DualIndexMap 与服务归属
 
-在异步代理系统中，往往需要基于不同键快速查找同一业务实体（例如：通过业务 `uuid` 或通过内部 `session_id` 查找 `NodeSession`；通过 `request_id` 或 `flow_id` 关联握手上下文）。
+`RelayNode` 接受控制连接时先检查会话容量，再在同一轮 `control_io` 中调用 `RegistryMgr::add`。注册表生成非零随机 ID 并直接尝试插入，只有 ID 冲突才重试。会话任务持有连接，注册表保存弱引用。
 
-`protocol/inc/dualindex_map.h` 提供了 `DualIndexMap<KeyA, KeyB, Value, Mode>`，具备以下工程特性：
-- **双索引一致性**：主键唯一，副键可选，默认支持重复副键，也可设置唯一副键模式。插入重复键时返回已有记录；更新副键或删除记录时同步维护两个索引。
-- **无悬空引用保证**：内部统一管理容器元素生命周期，杜绝传统维护两个独立 `std::map` 时易产生的索引不同步与悬空指针风险。
+`DualIndexMap` 以服务名为唯一主键，以所属会话 ID 为副键。`try_emplace` 在有序主表中定位一次。已有记录直接返回，`RegistryMgr` 比较所属会话和协议，二者一致时即使满额也允许重试。全局满额时传入零配额，仅允许查找。新服务通过副键分组检查会话配额后才创建流量记录，并复用主表插入位置。
+
+副索引用 `std::unordered_map` 按会话保存主表迭代器。插入失败时容器回滚新增记录和空分组。断开时 `erase_secondary` 批量注销本会话的服务。设本机共有 `S` 个服务，该会话拥有 `K` 个。名称查找为 `O(log S)`，分组配额检查平均为 `O(1)`，整组注销平均为 `O(K)`。目录和流量报告按名称有序遍历。
 
 #### 2.3.2 LRUCache 路由与查询缓存
 
 `protocol/inc/lru_cache.h` 提供了基于哈希表与双向链表组合的模板化 `LRUCache<Key, Value>`：
 - 用于 Agent 端的路径计算结果缓存（`AgentRouting`），以目的节点为键，容量为 16，TTL 为 15 秒。
-- 支持指定容量上限（Capacity）。每次命中元素提升至表头，容量溢出时淘汰表尾最久未访问的条目；过期条目在查询时移除，命中不延长 TTL。
+- 容量和 TTL 必须为正。每次命中元素提升至表头，容量溢出时淘汰表尾最久未访问的条目；过期条目在查询时移除，命中不延长 TTL。
 - 哈希查询与普通更新平均具备 `O(1)` 时间复杂度。
 
 #### 2.3.3 AsyncEvent 结构化无竞争异步事件
@@ -457,7 +457,7 @@ AgentControl 在 control_io 上为每个待确认或待重试的服务保存一�
    - NodeLink 按双方共同标签选址，Agent 按自身 `network_label` 选址；未匹配时使用 `default`。
 2. **服务发现流程 (`ServiceLookup`)**：
    - Consumer Agent 连接就绪后为配置的 forwards 查询服务；发现循环每 5 秒对未解析条目重试 `service.lookup` 并查询拓扑，得到映射后才供本地业务选择。
-   - Node 先查本地 `RegistryMgr`，未命中时携带原 `session_id` 和 `request_id` 广播查询。回复按 `requester_node` 和仍在线的控制会话回送，Agent 只接受当前请求的结果。
+   - Node 先由 `RegistryMgr::has_service` 检查名称、协议和会话存活状态，建流时才取得 Producer 地址和流量记录。未命中时携带原 `session_id` 和 `request_id` 广播查询。回复按 `requester_node` 和仍在线的控制会话回送，Agent 只接受当前请求的结果。
    - 查询成功后，Node 向 Agent 返回 `service.located` 报文，包含 `request_id`、`service`、`protocol`、`node_id` 与 `network_ports`；按 Agent 标签选出的地址用于探测，不再携带未使用的控制端口。
    - 集群返回的 `topology.snapshot` 仅在认证后的 `source` 等于当前 Master 时回送给 Agent；随后继续验证 requester、会话及快照结构。
    - Consumer Agent 将发现结果记录在 `service_locations_` 映射表中，并据此更新链路探测目标。
@@ -647,9 +647,11 @@ RelayWeave 不依赖静态配置的网关路由，而是通过内置的**持续�
 ```mermaid
 flowchart TD
     Probe["ProbeSet：IPv4 ICMP，周期 1s / 超时 800ms"] --> Quality["LinkQuality：30s 半衰期 / 封顶评分"]
-    Quality --> Report["各 Node：topology.report"]
-    Report --> Master["Master 聚合拓扑快照"]
-    Master -->|"响应 topology.query"| Snapshot["topology.snapshot"]
+    Quality --> Report["Slave 发送 topology.report"]
+    Quality --> Local["Master 直接保存本机测量"]
+    Report --> Master["Master 保留各节点最新报告"]
+    Local --> Master
+    Master -->|"按需生成，未变化时复用"| Snapshot["topology.snapshot"]
     Snapshot --> Agent["AgentRouting：图边权与带宽惩罚"]
     AgentProbe["Agent 到候选入口的 ICMP 质量"] --> Agent
     Agent --> Route["按节点数分层松弛：最短候选路径"]
@@ -666,7 +668,8 @@ flowchart TD
    - Linux 环境下通过原始套接字（Raw Socket）周期发送 ICMP Echo Request 报文，测量往返时延（RTT），探测周期 1 秒、超时 800ms。
    - 跨节点物理链路通过在既有 NodeLink 上发送轻量级定长 `Ping` 二进制帧进行保活，独立于 ICMP 链路质量统计。
 2. **高精度单调时钟采样**：发包前记录 `std::chrono::steady_clock::now()`，回包解析后计算纳秒级微小时延，避免系统时钟回拨或 NTP 调步产生假时延。
-3. **样本过滤**：单次采样 RTT 限制在合法区间 0～60,000 ms。任何格式错误、乱序过期的探测样本直接丢弃，不污染统计历史。
+3. **地址复用**　`ProbeSet` 按已解析的 IPv4 地址取样。同批次使用同一时间戳，同一 IP 的多个节点共享一次 `LinkQuality::assess` 结果。检查已有路径时只读取入口对应的探测记录。
+4. **样本过滤**：单次采样 RTT 限制在合法区间 0～60,000 ms。任何格式错误、乱序过期的探测样本直接丢弃，不污染统计历史。
 
 ---
 
@@ -730,9 +733,13 @@ $$
 
 | 输出层级 | 关键字段 | 用途 |
 |---|---|---|
-| **诊断统计 `metrics`** | `rtt_ms`、`jitter_ms`、`loss_rate` | 展示成功 RTT 均值、标准差与衰减丢包率。 |
+| **诊断统计 `metrics`** | `rtt`、`loss_rate` | `rtt` 同时保存成功样本的均值 `mean_ms` 和标准差 `jitter_ms`。丢包率独立计算。 |
 | **质量摘要 `quality`** | `cost`、`confidence`、`usable` | 表达基础评分、证据充分程度与路由准入状态。 |
 | **采样状态** | `total_completed`、`total_received`、`last_success_age` | 表达累计完成量、成功量与最后成功探测的年龄。 |
+
+完成次数和成功次数分别标识最近完成时间和最近成功时间是否有效。重置 EMA 不清除累计计数或最近成功时间。`last_success_age` 按毫秒表示，未知时在报文中写为 `age_ms: null`。
+
+Node 对探测报告和拓扑快照使用相同的链路格式。`rtt_ms` 和 `jitter_ms` 都是必填字段，必须同时为非负有限数值或同时为 `null`。零延迟和零抖动均是有效测量。Node 和 Dashboard 拒绝不完整的组合。链路失去选路资格后仍可保留历史 `cost`，路由计算同时考虑 `usable` 与样本年龄。
 
 ##### 1. 诊断 RTT、抖动与丢包率
 
@@ -844,9 +851,10 @@ $$
 
 #### 4.3.1 拓扑快照聚合与发布
 
-1. **节点定期上报**：各 RelayNode 在探测本地到相邻节点的质量后，封装为 `topology.report` 发送至 Master。
-2. **Master 全局聚合**：Master 维护全网两两节点的链路质量矩阵，通过 `topology.snapshot` 响应查询。
-3. **Agent 消费快照**：Agent 接收快照并在本地重构图邻接表，无需向所有潜在中继节点独立发起海量探测，有效收敛全网测量开销。
+1. Slave 每 5 秒把本机探测、队列延迟和带宽余量封装为 `topology.report` 发给 Master。Master 将自己的测量直接存入报告表，省去本机消息的编码和解析。
+2. 成员变化或有效报告更新会使快照失效。Master 在下一次查询时汇总最新报告，递增一次 `snapshot_version`。期间的多次更新合并为一个版本。重复查询只更新 `request_id` 和 `created_age_ms`。链路和报告年龄以快照生成时间为基准，复用快照不会刷新测量时间。
+3. Agent 先核对请求、年龄、数组类型和规模。相同 `epoch` 和 `snapshot_version` 标识不可变快照，Agent 复用已验证的数据，采用两次估算中更早的生成时间，并继续清理迟到的过期服务位置。新版本或新 `epoch` 才解析节点和边，校验端点和质量范围，拒绝重复边，完整通过后替换旧快照。
+4. 配置路径和缓存路径直接查找这些边，仅检查可用性和时效。自动选路需要重新计算时才按当前年龄计算边权，过期源节点的全部出边一起跳过。
 
 #### 4.3.2 有界最短路径扩展与中继惩罚 (relay_penalty)
 
@@ -883,11 +891,11 @@ C_{\mathrm{path}}=C_{\mathrm{access}}(v_0)+P_{\mathrm{bandwidth}}(v_0)
 +\sum_{i=1}^{n-1}\left(C_{\mathrm{route}}(v_{i-1},v_i)+P_{\mathrm{bandwidth}}(v_i)+2\right)
 $$
 
-Agent 将各入口的接入成本与带宽惩罚相加，通过一次多源最短路径搜索选出最低成本路径。成本相同按节点序列字典序择优。调试日志复用同一次搜索结果，输出所选路径和成本。
+Agent 解析快照时将 `available` 换算为带宽惩罚。缺失、为 `null` 或余量充足时惩罚为零，报告过期后也不再计入。计算时将每个出发节点的惩罚加到它的出边上。到同一目的地的所有路径都包含相同的终点惩罚，搜索结束后只需查找一次终点并补入该项。直达路径也只计一次终点惩罚。成本相同按节点序列字典序择优。调试日志复用同一次搜索结果，输出所选路径和成本。
 
 #### 4.3.3 Agent 路径决策与多节点候选路由缓存
 
-- **跳数深度约束**：`RouteGraph::shortest_paths` 在搜索中接受 `max_nodes` 参数（Agent 端默认配置为 4，协议最大支持 8）。超过最大节点深度的路径分支被剪枝。
+- **跳数深度约束**：`RouteGraph::shortest_path` 只返回请求目的地的最优路径。每层保留到各节点的最低成本前缀，抵达目的地后不再扩展该路径。`max_nodes` 包含入口和目的节点，默认 4，最大 8。
 - **LRU 缓存机制**：Agent 将计算得到的最优路径（如 `agent -> node-shanghai -> node-tokyo -> target`）缓存在本地 LRU 缓存中（容量 16，TTL 15 秒）。命中多跳路径时检查快照年龄、入口探测、每条有向边及其源节点报告。任一失效就重新选路。仅成本变化时沿用缓存且不续期。单跳和空结果保留直达回退。
 - AgentRouting 先剔除快照外的服务探测目标，保留当前主控地址。成员、地址或必要探测目标发生变化时只合并一次目标集合。首份快照、epoch 变化、节点移除或仍有服务指向快照外的节点时，AgentControl 批量清除离线位置并通知 Forwarder。仅指标变化且服务位置有效时，跳过会话扫描。epoch 改变只取消尚未就绪且提交旧 epoch 的多跳 Consumer。首份快照不会打断仍在线的单跳建连。节点移除和主控断开仍按各自规则处理。
 
@@ -1206,7 +1214,7 @@ Flow 关闭时，分别清除该对象正反两个方向的排队标签，释放
 
 `test/protocol/fair_queue_test.cpp` 使用独立的向量参考模型描述“最后一个同标签项之后，跳过最长不重复前缀再插入”的规则，并逐操作核对实际队列：
 
-- **穷举轨迹**：遍历三种标签入队与一次出队操作的全部 65,536 条八步轨迹，检查出队顺序、同标签 FIFO、长度与空队列状态。
+- **穷举轨迹**：遍历三种标签入队与一次出队操作的全部 65,536 条八步轨迹，检查出队顺序、同标签 FIFO、排空后的剩余项与空队列状态。
 - **混合操作**：以固定随机种子覆盖入队、出队、按标签删除与清空，并使用常量哈希模拟冲突；同时验证可移动载荷与分配资源的生命周期。
 - **积压推进模型**：以八个 A 帧为初始积压，在每次出队前插入 1～3 个 B/C 帧，搜索有界状态图，检查是否存在持续阻止末尾旧 A 帧前进的循环。
 
@@ -1470,7 +1478,7 @@ sequenceDiagram
 #### 流程关键阶段说明
 
 1. **路由计算与请求发起**：
-   - Consumer Agent 本地运行 Dijkstra 图算法，决定当前业务的最优路径为 `[Node-1, Node-2, Node-3]`。
+   - Consumer Agent 本地执行多源分层搜索，决定当前业务的最优路径为 `[Node-1, Node-2, Node-3]`。
    - 向 Ingress Node-1 发起 `relay.open`，附带完整路径。
 2. **Master 两阶段 Flow 安装事务**：
    - Ingress Node-1 向 Master 申请开启全路径 Flow。
@@ -1493,7 +1501,7 @@ sequenceDiagram
 | 异常故障场景 | 检测与触发机制 | 自动化收敛与自愈行为 |
 |---|---|---|
 | **Agent 异常离线** | 控制通道关闭或心跳超时 | 注销服务并取消关联业务，按既有 peer、Flow 和数据任务的顺序排空。 |
-| **中继节点崩溃/离线** | Master 检测到 Slave 集群控制连接断开。 | 1. Master 将该节点从活跃列表中剔除，**递增成员版本 `version`**；<br>2. Master 向全网存活节点广播 `topology.members`；<br>3. 各节点收到新拓扑后，**立即作废所有包含离线节点或基于旧授权构建的 Flow**，数据通道丢弃旧帧并清理；<br>4. Agent 收到拓扑失效通知，在本地清空路由缓存，重新运行 Dijkstra 计算新的替代路径。 |
+| **中继节点崩溃/离线** | Master 检测到 Slave 集群控制连接断开。 | 1. Master 将该节点从活跃列表中剔除，**递增成员版本 `version`**；<br>2. Master 向全网存活节点广播 `topology.members`；<br>3. 各节点收到新拓扑后，**立即作废所有包含离线节点或基于旧授权构建的 Flow**，数据通道丢弃旧帧并清理；<br>4. Agent 收到拓扑失效通知，在本地清空路由缓存，按需重新选路。 |
 | **慢客户端导致流控窗口耗尽** | 接收端停止返还信用，发送端 `sent_bytes == send_limit`。 | 发送端按信用与有界队列施加背压，等待对端消费后继续；建立期限只用于建立阶段，运行中的连接错误、显式取消或控制恢复失败沿原清理链路释放 Flow。 |
 | **网络分区导致 Master 失联** | Slave 节点的 `ClusterMgr::slave_loop()` 连续超时。 | Slave 节点停止接纳新的多节点 `relay.open` 请求（降级为仅支持单节点本地 Relay）；ClusterMgr 启动固定 5 秒间隔自动重连；一旦重连成功并同步新成员列表，自动恢复全功能。 |
 
@@ -1773,7 +1781,7 @@ RelayAgent 负责声明导出的服务（`services`）或本地监听端口映�
 | **`channel.handshake_timeout_ms`** | 正整数，默认 5000 | 实际 TLS 握手上限；业务 TLS 同时受剩余总建立预算限制。 |
 | **`channel.disconnect_timeout_ms`** | 正整数，默认 5000 | TLS 业务双向结束后，共享的关闭与载体 EOF 等待预算。 |
 | **`relay.udp_idle_timeout_ms`** | 正整数，默认 60000 | Consumer UDP 关联双向业务空闲期限；回收通过既有取消链路释放 Node/Producer 资源。 |
-| **`routing.max_nodes`** | 整数 (默认 4) | 运行 Dijkstra 算法时计算的最长中继跳数上限。 |
+| **`routing.max_nodes`** | 整数 (默认 4) | 单条路径允许的最大 Node 数，含入口和目的节点。 |
 | **`services`** | 数组 (Producer 配置) | 声明本机对外提供的真实后端服务。Agent 启动后自动向 Node 发起 `ServiceRegister`。 |
 | **`forwards`** | 数组 (Consumer 配置) | 声明本机需要监听的本地转发端口。当本地客户端连接进入时，触发选路与中继桥接。 |
 | **`forwards[].path`** | Node ID 数组 (默认 `[]`) | 可选完整优先路径，含入口与服务目的 Node；拓扑和探测判定可用时优先采用，否则自动选路。详见 §4.3.4。 |
@@ -1784,11 +1792,9 @@ RelayAgent 负责声明导出的服务（`services`）或本地监听端口映�
 
 #### 9.3.1 核心度量指标 (NodeMetrics)
 
-`NodeMetrics` 组件在运行时持续收集以下维度的原子度量指标，可通过控制信令 `server.status.query` 或 Dashboard 实时拉取：
-- **流量统计**：累计转发字节数（`forwarded_bytes`）、各服务实时瞬时收发速率（Rx/Tx Bps）。
-- **会话状态**：当前并发活跃会话数（`active_relays`）、累计已完成会话数、累计异常终止数。
-- **队列深度**：物理 NodeLink 的发送积压帧数（`writes.size()`）、信用挂起帧数（`pending_frames.size()`）。
-- **网络质量**：各邻接链路的 RTT、抖动、丢包率与评分结果。
+`NodeMetrics` 每秒在控制、TCP 和 UDP 执行域分别测量排队延迟。控制探针使用同一时间戳遍历一次服务表，更新收发速率的指数移动平均值，同时累加本轮更新后的接收速率。
+
+每隔至少 5 秒，Node 将本轮服务接收速率与该时段转发字节数除以实际秒数得到的转发速率相加，按配置的 `bandwidth_mbps` 计算可用比例并限制在 `[0, 1]`。拓扑报告携带这一比例和三个执行域的排队延迟。`server.status.query` 返回运行时间、服务流量与中继会话详情。
 
 #### 9.3.2 项目日志规范
 
@@ -2161,9 +2167,9 @@ Commit、Close 和以上回复均不携带 path、addresses、links、transport�
 | **`protocol/inc/lnk_channel.h`**<br>`protocol/src/lnk_channel.cpp` | `LnkChannel`<br>`NodeLink`<br>`PooledBuffer`<br>`Frame` | `cluster_data_io` | 物理相邻节点 Socket（TCP/UDP）长连接维护、PMR 缓冲池管理、帧定界。 |
 | **`protocol/inc/fair_queue.h`** | `FairQueue<Tag, T>` | `cluster_data_io` | 物理 TCP NodeLink 上的流标签交错插入近似公平调度器。 |
 | **`protocol/inc/tls_channel.h`**<br>`protocol/src/tls_channel.cpp` | `TLSChannel`<br>`PeerBlacklist` | 连接或监听入口所属执行域 | mTLS 控制通道与帧读取、业务 RPK 认证配置，以及各 TCP 入口独立的 IPv4 违规计数与临时封禁。 |
-| **`protocol/inc/dualindex_map.h`** | `DualIndexMap<A, B, V>` | 单域值类型 | 模板化双向键安全索引哈希表。 |
+| **`protocol/inc/dualindex_map.h`** | `DualIndexMap` | 调用方串行访问 | 唯一主键查询、按副键限制容量和整组删除、按主键有序遍历。 |
 | **`route/inc/link_quality.h`**<br>`route/src/link_quality.cpp` | `LinkQuality` | `control_io` | 基于 EMA 与打分截断的单尺度网络链路质量评估器。 |
-| **`route/inc/route_graph.h`**<br>`route/src/route_graph.cpp` | `RouteGraph` | `control_io` | 有向加权图模型，执行带 `relay_penalty` 的 Dijkstra 最短路径搜索。 |
+| **`route/inc/route_graph.h`**<br>`route/src/route_graph.cpp` | `RouteGraph` | `control_io` | 有向加权图模型，执行带 `relay_penalty` 的多源分层最短路径搜索。 |
 | **`node/inc/relay_node.h`**<br>`node/src/relay_node.cpp` | `RelayNode` | 组合根 (协调四执行域) | Node 进程组合根。管理四执行域生命周期、监听器启动与停机排空。 |
 | **`node/inc/node_session.h`**<br>`node/src/node_session.cpp` | `NodeSession` / `SingleSession` / `MultiSession` / `SessionTransfer` | `control_io` / 对应传输执行域 | 控制会话与其单次启动的传输任务；同一模块维护建立、确认、转发及收尾。 |
 | **`node/inc/node_common.h`** | `RelayTransport` | 对应传输执行域 | StreamPipeline / DatagramMgr 的纯虚会话资源接口；使用者借用，不拥有管理器。 |

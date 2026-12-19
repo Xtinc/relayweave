@@ -82,7 +82,7 @@ struct Tag
 };
 struct Hash
 {
-    std::size_t operator()(Tag tag) const noexcept { return std::hash<std::uintptr_t>{}(tag.flow) ^ tag.reverse; }
+    std::size_t operator()(Tag tag) const noexcept { return std::hash<std::uintptr_t>{}(tag.flow) ^ std::size_t(tag.reverse); }
 };
 
 using Clock = std::chrono::steady_clock;
@@ -129,7 +129,7 @@ template <class Queue> static std::size_t replay(Queue &queue, const std::vector
         }
         else
         {
-            checksum += queue.erase(operation.tag);
+            queue.erase(operation.tag);
         }
     }
     return operations.size();

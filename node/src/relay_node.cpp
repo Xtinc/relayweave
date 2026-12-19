@@ -140,13 +140,13 @@ asio::awaitable<bool> RelayNode::stop_control()
 
     co_await stop_relays();
     const bool links_ok = co_await nodelink_mgr_->stop();
-    const bool topology_ok = co_await topology_->close();
+    co_await topology_->close();
     const bool cluster_ok = co_await cluster_mgr_->async_stop();
     if (active_control_sessions_ != 0)
     {
         co_await control_sessions_done_.async_wait(use_nothrow_awaitable);
     }
-    co_return !error && links_ok && topology_ok && cluster_ok;
+    co_return !error && links_ok && cluster_ok;
 }
 
 asio::awaitable<void> RelayNode::control_accept_loop()
@@ -179,8 +179,7 @@ asio::awaitable<void> RelayNode::control_accept_loop()
 
         auto session =
             std::make_shared<ControlSession>(std::move(socket), ssl_context_, TLSChannelRole::S, config_.channel);
-        const auto session_id = allocate_session_id();
-        registry_.add(session_id, session);
+        const auto session_id = registry_.add(session);
         ++active_control_sessions_;
         ScopeGuard task_rollback([this, session_id]() noexcept {
             registry_.remove(session_id);
@@ -389,16 +388,6 @@ void RelayNode::handle_control_message(SessionId id, const ControlSessionPtr &se
     }
 }
 
-RelayNode::SessionId RelayNode::allocate_session_id()
-{
-    SessionId id;
-    do
-    {
-        id = generate_random_id();
-    } while (registry_.contains(id));
-    return id;
-}
-
 bool RelayNode::RequestKey::operator<(const RequestKey &other) const noexcept
 {
     return std::tie(peer.node, peer.session_id, request) <
@@ -588,13 +577,13 @@ void RelayNode::handle_relay(CtrlCommand command, const AgentPeer &session, cons
             }
             else
             {
-                const auto producer = registry_.find_service(service);
+                auto producer = registry_.find_service(service);
                 if (!producer || producer->protocol != protocol)
                 {
                     throw std::runtime_error(!producer ? relay_reason::service_unavailable : relay_reason::protocol_mismatch);
                 }
-                start_relay(std::make_unique<SingleSession>(*this, session, AgentPeer{"", producer->id, producer->accessor}, std::move(values),
-                                                            producer->traffic));
+                start_relay(std::make_unique<SingleSession>(*this, session, producer->peer, std::move(values),
+                                                            std::move(producer->traffic)));
             }
         }
         catch (const std::exception &error)
@@ -636,7 +625,7 @@ void RelayNode::handle_relay_peer(CtrlCommand command, const CtrlMessage &messag
             throw std::runtime_error("flow unavailable or wrong endpoint");
         }
         const auto service_name = config::message_service(params);
-        const auto service = registry_.find_service(service_name);
+        auto service = registry_.find_service(service_name);
         if (!service || service->protocol != protocol)
         {
             throw std::runtime_error(!service ? relay_reason::service_unavailable : relay_reason::protocol_mismatch);
@@ -646,8 +635,8 @@ void RelayNode::handle_relay_peer(CtrlCommand command, const CtrlMessage &messag
         request.flow_id = event.flow_id;
         request.peer = event.source;
         request.accessor = config::optional_string(params, "accessor", "");
-        start_relay(
-            std::make_unique<MultiSession>(*this, AgentPeer{"", service->id, service->accessor}, std::move(request), false, service->traffic));
+        start_relay(std::make_unique<MultiSession>(*this, service->peer, std::move(request), false,
+                                                   std::move(service->traffic)));
     }
     catch (const std::exception &error)
     {

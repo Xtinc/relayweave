@@ -31,7 +31,23 @@ int main()
     {
         LinkQuality quality;
         require(sizeof(LinkQuality) < 512, "EMA state is not constant and compact");
-        require(!quality.assess(at(0)).quality.cost, "Empty history has a cost");
+        const auto empty = quality.assess(at(0));
+        require(!empty.metrics.rtt && !empty.quality.cost && empty.last_success_age == std::chrono::milliseconds::max(),
+                "Empty history has a measurement");
+        LinkQuality restart;
+        restart.record(true, 0.0, at(0));
+        const auto zero = restart.assess(at(0));
+        require(zero.metrics.rtt && zero.metrics.rtt->mean_ms == 0.0 && zero.metrics.rtt->jitter_ms == 0.0 &&
+                    zero.last_success_age == std::chrono::milliseconds::zero(),
+                "Zero RTT or a success at the clock origin was treated as missing");
+        restart.record(false, 0.0, at(1800));
+        const auto reset = restart.assess(at(1800));
+        require(!reset.metrics.rtt && !reset.quality.cost && reset.total_received == 1 &&
+                    reset.last_success_age == std::chrono::seconds(1800),
+                "Reset must clear RTT statistics without losing the last success");
+        restart.record(true, 1.0, at(1799));
+        require(restart.assess(at(1800)).total_completed == reset.total_completed,
+                "Out-of-order sample replaced the last completion");
         LinkQuality::Summary summary{20.0, 1.0, true};
         const auto encoded = quality_json(summary);
         require(encoded.size() == 3 && !encoded.contains("score"), "Quality wire format carries a redundant score");
@@ -42,14 +58,22 @@ int main()
         require(!routing_cost(summary, std::chrono::milliseconds(-1)), "Negative age was accepted");
         summary.confidence = 0.0;
         near(*routing_cost(summary, std::chrono::seconds(0)), 25.0, "Cold-start penalty is incorrect");
-        for (auto invalid : {nlohmann::json{{"cost", nullptr}, {"confidence", 0.0}, {"usable", true}},
-                             nlohmann::json{{"cost", 1.0}, {"confidence", 2.0}, {"usable", true}},
-                             nlohmann::json{{"cost", -1.0}, {"confidence", 1.0}, {"usable", true}}})
-        {
-            bool rejected = false;
+        const auto reject_quality = [](const nlohmann::json &invalid) {
             try { static_cast<void>(parse_quality(invalid)); }
-            catch (const std::invalid_argument &) { rejected = true; }
-            require(rejected, "Invalid quality summary was accepted");
+            catch (const std::invalid_argument &) { return; }
+            throw std::runtime_error("Invalid quality summary was accepted");
+        };
+        reject_quality(nlohmann::json::array({20, 1, true}));
+        reject_quality({{"cost", 20}, {"confidence", 1}, {"usable", 1}});
+        reject_quality({{"cost", 20}, {"unexpected", 1}, {"usable", true}});
+        reject_quality({{"cost", 20}, {"confidence", 1}, {"usable", true}, {"extra", 0}});
+        reject_quality(quality_json({std::nullopt, 0.0, true}));
+        reject_quality(quality_json({1.0, 2.0, true}));
+        for (const double invalid : {-1.0, 1e9 + 1.0, std::numeric_limits<double>::quiet_NaN(),
+                                     std::numeric_limits<double>::infinity()})
+        {
+            reject_quality(quality_json({invalid, 1.0, true}));
+            reject_quality(quality_json({20.0, invalid, true}));
         }
         for (int second = 0; second < 1800; ++second)
         {
@@ -70,12 +94,15 @@ int main()
         require(!short_loss.assess(at(1)).quality.usable, "Short-term loss gate did not disable a majority-loss link");
         quality.record(true, 400.0, at(1800));
         result = quality.assess(at(1800));
-        require(*result.metrics.rtt_ms < 30.0, "One spike replaced the weighted RTT history");
+        require(result.metrics.rtt->mean_ms < 30.0, "One spike replaced the weighted RTT history");
         for (int second = 1801; second <= 1805; ++second)
         {
             quality.record(false, 0.0, at(second));
         }
-        require(!quality.assess(at(1805)).quality.usable, "RTT history masked consecutive failures");
+        const auto failed = quality.assess(at(1805));
+        require(failed.metrics.rtt && failed.quality.cost && !failed.quality.usable &&
+                    !routing_cost(failed.quality, failed.last_success_age),
+                "Unusable link must retain diagnostics without acquiring a route weight");
         quality.record(true, 20.0, at(1806));
         require(quality.assess(at(1806)).quality.usable, "Reply did not recover link");
         require(!quality.assess(at(1900)).quality.usable, "Stale link stayed usable");
@@ -89,8 +116,8 @@ int main()
         slow.record(true, 10.0, at(0));
         fast.record(true, 30.0, at(1));
         slow.record(true, 30.0, at(30));
-        near(*slow.assess(at(30)).metrics.rtt_ms, 70.0 / 3.0, "30s half-life decay is incorrect");
-        require(*slow.assess(at(30)).metrics.rtt_ms > *fast.assess(at(1)).metrics.rtt_ms,
+        near(slow.assess(at(30)).metrics.rtt->mean_ms, 70.0 / 3.0, "30s half-life decay is incorrect");
+        require(slow.assess(at(30)).metrics.rtt->mean_ms > fast.assess(at(1)).metrics.rtt->mean_ms,
                 "EMA ignored actual elapsed time");
         {
             LinkQuality decay;
@@ -100,23 +127,23 @@ int main()
             decay.record(true, 30.0, at(half_life));
             const auto midpoint_weight = std::sqrt(0.5);
             const auto expected = (5.0 + 30.0 * midpoint_weight + 30.0) / (0.5 + midpoint_weight + 1.0);
-            near(*decay.assess(at(half_life)).metrics.rtt_ms, expected,
+            near(decay.assess(at(half_life)).metrics.rtt->mean_ms, expected,
                  "Configured half-life did not decay the evidence correctly");
         }
-        const auto previous_deviation = *fast.assess(at(1)).metrics.jitter_ms;
+        const auto previous_deviation = fast.assess(at(1)).metrics.rtt->jitter_ms;
         fast.record(false, 0.0, at(2));
         result = fast.assess(at(2));
-        near(*result.metrics.jitter_ms, previous_deviation, "Failed probe changed RTT standard deviation");
+        near(result.metrics.rtt->jitter_ms, previous_deviation, "Failed probe changed RTT standard deviation");
         LinkQuality spread;
         spread.record(true, 10.0, at(0));
         spread.record(true, 30.0, at(0));
-        near(*spread.assess(at(0)).metrics.jitter_ms, 10.0, "Jitter must report RTT standard deviation");
+        near(spread.assess(at(0)).metrics.rtt->jitter_ms, 10.0, "Jitter must report RTT standard deviation");
         near(*spread.assess(at(0)).quality.cost, 38.906356760184394, "Lognormal P95 cost is incorrect");
         require(result.metrics.loss_rate > 0.341 && result.metrics.loss_rate < 0.342,
                 "Failed sample did not enter loss EMA");
-        require(!fast.record(true, -1.0, at(3)), "Negative RTT was accepted");
-        require(!fast.record(true, std::numeric_limits<double>::quiet_NaN(), at(3)), "NaN was accepted");
-        require(!fast.record(true, 10.0, at(0)), "Time regression was accepted");
+        fast.record(true, -1.0, at(3));
+        fast.record(true, std::numeric_limits<double>::quiet_NaN(), at(3));
+        fast.record(true, 10.0, at(0));
         require(fast.assess(at(3)).total_completed == 3, "Invalid samples changed state");
         LinkQuality sparse;
         for (int second = 0; second <= 1800; second += 60)
@@ -146,7 +173,7 @@ int main()
             repeated.record(true, 10.0, at(0));
             repeated.record(true, 30.0, at(0));
         }
-        near(*repeated.assess(at(0)).metrics.jitter_ms, 10.0,
+        near(repeated.assess(at(0)).metrics.rtt->jitter_ms, 10.0,
              "RTT standard deviation shrank with sample count");
         repeated.record(false, 0.0, at(0));
         near(*repeated.assess(at(0)).quality.cost, 56.30515314154738,
@@ -201,13 +228,13 @@ int main()
              "A boundary reply and a timeout have different quality costs");
         require(*boundary_success.assess(at(1)).quality.cost < 800.0,
                 "Boundary equivalence was hidden by score saturation");
-        require(*boundary_success.assess(at(1)).metrics.rtt_ms > *boundary_failure.assess(at(1)).metrics.rtt_ms,
+        require(boundary_success.assess(at(1)).metrics.rtt->mean_ms > boundary_failure.assess(at(1)).metrics.rtt->mean_ms,
                 "Timeout substitution leaked into successful RTT diagnostics");
 
         LinkQuality overshoot;
         overshoot.record(true, 5000.0, at(0));
         near(*overshoot.assess(at(0)).quality.cost, 800.0, "Successful scoring sample escaped the deadline cap");
-        near(*overshoot.assess(at(0)).metrics.rtt_ms, 5000.0, "Scoring cap altered real RTT diagnostics");
+        near(overshoot.assess(at(0)).metrics.rtt->mean_ms, 5000.0, "Scoring cap altered real RTT diagnostics");
 
         for (double rtt : {0.001, 1.0, 20.0, 70.0, 200.0, 700.0, 799.0})
         {
@@ -264,7 +291,9 @@ int main()
 
         LinkQuality down;
         down.record(false, 0.0, at(0));
-        require(!down.assess(at(0)).quality.cost && !down.assess(at(0)).quality.usable, "All-loss link has a cost");
+        const auto lost = down.assess(at(0));
+        require(!lost.metrics.rtt && !lost.quality.cost && !lost.quality.usable && lost.metrics.loss_rate == 1.0,
+                "All-loss link has an RTT measurement or cost");
         for (int second = 4002; second < 20000; ++second)
         {
             quality.record(true, 20.0, at(second));

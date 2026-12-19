@@ -104,11 +104,16 @@ class TopologyNode:
 
 
 @dataclass(frozen=True)
+class RttMetrics:
+    mean_ms: float
+    jitter_ms: float
+
+
+@dataclass(frozen=True)
 class TopologyLink:
     source: str
     destination: str
-    rtt_ms: float | None
-    jitter_ms: float | None
+    rtt: RttMetrics | None
     loss_rate: float
     transmitted: int
     received: int
@@ -714,6 +719,14 @@ class ProxyControlClient:
             destination = entry.get("destination")
             if not isinstance(source, str) or not source or not isinstance(destination, str) or not destination:
                 raise ValueError("topology.snapshot link identity is invalid")
+            mean = self._nullable_number(entry, "rtt_ms")
+            jitter = self._nullable_number(entry, "jitter_ms")
+            if mean is not None and jitter is not None:
+                rtt = RttMetrics(mean, jitter)
+            elif mean is None and jitter is None and "rtt_ms" in entry and "jitter_ms" in entry:
+                rtt = None
+            else:
+                raise ValueError("topology.snapshot requires rtt_ms and jitter_ms together")
             loss_rate = self._nullable_number(entry, "loss_rate")
             if loss_rate is None or loss_rate > 1:
                 raise ValueError("topology.snapshot.loss_rate is out of range")
@@ -731,8 +744,7 @@ class ProxyControlClient:
                 TopologyLink(
                     source=source,
                     destination=destination,
-                    rtt_ms=self._nullable_number(entry, "rtt_ms"),
-                    jitter_ms=self._nullable_number(entry, "jitter_ms"),
+                    rtt=rtt,
                     loss_rate=loss_rate,
                     transmitted=self._unsigned(entry, "transmitted"),
                     received=self._unsigned(entry, "received"),

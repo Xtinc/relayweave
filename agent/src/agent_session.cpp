@@ -5,23 +5,24 @@
 
 using Clock = std::chrono::steady_clock;
 
-AgentSession::RelayEndpoint AgentSession::RelayEndpoint::from_params(const njson &p, RelayProtocol protocol,
-                                                                      std::string_view network_label)
+void AgentSession::install_endpoint(const njson &p)
 {
-    RelayEndpoint endpoint;
+    RelayEndpoint parsed;
     const auto addresses = NodeAddress::from_params(p, "relay endpoint");
-    const auto &selected = addresses.select(network_label);
-    endpoint.address = selected.address;
-    PROXY_DEBUG_PRINT("Relay address selecting label=%s address=%s", selected.label.c_str(), endpoint.address.c_str());
-    endpoint.port = config::message_data_port(p);
-    endpoint.uuid = config::require_unsigned(p, "uuid", true);
-    endpoint.ticket = config::require_unsigned(p, "ticket", true);
-    endpoint.flow_id = config::optional_unsigned(p, "flow_id", true);
-    if (protocol == RelayProtocol::Udp)
+    const auto &selected = addresses.select(owner.session_options().network_label);
+    parsed.address = selected.address;
+    PROXY_DEBUG_PRINT("Relay address selecting label=%s address=%s", selected.label.c_str(), parsed.address.c_str());
+    parsed.port = config::message_data_port(p);
+    parsed.uuid = config::require_unsigned(p, "uuid", true);
+    parsed.ticket = config::require_unsigned(p, "ticket", true);
+    const auto flow = config::optional_unsigned(p, "flow_id", true);
+    if (auto *udp = std::get_if<DatagramData>(&data))
     {
-        endpoint.session_id = config::require_unsigned(p, "session_id", true);
+        udp->session_header = DatagramHeader::encode(config::require_unsigned(p, "session_id", true));
+        if (flow)
+            udp->maximum_payload = LnkFrameHeader::maximum_payload;
     }
-    return endpoint;
+    endpoint = std::move(parsed);
 }
 
 AgentSession::AgentSession(Forwarder &owner, std::uint64_t request, ServiceKey service, std::string destination,
@@ -109,7 +110,7 @@ void AgentSession::handle(CtrlCommand command, const njson &p)
         {
             throw std::invalid_argument("relay opened in a different topology epoch");
         }
-        endpoint = RelayEndpoint::from_params(p, service.protocol, owner.session_options().network_label);
+        install_endpoint(p);
         changed.cancel();
     }
     else if (command == CtrlCommand::RelayReady && !tunnel_ready())
@@ -286,9 +287,6 @@ asio::awaitable<void> AgentSession::attach()
     {
         frame = WireMessage::pack(RelayAttach::to_msg(attachment));
         auto &sockets = std::get<DatagramData>(data);
-        sockets.session_header = DatagramHeader::encode(endpoint->session_id);
-        sockets.maximum_payload =
-            endpoint->flow_id.has_value() ? LnkFrameHeader::maximum_payload : DatagramHeader::maximum_user_payload;
         if (target)
         {
             auto endpoints = co_await sockets.resolver.async_resolve(

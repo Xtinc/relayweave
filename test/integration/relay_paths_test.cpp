@@ -61,19 +61,20 @@ struct RelayAgentTestAccess
                 auto &snapshot = test_access::AgentRouting_snapshot_(route);
                 const auto now = AgentRouting::Clock::now();
                 snapshot.created = now;
-                snapshot.links.clear();
                 for (auto &[id, node] : snapshot.nodes)
                 {
+                    node.outgoing.clear();
                     node.report_age = std::chrono::milliseconds(0);
                 }
                 for (std::size_t index = 1; index < path.size(); ++index)
                 {
-                    snapshot.links.push_back({path[index - 1], path[index], {1.0, 1.0, true}, std::chrono::milliseconds(0)});
+                    snapshot.nodes.at(path[index - 1]).outgoing[path[index]] =
+                        {{1.0, 1.0, true}, std::chrono::milliseconds(0)};
                 }
                 const std::vector<RouteGraph::Entry> entries{{path.front(), 1.0}};
                 test_routing::set_measurements(route, io, entries);
                 test_access::AgentRouting_path_cache_(route).put(path.back(), path, now);
-                if (route.select_path(service, destination->second.node) != path)
+                if (route.select_path(service, destination->second.node, {}) != path)
                 {
                     throw std::runtime_error("Valid measured path missed the automatic cache");
                 }

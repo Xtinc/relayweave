@@ -627,7 +627,7 @@ asio::awaitable<void> verify_public_queries(const std::shared_ptr<TLSChannel> &p
     co_await remote->async_disconnect();
     const auto old_session = late.params->at("session_id").get<std::uint64_t>();
     const auto deadline = std::chrono::steady_clock::now() + 1s;
-    while (test_access::RelayNode_registry_(*master).contains(old_session))
+    while (test_access::RelayNode_registry_(*master).find_session(old_session))
     {
         require(std::chrono::steady_clock::now() < deadline, "Disconnected client remained registered");
         asio::steady_timer wait(co_await asio::this_coro::executor, 1ms);

@@ -29,8 +29,7 @@ class RegistryMgr
     /** @brief Return a live service owner, transport, and shared traffic record for lookup. */
     struct Service
     {
-        SessionId id;
-        std::string accessor;
+        AgentPeer peer;
         RelayProtocol protocol;
         SRVTrafficPtr traffic;
     };
@@ -68,17 +67,10 @@ class RegistryMgr
      */
     std::size_t session_count() noexcept;
     /**
-     * @brief Test whether a session ID is registered.
-     * @param id Registered control-session ID.
-     * @return True if the session ID is present in the registry.
+     * @brief Borrow an admitted control session and allocate its unique nonzero ID.
+     * @pre The caller checked !full() on control_io without yielding.
      */
-    bool contains(SessionId id) noexcept;
-    /**
-     * @brief Borrow a live session under a unique nonzero ID; throw on invalid or full admission.
-     * @param id Registered control-session ID.
-     * @param session Agent control session whose identity is checked before applying the message.
-     */
-    void add(SessionId id, const ControlSessionPtr &session);
+    SessionId add(const ControlSessionPtr &session);
     /**
      * @brief Remove a session and all its services; an unknown ID is harmless.
      * @param id Registered control-session ID.
@@ -100,6 +92,8 @@ class RegistryMgr
      * result.
      */
     Result register_service(SessionId id, const std::string &service, RelayProtocol protocol);
+    /** @brief Check discovery eligibility without copying the peer address or traffic record. */
+    bool has_service(const std::string &service, RelayProtocol protocol) const;
     /**
      * @brief Return service metadata only while its owning session remains live.
      * @param service Service name unique within this Node.
@@ -112,13 +106,8 @@ class RegistryMgr
      * @return Registered service names sorted lexicographically.
      */
     std::vector<std::string> service_names();
-    /** @brief Sample every service's interval counters using one common timestamp. */
-    void sample_traffic();
-    /**
-     * @brief Sum sampled Producer-to-Consumer rates for Node bandwidth availability.
-     * @return Sum of sampled Producer-to-Consumer service rates, in bytes per second.
-     */
-    double bytes_per_second();
+    /** @brief Sample all services at the same time and return the sum of their updated receive rates in B/s. */
+    double sample_traffic(ServiceTraffic::TimePoint now);
     /**
      * @brief Build per-service totals, sampled rates, and active accessor counts.
      * @return JSON array of service identities, byte totals, sampled rates, and active accessor counts.
@@ -133,7 +122,7 @@ class RegistryMgr
     struct ServiceEntry
     {
         RelayProtocol protocol;
-        SRVTrafficPtr traffic;
+        SRVTrafficPtr traffic = std::make_shared<ServiceTraffic>();
     };
 
     std::size_t max_sessions_;

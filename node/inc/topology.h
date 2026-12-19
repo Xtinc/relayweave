@@ -35,11 +35,8 @@ class Topology
 
     /** @brief Start the reporting task once during bootstrap or on control_io. */
     void start();
-    /**
-     * @brief Stop and drain probes and reporting; every normal return guarantees completion.
-     * @return True after successful probe and reporting drainage.
-     */
-    asio::awaitable<bool> close();
+    /** @brief Stop and drain probes and reporting. Propagate any drain failure to every waiter. */
+    asio::awaitable<void> close();
     /**
      * @brief Validate and apply a newer master membership list, updating probe targets.
      * @param params Master membership payload with authenticated source, epoch, version, master ID, and
@@ -54,12 +51,12 @@ class Topology
      */
     void update_report(const njson &params);
     /**
-     * @brief Build a correlated snapshot reply on the master, or return no message on a slave.
+     * @brief Reuse the master snapshot until membership or a report changes.
      * @param request_id Request identifier echoed in the snapshot response.
      * @return Correlated topology.snapshot on the master, or std::nullopt when no master snapshot can be
      * supplied.
      */
-    std::optional<CtrlMessage> snapshot_message(std::uint64_t request_id) const;
+    std::optional<CtrlMessage> snapshot_message(std::uint64_t request_id);
     /**
      * @brief Return whether this topology belongs to the cluster master.
      * @return True for the configured cluster master, false for a slave.
@@ -106,20 +103,6 @@ class Topology
         Stopped,
     };
 
-    /** @brief Store one reported directed link with measured quality and sample age. */
-    struct Link
-    {
-        std::string destination;
-        std::optional<double> rtt_ms;
-        std::optional<double> jitter_ms;
-        double loss_rate = 0.0;
-        std::size_t transmitted = 0;
-        std::size_t received = 0;
-        std::size_t completed = 0;
-        std::optional<std::chrono::milliseconds> age;
-        LinkQuality::Summary quality;
-    };
-
     /** @brief Retain a member's latest sequence, receive time, queue delays, and link measurements. */
     struct Report
     {
@@ -129,20 +112,19 @@ class Topology
         std::uint32_t transfer_tcp_queue_delay_us = 0;
         std::uint32_t transfer_udp_queue_delay_us = 0;
         double available = 1.0;
-        std::vector<Link> links;
+        std::vector<ProbeSet::Metric> links;
     };
 
     /** @brief Own the master's versioned, serialized node and link snapshot. */
     struct Snapshot
     {
-        std::uint64_t version = 0;
         Clock::time_point created_at;
         njson nodes = njson::array();
         njson links = njson::array();
     };
 
     asio::awaitable<void> run();
-    void send_report();
+    void publish_report();
     void rebuild_snapshot();
     void wake() noexcept;
 
@@ -160,7 +142,8 @@ class Topology
     ProbeSet probes_;
     std::map<std::string, NodeAddress> members_;
     std::map<std::string, Report> reports_;
-    Snapshot snapshot_;
+    std::optional<Snapshot> snapshot_;
+    std::uint64_t snapshot_version_ = 0;
     std::string master_id_;
     std::uint64_t epoch_ = 0;
     std::uint64_t members_version_ = 0;

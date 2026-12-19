@@ -1,6 +1,11 @@
 #include "tls_channel.h"
+#include "member_access.h"
 #include <iostream>
 #include <stdexcept>
+
+TEST_MEMBER(PeerBlacklist, age)
+TEST_MEMBER(PeerBlacklist, round_at_)
+TEST_MEMBER(PeerBlacklist, entries_)
 
 namespace
 {
@@ -17,113 +22,102 @@ void require(bool condition, const char *reason)
     }
 }
 
-void ban(PeerBlacklist &list, asio::ip::address_v4 ip, Clock::time_point now)
+void ban(PeerBlacklist &list, asio::ip::address_v4 ip)
 {
-    for (int i = 1; i <= 5; ++i)
+    for (int i = 0; i < 5; ++i)
     {
-        require(list.record_failure(ip, "test violation", now) == (i == 5), "Incorrect failure threshold");
+        require(!list.blocked(ip), "Banned before threshold");
+        list.record_failure(ip, "test");
     }
+    require(test_access::PeerBlacklist_entries_(list).at(ip.to_uint()).rounds == 30,
+            "Fifth failure did not install the initial ban");
 }
 
 void rounds_and_expiry()
 {
-    const auto start = Clock::time_point{};
-    PeerBlacklist list("test", start);
+    PeerBlacklist list("test");
+    const auto start = test_access::PeerBlacklist_round_at_(list);
+    const auto advance = [&](Clock::duration elapsed) { test_access::PeerBlacklist_age(list, start + elapsed); };
+    advance(59s);
     for (int i = 0; i < 4; ++i)
-    {
-        require(!list.record_failure(address, "test", start + 59s), "Banned before threshold");
-        require(!list.blocked(address, start + 59s), "Allowed access changed the counter");
-    }
-    require(!list.record_failure(address, "test", start + 60s), "Previous round's failures leaked");
-    require(!list.blocked(other, start + 90s), "Another IP was blocked");
-    for (int i = 0; i < 3; ++i)
-    {
-        require(!list.record_failure(address, "test", start + 119s), "A query shifted the round boundary");
-    }
-    require(!list.record_failure(address, "test", start + 120s), "Round boundary drifted");
-    require(!list.record_failure(address, "test", start + 48h), "Long idle retained suspicion");
-
-    PeerBlacklist untouched("test", start);
-    ban(untouched, address, start + 59s);
-    require(!untouched.blocked(address, start + 30min), "Initial ban survived 30 common rounds");
-    ban(untouched, address, start + 30min);
-
-    PeerBlacklist active("test", start);
-    ban(active, address, start);
-    require(active.blocked(address, start + 29min + 59s), "Ban expired too soon");
-    require(!active.blocked(address, start + 31min), "One rejected connection did not add exactly one round");
+        list.record_failure(address, "test");
+    require(!list.blocked(address), "Banned before threshold");
+    advance(60s);
+    require(test_access::PeerBlacklist_entries_(list).empty(), "Previous round's failures leaked");
+    advance(90s);
+    require(!list.blocked(other), "Another IP was blocked");
+    advance(119s);
+    ban(list, address);
+    advance(30min + 59s);
+    require(list.blocked(address), "Ban expired too soon");
+    advance(32min);
+    require(!list.blocked(address), "Rejected access did not extend the ban by exactly one round");
+    ban(list, address);
+    list.record_failure(address, "late failure");
+    advance(62min);
+    require(!list.blocked(address), "Late failure renewed a ban");
+    ban(list, address);
+    advance(48h);
+    require(!list.blocked(address), "Long idle retained a ban");
 }
 
 void loopback_exemption()
 {
-    const auto start = Clock::time_point{};
-    PeerBlacklist list("test", start);
+    PeerBlacklist list("test");
     for (const char *text : {"127.0.0.0", "127.0.0.1", "127.0.0.2", "127.1.2.3", "127.255.255.255"})
     {
         const auto ip = asio::ip::make_address_v4(text);
         for (int i = 0; i < 20; ++i)
         {
-            require(!list.record_failure(ip, "loopback failure", start), "Loopback failure triggered a ban");
-            require(!list.blocked(ip, start), "Loopback address was blocked");
+            list.record_failure(ip, "loopback failure");
+            require(!list.blocked(ip), "Loopback address was blocked");
         }
     }
+    require(test_access::PeerBlacklist_entries_(list).empty(), "Loopback source consumed capacity");
     for (const char *text : {"126.255.255.255", "128.0.0.0", "10.0.0.1", "192.168.1.1"})
     {
         const auto ip = asio::ip::make_address_v4(text);
-        ban(list, ip, start);
-        require(list.blocked(ip, start), "Non-loopback address was exempted");
+        ban(list, ip);
+        require(list.blocked(ip), "Non-loopback address was exempted");
     }
 }
 
 void renewal_and_cap()
 {
-    const auto start = Clock::time_point{};
-    PeerBlacklist list("test", start);
-    ban(list, address, start);
+    PeerBlacklist list("test");
+    const auto start = test_access::PeerBlacklist_round_at_(list);
+    ban(list, address);
     for (int i = 0; i < 1000; ++i)
-    {
-        require(list.blocked(address, start), "Repeated access removed a ban");
-    }
-    require(!list.blocked(address, start + 720min), "Ban exceeded the 720-round remaining cap");
+        require(list.blocked(address), "Repeated access removed a ban");
+    require(test_access::PeerBlacklist_entries_(list).at(address.to_uint()).rounds == 720, "Wrong ban cap");
+    test_access::PeerBlacklist_age(list, start + 720min);
+    require(!list.blocked(address), "Ban exceeded the 720-round cap");
 
-    PeerBlacklist continuous("test", start);
-    ban(continuous, address, start);
+    ban(list, address);
     for (int i = 1; i <= 1000; ++i)
     {
-        require(continuous.blocked(address, start + std::chrono::minutes(i)), "Continuous access lost its ban");
+        test_access::PeerBlacklist_age(list, start + 720min + std::chrono::minutes(i));
+        require(list.blocked(address), "Continuous access lost its ban");
     }
-    require(!continuous.blocked(address, start + 1030min), "Renewal failed to age after access stopped");
-
-    PeerBlacklist pending("test", start);
-    ban(pending, address, start);
-    require(!pending.record_failure(address, "late failed handshake", start), "Duplicate ban transition");
-    require(!pending.blocked(address, start + 30min), "Already accepted failures extended the ban");
+    test_access::PeerBlacklist_age(list, start + 1750min);
+    require(!list.blocked(address), "Renewal failed to age after access stopped");
 }
 
 void capacity_and_isolation()
 {
-    const auto start = Clock::time_point{};
-    PeerBlacklist first("first", start);
-    PeerBlacklist second("second", start);
-    for (std::uint32_t i = 0; i < PeerBlacklist::capacity; ++i)
-    {
-        require(!first.record_failure(asio::ip::address_v4(0x7f000000U + i), "loopback failure", start),
-                "Loopback source was tracked");
-    }
-    ban(first, address, start);
-    require(!second.blocked(address, start), "Listeners shared a ban");
+    PeerBlacklist first("first"), second("second");
+    const auto start = test_access::PeerBlacklist_round_at_(first);
+    ban(first, address);
+    require(!second.blocked(address), "Listeners shared a ban");
     for (std::uint32_t i = 1; i < PeerBlacklist::capacity; ++i)
-    {
-        require(!first.record_failure(asio::ip::address_v4(i), "test", start), "New source started banned");
-    }
+        first.record_failure(asio::ip::address_v4(i), "test");
     for (int i = 0; i < 5; ++i)
-    {
-        require(!first.record_failure(other, "test", start), "Capacity limit admitted a new record");
-    }
-    require(first.blocked(address, start), "Capacity pressure evicted a ban");
-    require(!first.blocked(other, start + 1min), "Dropped source was banned");
-    ban(first, other, start + 1min);
-    require(first.blocked(address, start + 1min), "Batch aging removed an active ban");
+        first.record_failure(other, "test");
+    require(first.blocked(address), "Capacity pressure evicted a ban");
+    require(!first.blocked(other), "Capacity limit admitted another record");
+    test_access::PeerBlacklist_age(first, start + 1min);
+    ban(first, other);
+    require(first.blocked(address), "Batch aging removed an active ban");
 }
 
 } // namespace

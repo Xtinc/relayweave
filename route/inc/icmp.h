@@ -20,7 +20,6 @@ class ICMP
 
     struct Metrics
     {
-        asio::ip::address_v4 destination;
         std::size_t transmitted = 0;
         LinkQuality::Assessment assessment;
     };
@@ -42,7 +41,7 @@ class ICMP
     };
 
     using History = std::map<asio::ip::address_v4, ProbeState>;
-    // Call run, metrics and history on the supplied single-threaded io_context.
+    // Call run, metric and history on the supplied single-threaded io_context.
     // Once run has started, close must drain all coroutines before destruction.
     void run(std::vector<asio::ip::address_v4> destinations, const History &history = {});
     History history() const;
@@ -51,9 +50,8 @@ class ICMP
         return running_probes_ != 0 && !stopping_;
     }
 
-    std::vector<Metrics> metrics() const;
-    /** @brief Assess one resolved target on the probe executor. Returns empty for an unknown target. */
-    std::optional<LinkQuality::Assessment> assessment(asio::ip::address_v4 destination) const;
+    /** @brief Evaluate one destination at a shared sampling time. Unknown destinations have no metrics. */
+    std::optional<Metrics> metric(asio::ip::address_v4 destination, Clock::time_point now = Clock::now()) const;
     asio::awaitable<void> close();
 
   private:

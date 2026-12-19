@@ -7,6 +7,7 @@ import json
 import math
 import socket
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -603,6 +604,30 @@ class ClusterPollingTest(unittest.TestCase):
                 topology = client.snapshot(None, None).topology
                 self.assertEqual(topology.epoch, 22)
                 self.assertEqual(topology.last_request_id, requests[2])
+            finally:
+                client.stop()
+                client._history_store.close()
+
+    def test_rtt_pair_is_complete_or_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            client = self.make_client(directory)
+            sock = _Socket()
+            try:
+                client._poll_once(sock)
+                params = _topology(_request_id(sock.outgoing)).params
+                first, second = params["links"]
+                for field in ("rtt_ms", "jitter_ms"):
+                    first[field] = None
+                    with self.assertRaisesRegex(ValueError, "rtt_ms and jitter_ms"):
+                        client._record_topology_snapshot(params)
+                    first[field] = 0.0
+                second.update(rtt_ms=None, jitter_ms=None, age_ms=None, loss_rate=1.0,
+                              quality={"cost": None, "confidence": 0.0, "usable": False})
+                client._record_topology_snapshot(params)
+                topology = client.snapshot(None, None).topology
+                rendered = dashboard_module._topology_snapshot(topology, time.monotonic(), True)
+                self.assertEqual([(link["rtt_ms"], link["jitter_ms"]) for link in rendered["links"]],
+                                 [(0.0, 0.0), (None, None)])
             finally:
                 client.stop()
                 client._history_store.close()

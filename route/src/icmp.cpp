@@ -296,27 +296,13 @@ asio::awaitable<void> ICMP::probe_loop(asio::ip::address_v4 destination)
     notify_finished();
 }
 
-std::vector<ICMP::Metrics> ICMP::metrics() const
-{
-    const auto now = Clock::now();
-    std::vector<Metrics> result;
-    result.reserve(sessions_.size());
-    for (const auto &entry : sessions_)
-    {
-        const auto &session = entry.second;
-        result.push_back({entry.first, session.state.transmitted, session.state.quality.assess(now)});
-    }
-    return result;
-}
-
-std::optional<LinkQuality::Assessment> ICMP::assessment(asio::ip::address_v4 destination) const
+std::optional<ICMP::Metrics> ICMP::metric(asio::ip::address_v4 destination, Clock::time_point now) const
 {
     const auto found = sessions_.find(destination);
     if (found == sessions_.end())
-    {
         return std::nullopt;
-    }
-    return found->second.state.quality.assess(Clock::now());
+    const auto &state = found->second.state;
+    return Metrics{state.transmitted, state.quality.assess(now)};
 }
 
 ICMP::History ICMP::history() const

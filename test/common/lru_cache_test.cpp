@@ -19,15 +19,10 @@ void require(bool condition, const char *message)
     }
 }
 
-struct CollisionHash
-{
-    std::size_t operator()(int) const noexcept { return 0; }
-};
-
 void verify_lru()
 {
     const auto now = Clock::time_point{};
-    LRUCache<int, std::string, CollisionHash> cache(2, 5s);
+    LRUCache<int, std::string> cache(2, 5s);
     require(!cache.get(1, now), "Empty cache returned a value");
     cache.put(1, "one", now);
     cache.put(2, "two", now);
@@ -73,21 +68,18 @@ void verify_ttl()
 void verify_options_and_values()
 {
     const auto now = Clock::time_point{};
-    LRUCache<int, int> disabled(0, 5s);
-    disabled.put(1, 10, now);
-    require(!disabled.get(1, now), "Zero capacity did not disable caching");
-    for (auto ttl : {0s, -1s})
+    for (auto [capacity, ttl] : {std::pair{0u, 5s}, std::pair{1u, 0s}, std::pair{1u, -1s}})
     {
         bool rejected = false;
         try
         {
-            LRUCache<int, int> invalid(0, ttl);
+            LRUCache<int, int> invalid(capacity, ttl);
         }
         catch (const std::invalid_argument &)
         {
             rejected = true;
         }
-        require(rejected, "Nonpositive TTL was accepted");
+        require(rejected, "Zero capacity or nonpositive TTL was accepted");
     }
     LRUCache<std::string, std::vector<int>> empty_result(1, 5s);
     empty_result.put("destination", {}, now);

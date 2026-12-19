@@ -3,20 +3,15 @@
 
 #include <cstddef>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 class RouteGraph
 {
   public:
-    struct Link
-    {
-        std::string from;
-        std::string to;
-        double cost = 0.0;
-    };
-
     struct Entry
     {
         std::string node;
@@ -29,11 +24,12 @@ class RouteGraph
         double cost = 0.0;
     };
 
-    explicit RouteGraph(std::span<const Link> links);
+    /** @brief Add a validated directed edge with finite, nonnegative weight. */
+    void add_link(const std::string &from, const std::string &to, double cost);
 
-    // Starts at real ingress Nodes. Every expansion charges the departing Node as a relay.
-    [[nodiscard]] std::map<std::string, Path> shortest_paths(
-        std::span<const Entry> entries, std::size_t max_nodes) const;
+    /** @brief Search from unique measured entries, charging each departing Node as a relay. */
+    [[nodiscard]] std::optional<Path> shortest_path(std::span<const Entry> entries, std::string_view destination,
+                                                    std::size_t max_nodes) const;
 
   private:
     struct Arc

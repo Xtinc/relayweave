@@ -3,7 +3,6 @@
 #include "node_control.h"
 
 #include <algorithm>
-#include <cmath>
 #include <limits>
 #include <set>
 
@@ -19,51 +18,49 @@ std::uint32_t queue_delay(const njson &params, std::string_view name, std::strin
     return static_cast<std::uint32_t>(value);
 }
 
-double finite_number(const njson &parent, std::string_view name, double minimum, double maximum,
-                     std::string_view location)
+double finite_number(const njson &field, std::string_view name, double maximum, std::string_view location)
 {
-    const auto iterator = parent.find(name);
-    if (iterator == parent.end() || !iterator->is_number())
+    if (!field.is_number())
     {
         throw std::invalid_argument(std::string(location) + "." + std::string(name) + " must be a number");
     }
-    const auto value = iterator->get<double>();
-    if (!std::isfinite(value) || value < minimum || value > maximum)
+    const auto value = field.get<double>();
+    if (!(value >= 0.0 && value <= maximum))
     {
         throw std::invalid_argument(std::string(location) + "." + std::string(name) + " is out of range");
     }
     return value;
 }
 
-std::optional<double> optional_number(const njson &parent, std::string_view name, std::string_view location)
+ProbeSet::Metric parse_link(const njson &entry, std::string_view location)
 {
-    const auto iterator = parent.find(name);
-    if (iterator == parent.end())
-    {
-        throw std::invalid_argument(std::string(location) + "." + std::string(name) + " is required");
-    }
-    if (iterator->is_null())
-    {
-        return std::nullopt;
-    }
-    return finite_number(parent, name, 0.0, std::numeric_limits<double>::max(), location);
-}
+    using Milliseconds = std::chrono::milliseconds;
+    ProbeSet::Metric link;
+    link.node_id = config::required_string(entry, "destination", location);
+    link.transmitted = config::require_unsigned(entry, "transmitted");
+    auto &assessment = link.assessment;
+    assessment.total_received = config::require_unsigned(entry, "received");
+    assessment.total_completed = config::require_unsigned(entry, "completed");
+    assessment.metrics.loss_rate = finite_number(entry.at("loss_rate"), "loss_rate", 1.0, location);
 
-std::optional<std::chrono::milliseconds> optional_age(const njson &parent, std::string_view name,
-                                                      std::string_view location)
-{
-    const auto iterator = parent.find(name);
-    if (iterator == parent.end())
+    const auto rtt = entry.find("rtt_ms");
+    const auto jitter = entry.find("jitter_ms");
+    if (rtt == entry.end() || jitter == entry.end() || rtt->is_null() != jitter->is_null())
+        throw std::invalid_argument(std::string(location) + " requires rtt_ms and jitter_ms together");
+    if (!rtt->is_null())
     {
-        throw std::invalid_argument(std::string(location) + "." + std::string(name) + " is required");
+        constexpr auto maximum = std::numeric_limits<double>::max();
+        assessment.metrics.rtt = LinkQuality::RttMetrics{finite_number(*rtt, "rtt_ms", maximum, location),
+                                                         finite_number(*jitter, "jitter_ms", maximum, location)};
     }
-    if (iterator->is_null())
+    if (!entry.at("age_ms").is_null())
     {
-        return std::nullopt;
+        // Reserve max() for an unknown last success, even when a remote age saturates.
+        constexpr auto maximum = static_cast<std::uint64_t>(Milliseconds::max().count() - 1);
+        assessment.last_success_age = Milliseconds(std::min(config::require_unsigned(entry, "age_ms"), maximum));
     }
-    const auto value = config::require_unsigned(parent, name);
-    const auto maximum = static_cast<std::uint64_t>(std::chrono::milliseconds::max().count());
-    return std::chrono::milliseconds(std::min(value, maximum));
+    assessment.quality = parse_quality(entry.at("quality"));
+    return link;
 }
 
 std::uint64_t milliseconds(std::chrono::steady_clock::duration duration) noexcept
@@ -76,32 +73,22 @@ std::uint64_t milliseconds(std::chrono::steady_clock::duration duration) noexcep
     return static_cast<std::uint64_t>(value);
 }
 
-njson nullable(std::optional<double> value)
+njson link_json(const ProbeSet::Metric &link, std::uint64_t elapsed_ms = 0)
 {
-    return value ? njson(*value) : njson(nullptr);
-}
-
-njson nullable(std::optional<std::chrono::milliseconds> value)
-{
-    return value ? njson(static_cast<std::uint64_t>(value->count())) : njson(nullptr);
-}
-
-void validate_snapshot_link(const njson &link, std::string_view location)
-{
-    if (!link.is_object())
-    {
-        throw std::invalid_argument(std::string(location) + " link must be an object");
-    }
-    config::required_string(link, "source", location);
-    config::required_string(link, "destination", location);
-    static_cast<void>(optional_number(link, "rtt_ms", location));
-    static_cast<void>(optional_number(link, "jitter_ms", location));
-    static_cast<void>(finite_number(link, "loss_rate", 0.0, 1.0, location));
-    config::require_unsigned(link, "transmitted");
-    config::require_unsigned(link, "received");
-    config::require_unsigned(link, "completed");
-    static_cast<void>(optional_age(link, "age_ms", location));
-    static_cast<void>(parse_quality(link.at("quality")));
+    const auto &assessment = link.assessment;
+    const auto &rtt = assessment.metrics.rtt;
+    njson age = nullptr;
+    if (assessment.last_success_age != std::chrono::milliseconds::max())
+        age = static_cast<std::uint64_t>(assessment.last_success_age.count()) + elapsed_ms;
+    return {{"destination", link.node_id},
+            {"rtt_ms", rtt ? njson(rtt->mean_ms) : njson(nullptr)},
+            {"jitter_ms", rtt ? njson(rtt->jitter_ms) : njson(nullptr)},
+            {"loss_rate", assessment.metrics.loss_rate},
+            {"transmitted", link.transmitted},
+            {"received", assessment.total_received},
+            {"completed", assessment.total_completed},
+            {"age_ms", std::move(age)},
+            {"quality", quality_json(assessment.quality)}};
 }
 } // namespace
 
@@ -121,8 +108,8 @@ void Topology::validate_snapshot(const njson &params, std::string_view location)
     {
         config::required_string(node, "node_id", location);
         NodeAddress::from_params(node, location);
-        if (!node.at("available").is_null())
-            finite_number(node, "available", 0.0, 1.0, location);
+        if (const auto &available = node.at("available"); !available.is_null())
+            finite_number(available, "available", 1.0, location);
         const auto report_age = node.find("report_age_ms");
         if (report_age == node.end() || (!report_age->is_null() && !report_age->is_number_unsigned()))
         {
@@ -140,7 +127,8 @@ void Topology::validate_snapshot(const njson &params, std::string_view location)
     }
     for (const auto &link : *links)
     {
-        validate_snapshot_link(link, location);
+        config::required_string(link, "source", location);
+        static_cast<void>(parse_link(link, location));
     }
 }
 
@@ -181,7 +169,7 @@ void Topology::start()
     }
 }
 
-asio::awaitable<bool> Topology::close()
+asio::awaitable<void> Topology::close()
 {
     co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
     if (state_ == State::Created)
@@ -200,7 +188,6 @@ asio::awaitable<bool> Topology::close()
     {
         std::rethrow_exception(drain_error_);
     }
-    co_return true;
 }
 
 bool Topology::is_master() const noexcept
@@ -259,14 +246,12 @@ bool Topology::update_members(const njson &params)
     reports_.clear();
     report_sequence_ = 0;
     ProbeSet::Targets targets;
+    const auto &local = members_.at(node_id_);
     for (const auto &[id, member] : members_)
         if (id != node_id_)
-            targets.emplace(id, member.address_for(members_.at(node_id_)));
+            targets.emplace(id, member.address_for(local));
     probes_.set_targets(std::move(targets));
-    if (master_)
-    {
-        rebuild_snapshot();
-    }
+    snapshot_.reset();
     wake();
     return true;
 }
@@ -284,8 +269,9 @@ void Topology::update_report(const njson &params)
         return;
     }
     const auto sequence = config::require_unsigned(params, "sequence", true);
-    const auto previous = reports_.find(source);
-    if (previous != reports_.end() && sequence <= previous->second.sequence)
+    const auto previous = reports_.lower_bound(source);
+    const bool known = previous != reports_.end() && previous->first == source;
+    if (known && sequence <= previous->second.sequence)
     {
         return;
     }
@@ -296,7 +282,7 @@ void Topology::update_report(const njson &params)
     report.control_queue_delay_us = queue_delay(params, "control_queue_delay_us", "topology.report");
     report.transfer_tcp_queue_delay_us = queue_delay(params, "transfer_tcp_queue_delay_us", "topology.report");
     report.transfer_udp_queue_delay_us = queue_delay(params, "transfer_udp_queue_delay_us", "topology.report");
-    report.available = finite_number(params, "available", 0.0, 1.0, "topology.report");
+    report.available = finite_number(params.at("available"), "available", 1.0, "topology.report");
 
     const auto raw_links = params.find("links");
     if (raw_links == params.end() || !raw_links->is_array())
@@ -307,22 +293,18 @@ void Topology::update_report(const njson &params)
     report.links.reserve(raw_links->size());
     for (const auto &entry : *raw_links)
     {
-        auto destination = config::required_string(entry, "destination", "topology.report");
-        if (destination == source || !members_.contains(destination) || !destinations.insert(destination).second)
+        auto link = parse_link(entry, "topology.report");
+        if (link.node_id == source || !members_.contains(link.node_id) || !destinations.insert(link.node_id).second)
         {
             throw std::invalid_argument("topology.report contains an invalid destination");
         }
-        report.links.push_back(Link{std::move(destination), optional_number(entry, "rtt_ms", "topology.report"),
-                                    optional_number(entry, "jitter_ms", "topology.report"),
-                                    finite_number(entry, "loss_rate", 0.0, 1.0, "topology.report"),
-                                    static_cast<std::size_t>(config::require_unsigned(entry, "transmitted")),
-                                    static_cast<std::size_t>(config::require_unsigned(entry, "received")),
-                                    static_cast<std::size_t>(config::require_unsigned(entry, "completed")),
-                                    optional_age(entry, "age_ms", "topology.report"),
-                                    parse_quality(entry.at("quality"))});
+        report.links.push_back(std::move(link));
     }
-    reports_.insert_or_assign(source, std::move(report));
-    rebuild_snapshot();
+    if (known)
+        previous->second = std::move(report);
+    else
+        reports_.emplace_hint(previous, source, std::move(report));
+    snapshot_.reset();
 }
 
 asio::awaitable<void> Topology::run()
@@ -344,11 +326,7 @@ asio::awaitable<void> Topology::run()
             const auto now = Clock::now();
             if (now >= next_report)
             {
-                send_report();
-                if (master_)
-                {
-                    rebuild_snapshot();
-                }
+                publish_report();
                 next_report = now + report_interval;
             }
             wake_timer_.expires_at(next_report);
@@ -368,34 +346,26 @@ asio::awaitable<void> Topology::run()
     state_ = State::Stopped;
 }
 
-void Topology::send_report()
+void Topology::publish_report()
 {
-    if (epoch_ == 0 || members_version_ == 0 || master_id_.empty())
+    if (!epoch_)
+        return;
+
+    const auto delays = metrics_.queue_delays();
+    auto samples = probes_.metrics();
+    ++report_sequence_;
+    if (master_)
     {
+        reports_.insert_or_assign(node_id_, Report{report_sequence_, Clock::now(), delays.control_queue_delay_us,
+                                                   delays.transfer_tcp_queue_delay_us, delays.transfer_udp_queue_delay_us,
+                                                   metrics_.available(), std::move(samples)});
+        snapshot_.reset();
         return;
     }
 
     njson links = njson::array();
-    for (const auto &metric : probes_.metrics())
-    {
-        const auto &assessment = metric.assessment;
-        const auto &probe_metrics = assessment.metrics;
-        const auto age =
-            assessment.last_success_age == ICMP::Duration::max()
-                ? std::optional<std::chrono::milliseconds>{}
-                : std::optional(std::chrono::duration_cast<std::chrono::milliseconds>(assessment.last_success_age));
-        links.push_back(njson{{"destination", metric.node_id},
-                              {"rtt_ms", nullable(probe_metrics.rtt_ms)},
-                              {"jitter_ms", nullable(probe_metrics.jitter_ms)},
-                              {"loss_rate", probe_metrics.loss_rate},
-                              {"transmitted", metric.transmitted},
-                              {"received", assessment.total_received},
-                              {"completed", assessment.total_completed},
-                              {"age_ms", nullable(age)},
-                              {"quality", quality_json(assessment.quality)}});
-    }
-    ++report_sequence_;
-    const auto delays = metrics_.queue_delays();
+    for (const auto &metric : samples)
+        links.push_back(link_json(metric));
     cluster_mgr_.send(master_id_, CtrlMessage{CtrlCommand::TopologyReport,
                                               njson{{"epoch", epoch_},
                                                     {"members_version", members_version_},
@@ -409,13 +379,8 @@ void Topology::send_report()
 
 void Topology::rebuild_snapshot()
 {
-    if (!master_ || epoch_ == 0)
-    {
-        return;
-    }
     const auto now = Clock::now();
     Snapshot next;
-    next.version = snapshot_.version + 1;
     next.created_at = now;
 
     for (const auto &[id, address] : members_)
@@ -433,48 +398,38 @@ void Topology::rebuild_snapshot()
         }
         else
         {
-            node["report_age_ms"] = milliseconds(now - report->second.received_at);
+            const auto elapsed_ms = milliseconds(now - report->second.received_at);
+            node["report_age_ms"] = elapsed_ms;
             node["control_queue_delay_us"] = report->second.control_queue_delay_us;
             node["transfer_tcp_queue_delay_us"] = report->second.transfer_tcp_queue_delay_us;
             node["transfer_udp_queue_delay_us"] = report->second.transfer_udp_queue_delay_us;
             node["available"] = report->second.available;
             for (const auto &link : report->second.links)
             {
-                auto age = link.age;
-                if (age)
-                {
-                    const auto elapsed =
-                        std::chrono::duration_cast<std::chrono::milliseconds>(now - report->second.received_at);
-                    *age += std::min(elapsed, std::chrono::milliseconds::max() - *age);
-                }
-                next.links.push_back(njson{{"source", id},
-                                           {"destination", link.destination},
-                                           {"rtt_ms", nullable(link.rtt_ms)},
-                                           {"jitter_ms", nullable(link.jitter_ms)},
-                                           {"loss_rate", link.loss_rate},
-                                           {"transmitted", link.transmitted},
-                                           {"received", link.received},
-                                           {"completed", link.completed},
-                                           {"age_ms", nullable(age)},
-                                           {"quality", quality_json(link.quality)}});
+                auto entry = link_json(link, elapsed_ms);
+                entry["source"] = id;
+                next.links.push_back(std::move(entry));
             }
         }
         next.nodes.push_back(std::move(node));
     }
     snapshot_ = std::move(next);
+    ++snapshot_version_;
 }
 
-std::optional<CtrlMessage> Topology::snapshot_message(std::uint64_t request_id) const
+std::optional<CtrlMessage> Topology::snapshot_message(std::uint64_t request_id)
 {
-    if (!master_ || snapshot_.version == 0)
+    if (!master_ || !epoch_)
         return std::nullopt;
+    if (!snapshot_)
+        rebuild_snapshot();
     return CtrlMessage{CtrlCommand::TopologySnapshot,
                        njson{{"request_id", request_id},
                              {"epoch", epoch_},
-                             {"snapshot_version", snapshot_.version},
-                             {"created_age_ms", milliseconds(Clock::now() - snapshot_.created_at)},
-                             {"nodes", snapshot_.nodes},
-                             {"links", snapshot_.links}}};
+                             {"snapshot_version", snapshot_version_},
+                             {"created_age_ms", milliseconds(Clock::now() - snapshot_->created_at)},
+                             {"nodes", snapshot_->nodes},
+                             {"links", snapshot_->links}}};
 }
 
 void Topology::wake() noexcept

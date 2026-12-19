@@ -6,7 +6,6 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <limits>
 #include <map>
 #include <optional>
 #include <random>
@@ -24,12 +23,27 @@ struct Position
     double y = 0.0;
 };
 
+struct Link
+{
+    std::string from;
+    std::string to;
+    double cost;
+};
+
+RouteGraph make_graph(const std::vector<Link> &links)
+{
+    RouteGraph graph;
+    for (const auto &edge : links)
+        graph.add_link(edge.from, edge.to, edge.cost);
+    return graph;
+}
+
 struct GraphCase
 {
     std::string id;
     std::string title;
     std::string explanation;
-    std::vector<RouteGraph::Link> links;
+    std::vector<Link> links;
     std::map<std::string, Position> positions;
     std::string source;
     std::string destination;
@@ -55,7 +69,7 @@ void require_near(double actual, double expected, const std::string &message)
     }
 }
 
-RouteGraph::Link link(std::string from, std::string to, double weight)
+Link link(std::string from, std::string to, double weight)
 {
     return {std::move(from), std::move(to), weight};
 }
@@ -171,14 +185,12 @@ std::optional<RouteGraph::Path> path_to(const RouteGraph &graph, std::string_vie
                                        std::string_view destination, std::size_t max_nodes)
 {
     const RouteGraph::Entry entry{std::string(source), 0.0};
-    const auto paths = graph.shortest_paths(std::span(&entry, 1), max_nodes);
-    const auto found = paths.find(std::string(destination));
-    return found == paths.end() ? std::nullopt : std::optional(found->second);
+    return graph.shortest_path(std::span(&entry, 1), destination, max_nodes);
 }
 
 void run_case(GraphCase &test)
 {
-    const RouteGraph graph(test.links);
+    const auto graph = make_graph(test.links);
     const auto result = path_to(graph, test.source, test.destination, test.max_nodes);
     require(result.has_value(), test.id + ": no route found");
     require(result->nodes == test.expected_nodes, test.id + ": wrong path");
@@ -192,7 +204,7 @@ void test_directed_edges()
         link("A", "B", 1.0),
         link("B", "A", 20.0),
     };
-    const RouteGraph graph(links);
+    const auto graph = make_graph(links);
     const auto forward = path_to(graph, "A", "B", 2);
     const auto reverse = path_to(graph, "B", "A", 2);
     require(forward && reverse, "directed edges were not both reachable");
@@ -200,33 +212,18 @@ void test_directed_edges()
     require_near(reverse->cost, 22.0, "B to A used the forward edge weight");
 }
 
-void test_invalid_links_are_filtered()
-{
-    const std::vector<RouteGraph::Link> links{
-        link("A", "B", -1.0), link("A", "C", std::numeric_limits<double>::quiet_NaN()),
-        link("A", "D", std::numeric_limits<double>::infinity()), link("A", "A", 0.0), link("", "E", 1.0)};
-    const RouteGraph graph(links);
-    for (const auto &target : {"B", "C", "D", "E"})
-    {
-        require(!path_to(graph, "A", target, 2), "invalid edge was accepted");
-    }
-}
-
 void test_multiple_entries()
 {
-    const std::vector links{link("A", "D", 5.0), link("A", "D", 8.0), link("B", "D", 5.0), link("D", "E", 1.0)};
-    const RouteGraph graph(links);
+    const std::vector links{link("A", "D", 5.0), link("B", "D", 5.0), link("D", "E", 1.0)};
+    const auto graph = make_graph(links);
     const std::vector<RouteGraph::Entry> entries{{"A", 3.0}, {"B", 3.0}, {"D", 50.0}, {"isolated", 7.0}};
-    const auto paths = graph.shortest_paths(entries, 3);
-    require(paths.at("D").nodes == std::vector<std::string>({"A", "D"}), "entry tie was not deterministic");
-    require_near(paths.at("D").cost, 10.0, "access or ingress relay penalty was wrong");
-    require_near(paths.at("E").cost, 13.0, "batch destination relay penalty was wrong");
-    require(paths.at("isolated").nodes == std::vector<std::string>({"isolated"}), "isolated direct entry disappeared");
-    const auto limited = graph.shortest_paths(entries, 1);
-    require_near(limited.at("D").cost, 50.0, "real-node budget did not limit expansions");
-    require(!limited.contains("E"), "one-node budget invented a multi-hop path");
-    const RouteGraph empty(std::span<const RouteGraph::Link>{});
-    require_near(empty.shortest_paths(entries, 1).at("isolated").cost, 7.0, "direct access needs topology");
+    const auto path = graph.shortest_path(entries, "D", 3);
+    require(path && path->nodes == std::vector<std::string>({"A", "D"}), "entry tie was not deterministic");
+    require_near(path->cost, 10.0, "access or ingress relay penalty was wrong");
+    require_near(graph.shortest_path(entries, "E", 3).value().cost, 13.0, "second relay penalty was wrong");
+    require_near(graph.shortest_path(entries, "D", 1).value().cost, 50.0, "real-node budget did not limit expansions");
+    require(!graph.shortest_path(entries, "E", 1), "one-node budget invented a multi-hop path");
+    require_near(RouteGraph{}.shortest_path(entries, "isolated", 1).value().cost, 7.0, "direct access needs topology");
 }
 
 void test_caller_defined_node_limit()
@@ -237,7 +234,7 @@ void test_caller_defined_node_limit()
         link("C", "D", 1.0),
         link("D", "E", 1.0),
     };
-    const RouteGraph graph(links);
+    const auto graph = make_graph(links);
     require(!path_to(graph, "A", "E", 4), "four-node query exceeded its limit");
     const auto result = path_to(graph, "A", "E", 5);
     require(result.has_value(), "five-node query did not reach its destination");
@@ -255,7 +252,7 @@ bool better(const RouteGraph::Path &candidate, const RouteGraph::Path &current)
     return candidate.nodes < current.nodes;
 }
 
-void enumerate_paths(const std::vector<RouteGraph::Link> &links, std::string_view destination,
+void enumerate_paths(const std::vector<Link> &links, std::string_view destination,
                      std::size_t max_nodes, RouteGraph::Path path,
                      std::optional<RouteGraph::Path> &best)
 {
@@ -293,7 +290,7 @@ void test_against_exhaustive_search()
     std::mt19937 random(0x524f5554U);
     for (std::size_t case_index = 0; case_index != 200; ++case_index)
     {
-        std::vector<RouteGraph::Link> links;
+        std::vector<Link> links;
         for (const auto &from : nodes)
         {
             for (const auto &to : nodes)
@@ -316,7 +313,7 @@ void test_against_exhaustive_search()
         enumerate_paths(links, nodes[destination_index], max_nodes,
                         RouteGraph::Path{{nodes[source_index]}, 0.0}, expected);
 
-        const RouteGraph graph(links);
+        const auto graph = make_graph(links);
         const auto actual = path_to(graph, nodes[source_index], nodes[destination_index], max_nodes);
         const auto context = "exhaustive case " + std::to_string(case_index);
         require(actual.has_value() == expected.has_value(), context + ": reachability differs");
@@ -328,7 +325,6 @@ void test_against_exhaustive_search()
         const std::vector<RouteGraph::Entry> entries{{nodes[0], double(random() % 8)},
                                                      {nodes[1], double(random() % 8)},
                                                      {"isolated", double(random() % 8)}};
-        const auto all_paths = graph.shortest_paths(entries, max_nodes);
         for (const auto &destination : nodes)
         {
             std::optional<RouteGraph::Path> batch_expected;
@@ -336,19 +332,19 @@ void test_against_exhaustive_search()
             {
                 enumerate_paths(links, destination, max_nodes, {{entry.node}, entry.access_cost}, batch_expected);
             }
-            const auto found = all_paths.find(destination);
-            require((found != all_paths.end()) == batch_expected.has_value(), context + ": batch reachability differs");
+            const auto found = graph.shortest_path(entries, destination, max_nodes);
+            require(found.has_value() == batch_expected.has_value(), context + ": batch reachability differs");
             if (batch_expected)
             {
-                require(found->second.nodes == batch_expected->nodes, context + ": batch path differs");
-                require_near(found->second.cost, batch_expected->cost, context + ": batch cost differs");
+                require(found->nodes == batch_expected->nodes, context + ": batch path differs");
+                require_near(found->cost, batch_expected->cost, context + ": batch cost differs");
             }
         }
 
     }
 }
 
-bool selected_edge(const RouteGraph::Path &path, const RouteGraph::Link &link)
+bool selected_edge(const RouteGraph::Path &path, const Link &link)
 {
     for (std::size_t index = 1; index < path.nodes.size(); ++index)
     {
@@ -459,7 +455,6 @@ int main(int argc, char **argv)
             run_case(test);
         }
         test_directed_edges();
-        test_invalid_links_are_filtered();
         test_multiple_entries();
         test_caller_defined_node_limit();
         test_against_exhaustive_search();

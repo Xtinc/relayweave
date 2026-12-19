@@ -18,11 +18,17 @@ class LinkQuality
     static constexpr std::chrono::seconds half_life{30};
     static constexpr std::chrono::milliseconds scoring_timeout{800};
 
-    /** @brief Exponentially weighted successful RTT moments and completed-probe loss. */
+    /** @brief Mean and standard deviation of the same successful RTT samples. */
+    struct RttMetrics
+    {
+        double mean_ms;
+        double jitter_ms;
+    };
+
+    /** @brief Loss includes all completed probes, even when no RTT statistics exist. */
     struct EmaMetrics
     {
-        std::optional<double> rtt_ms;
-        std::optional<double> jitter_ms;
+        std::optional<RttMetrics> rtt;
         double loss_rate = 1.0;
     };
 
@@ -32,6 +38,9 @@ class LinkQuality
         std::optional<double> cost;
         double confidence = 0.0;
         bool usable = false;
+
+        /** @brief Check eligibility at the current age without calculating a path weight. */
+        bool routable(std::chrono::milliseconds age) const noexcept;
     };
 
     /** @brief Quality, single-scale diagnostics and lifetime completion counters. */
@@ -41,7 +50,7 @@ class LinkQuality
         EmaMetrics metrics;
         std::size_t total_completed = 0;
         std::size_t total_received = 0;
-        Clock::duration last_success_age = Clock::duration::max();
+        std::chrono::milliseconds last_success_age = std::chrono::milliseconds::max(); // No known success.
     };
 
     /**
@@ -49,9 +58,8 @@ class LinkQuality
      * @param success Whether the probe received a valid reply before its deadline.
      * @param rtt_ms Successful RTT in milliseconds, finite and within [0, 60000]; ignored on failure.
      * @param now Completion time, no earlier than the previous completion.
-     * @return Whether the sample was accepted.
      */
-    bool record(bool success, double rtt_ms, Clock::time_point now) noexcept;
+    void record(bool success, double rtt_ms, Clock::time_point now) noexcept;
     /**
      * @brief Evaluates decayed evidence, bounded lognormal quality and availability.
      * @param now Evaluation time, no earlier than the latest completion.
@@ -73,8 +81,8 @@ class LinkQuality
 
     Ema ema_;
     Clock::time_point first_sample_;
-    std::optional<Clock::time_point> last_sample_;
-    std::optional<Clock::time_point> last_success_;
+    Clock::time_point last_sample_;  // Valid after the first completion.
+    Clock::time_point last_success_; // Valid after the first successful reply.
     std::size_t completed_ = 0;
     std::size_t received_ = 0;
     std::size_t consecutive_failures_ = 0;
@@ -84,7 +92,7 @@ class LinkQuality
 nlohmann::json quality_json(const LinkQuality::Summary &quality);
 LinkQuality::Summary parse_quality(const nlohmann::json &value);
 
-// Converts a fresh, usable quality summary to the final nonnegative route edge weight.
+// Converts a summary from assess() or parse_quality() to the final nonnegative route edge weight.
 std::optional<double> routing_cost(const LinkQuality::Summary &quality, std::chrono::milliseconds age) noexcept;
 
 #endif

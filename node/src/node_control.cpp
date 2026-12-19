@@ -115,7 +115,7 @@ static void validate_server_status(const njson &params, std::string_view locatio
     }
 }
 
-NodeControl::NodeControl(RegistryMgr &registry, ClusterMgr &cluster, const Topology &topology,
+NodeControl::NodeControl(RegistryMgr &registry, ClusterMgr &cluster, Topology &topology,
                          const NodeMetrics &metrics, const NodeSessionList &relays, std::string node_id,
                          const NodeAddress &network_ports)
     : registry_(registry), cluster_(cluster), topology_(topology), metrics_(metrics), relay_sessions_(relays),
@@ -356,7 +356,7 @@ void NodeControl::handle_topology_query(const njson &params)
 
 void NodeControl::handle_topology_snapshot(CtrlMessage message)
 {
-    if (message.params->at("source") != std::string(topology_.master_id()))
+    if (message.params->at("source").get_ref<const std::string &>() != topology_.master_id())
     {
         return;
     }
@@ -375,8 +375,7 @@ std::optional<CtrlMessage> NodeControl::service_location(const njson &params)
     const auto request_id = config::require_unsigned(params, "request_id", true);
     const auto service = config::message_service(params);
     const auto protocol = config::message_protocol(params);
-    const auto local = registry_.find_service(service);
-    if (!local || local->protocol != protocol)
+    if (!registry_.has_service(service, protocol))
     {
         return std::nullopt;
     }
@@ -504,15 +503,14 @@ void NodeMetrics::schedule_queue_probe(asio::steady_timer &timer, std::atomic<st
         queue_delay_us.store(delay, std::memory_order_relaxed);
         if (&timer == &self->control_probe_timer_)
         {
+            const auto service_rate = self->registry_.sample_traffic(now);
             if (now - self->bandwidth_at_ >= std::chrono::seconds(5))
             {
                 const double seconds = std::chrono::duration<double>(now - self->bandwidth_at_).count();
-                const double used =
-                    self->registry_.bytes_per_second() + self->protocol_->take_forwarded_bytes() / seconds;
+                const double used = service_rate + self->protocol_->take_forwarded_bytes() / seconds;
                 self->available_ = std::clamp(1.0 - used * 8.0 / (self->bandwidth_mbps_ * 1e6), 0.0, 1.0);
                 self->bandwidth_at_ = now;
             }
-            self->registry_.sample_traffic();
         }
         self->schedule_queue_probe(timer, queue_delay_us);
     });

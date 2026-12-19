@@ -52,17 +52,13 @@ class AgentSession
         std::chrono::steady_clock::time_point last_activity;
     };
 
-    /** @brief Retain the parsed Node attachment on transfer_io; Flow identity is absent for single-node relays. */
+    /** @brief Node attachment retained on transfer_io for all transport types. */
     struct RelayEndpoint
     {
-        /** @brief Parse and validate an attachment before installing it in a session. */
-        static RelayEndpoint from_params(const njson &params, RelayProtocol protocol, std::string_view network_label);
         std::uint64_t uuid = 0;
         std::uint64_t ticket = 0;
         std::string address;
         std::uint16_t port = 0;
-        std::uint64_t session_id = 0;
-        std::optional<std::uint64_t> flow_id;
     };
 
     bool producer() const
@@ -70,6 +66,8 @@ class AgentSession
         return target.has_value();
     }
 
+    /** @brief Validate the attachment and prepare UDP framing before publishing the endpoint. */
+    void install_endpoint(const njson &params);
     void handle(CtrlCommand command, const njson &params);
     void fail(std::string cause);
     void close_io();

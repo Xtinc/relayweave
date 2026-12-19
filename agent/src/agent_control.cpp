@@ -316,16 +316,16 @@ void AgentControl::handle_control_message(CtrlMessage message)
     case CtrlCommand::TopologySnapshot: {
         try
         {
-            AgentRouting::SnapshotChanges changes;
-            if (!routing_.accept_snapshot(params, AgentRouting::Clock::now(), &changes, connection_.node_id()))
+            const auto changes = routing_.accept_snapshot(params, AgentRouting::Clock::now(), connection_.node_id());
+            if (!changes)
             {
                 return;
             }
-            if (changes.targets)
+            if (changes->targets)
             {
                 discovery_timer_.cancel();
             }
-            if (changes.sessions)
+            if (changes->sessions)
             {
                 auto nodes = routing_.members();
                 bool removed = false;
