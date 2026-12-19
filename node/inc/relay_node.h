@@ -4,6 +4,7 @@
 #include "cluster_mgr.h"
 #include "datagram_mgr.h"
 #include "node_session.h"
+#include "node_journal.h"
 #include "nodelink_mgr.h"
 #include "tls_channel.h"
 #include "pipeline_mgr.h"
@@ -184,6 +185,7 @@ class RelayNode : public std::enable_shared_from_this<RelayNode>
     std::atomic<State> state_{State::Created};
     std::function<void(std::string)> failure_handler_;
 
+    NodeJournal journal_;
     RegistryMgr registry_;
     std::shared_ptr<RelayIdAllocator> relay_id_allocator_;
     std::shared_ptr<StreamPipeline> tcp_pipeline_;

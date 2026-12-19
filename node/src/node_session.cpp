@@ -116,6 +116,8 @@ void NodeSession::finish(std::exception_ptr failure)
         {
             close_reason_ = exception_description(failure);
         }
+        node_.journal_.record(NodeJournal::Level::Error, "relay.failed",
+                              {stage_, " · ", service_, "/", relay_protocol_name(protocol_)});
         PROXY_ERROR_PRINT("Relay failed %s service=%s stage=%s reason=%s", relay_protocol_name(protocol_).data(),
                           service_.c_str(), stage_.c_str(), close_reason_->c_str());
     }

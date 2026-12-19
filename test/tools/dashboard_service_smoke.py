@@ -159,6 +159,11 @@ def main() -> None:
                                     ('dashboard-smoke', 'dashboard-slave'), ('dashboard-slave', 'dashboard-smoke')}
                             )
                         if names == {'dashboard-tcp', 'dashboard-tls'} and topology_ready:
+                            events = snapshot["events"]
+                            assert {e["node_id"] for e in events if e["code"] == "node.started"} == {
+                                n["node_id"] for n in snapshot["nodes"]}
+                            assert any(e["code"] == "service.registered" for e in events)
+                            assert len(events) == len({(e["node_id"], e["instance"], e["seq"]) for e in events})
                             return snapshot
                         last_error = f'waiting for services/topology in snapshot: services={names}, topology={topology}'
                 except Exception as error:

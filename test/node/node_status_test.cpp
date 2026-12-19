@@ -1,5 +1,6 @@
 #include "node_common.h"
 #include "registry_mgr.h"
+#include "node_journal.h"
 #include <limits>
 #include <iostream>
 #include <stdexcept>
@@ -21,7 +22,8 @@ void verify_service_ownership()
     asio::ssl::context ssl(asio::ssl::context::tls);
     auto first = std::make_shared<TLSChannel>(asio::ip::tcp::socket(io), ssl, TLSChannelRole::S);
     auto second = std::make_shared<TLSChannel>(asio::ip::tcp::socket(io), ssl, TLSChannelRole::S);
-    RegistryMgr registry(2, 3, 2);
+    NodeJournal journal;
+    RegistryMgr registry(2, 3, 2, &journal);
     const auto a = registry.add(first);
     const auto b = registry.add(second);
     require(a && b && a != b && registry.full() && registry.find_session(a) == first &&
@@ -42,6 +44,13 @@ void verify_service_ownership()
     require(registry.service_names() == std::vector<std::string>{"a", "m", "z"} &&
                 registry.traffic_report().at(1).at("service") == "m", "Registry output is not ordered");
     registry.remove(a);
+    const auto events = journal.report(njson::object(), "node").at("entries");
+    require(events.size() == 5 && events[0]["code"] == "service.registered" &&
+                events[0]["detail"] == "z/tcp" && events[1]["detail"] == "a/tcp" && events[2]["detail"] == "m/tcp",
+            "Repeat or rejected registration changed the service journal");
+    require(events[3]["code"] == "service.removed" && events[3]["detail"] == "z/tcp" &&
+                events[4]["code"] == "service.removed" && events[4]["detail"] == "a/tcp",
+            "Service removal events lost owner or duplicated registration");
     require(!registry.full() && !registry.find_session(a) && !registry.has_service("a", RelayProtocol::Tcp) &&
                 add(a, "offline") == Result::RegistryStopped, "Disconnected session survived removal");
     require(registry.service_names() == std::vector<std::string>{"m"} && add(b, "a") == Result::Registered,

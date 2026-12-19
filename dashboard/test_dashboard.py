@@ -228,7 +228,7 @@ class DashboardConfigTest(unittest.TestCase):
         calls = []
         snap = SimpleNamespace(nodes={}, connected=True, connecting=False, entry_node_id="entry",
                                peer="entry:443", last_error="", topology=None,
-                               flow_map=FlowCollection().snapshot(True))
+                               journal=(), journal_version="", flow_map=FlowCollection().snapshot(True))
         client = SimpleNamespace(snapshot=lambda *args, **kwargs: calls.append((args, kwargs)) or snap)
         with patch.object(dashboard_module, "_client", client), patch("dashboard.time.time", return_value=1000):
             response = dashboard_module.app.test_client().get(
@@ -259,7 +259,7 @@ class DashboardConfigTest(unittest.TestCase):
             peer="127.0.0.1:18443",
             last_error="",
             topology=None,
-            flow_map=FlowCollection().snapshot(True),
+            journal=(), journal_version="", flow_map=FlowCollection().snapshot(True),
         )
         client = SimpleNamespace(snapshot=lambda load, traffic: calls.append((load, traffic)) or snap)
         with patch.object(dashboard_module, "_client", client), patch("dashboard.time.time", return_value=200.0):
@@ -304,6 +304,7 @@ class DashboardConfigTest(unittest.TestCase):
         )
         node = SimpleNamespace(
             node_id="node-a",
+            journal_cursor=None,
             connected=True,
             last_error="",
             uptime_ms=1000,
@@ -355,6 +356,57 @@ class ClusterPollingTest(unittest.TestCase):
             finally:
                 client.stop()
                 client._history_store.close()
+
+    def test_journal_overlap_restart_and_snapshot_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            client = self.make_client(directory)
+            client._set(connected=True)
+            def collect(instance, seqs, dropped=0):
+                sock = _Socket()
+                client._poll_once(sock)
+                query = _messages(sock.outgoing)[0].params
+                reply = _status(query["request_id"], "node-a")
+                reply.params["journal"] = dict(instance=instance, next_seq=seqs[-1]+1, dropped=dropped,
+                    entries=[dict(seq=i, time_ms=1000+i, uptime_ms=i, level="warn",
+                                  code="queue.delay", detail="TCP") for i in seqs])
+                client._handle_message(sock, reply)
+                return query["journal_after"]
+
+            instance = 2**64 - 1
+            self.assertEqual(collect(instance, [1, 2]), {})
+            self.assertEqual(collect(instance, [2, 3]), {"node-a": {"instance": instance, "seq": 2}})
+            self.assertEqual(collect(7, [1]), {"node-a": {"instance": instance, "seq": 3}})
+            with patch.object(dashboard_module, "_client", client):
+                http = dashboard_module.app.test_client()
+                response = http.get("/api/snapshot").json
+                self.assertEqual(len(response["events"]), 4)
+                self.assertEqual(response["events"][0]["instance"], str(instance))
+                overview = http.get("/api/snapshot?include_events=0").json
+                self.assertIsNone(overview["events"])
+                self.assertEqual(overview["journal_version"], response["journal_version"])
+                url = "/api/snapshot?journal_version=" + response["journal_version"]
+                self.assertIsNone(http.get(url).json["events"])
+                collect(7, list(range(10, 266)), 9)
+                changed = http.get(url).json
+                self.assertEqual(changed["nodes"][0]["journal_dropped"], 9)
+                self.assertEqual(changed["events"][0]["seq"], "265")
+                collect(8, list(range(1, 257)))
+                self.assertEqual(len(http.get(url).json["events"]), 512)
+
+    def test_invalid_journal_does_not_discard_status(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            client = self.make_client(directory)
+            sock = _Socket()
+            client._set(connected=True)
+            client._poll_once(sock)
+            reply = _status(_request_id(sock.outgoing), "node-a")
+            reply.params["journal"] = dict(instance=1, next_seq=2, dropped=0, entries=[{}])
+            with self.assertLogs("proxy_client", level="WARNING"):
+                client._handle_message(sock, reply)
+            snap = client.snapshot(None, None)
+            self.assertTrue(snap.nodes["node-a"].connected)
+            self.assertIsNone(snap.nodes["node-a"].journal_cursor)
+            self.assertFalse(snap.journal)
 
     def test_one_round_accepts_multiple_nodes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

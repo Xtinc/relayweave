@@ -8,6 +8,7 @@
 
 TEST_MEMBER(Topology, probes_)
 TEST_MEMBER(Topology, publish_report)
+TEST_MEMBER(Topology, record_health)
 TEST_MEMBER(ProbeSet, targets_)
 
 namespace
@@ -71,7 +72,29 @@ int main()
                                                     settings.channel, 16);
         RegistryMgr registry(16, 16, 16);
         NodeMetrics metrics(control_io.get_executor(), tcp_io.get_executor(), udp_io.get_executor(), registry, 100);
-        Topology topology(control_io, "master", true, *cluster, metrics);
+        NodeJournal journal;
+        Topology topology(control_io, "master", true, *cluster, metrics, &journal);
+
+        stage = "journal severity transitions";
+        ProbeSet::Metric probe{"slave", 20, {}};
+        probe.assessment.total_completed = 20;
+        probe.assessment.last_success_age = std::chrono::milliseconds(5);
+        probe.assessment.metrics.rtt = LinkQuality::RttMetrics{35, 1};
+        probe.assessment.quality.usable = true;
+        const auto sample = [&](double available, std::uint32_t delay, double loss) {
+            probe.assessment.metrics.loss_rate = loss;
+            test_access::Topology_record_health(topology, available,
+                std::array<std::uint32_t, 3>{delay, 0, UINT32_MAX}, std::vector{probe});
+        };
+        sample(.25, 10000, .01);
+        sample(.25, 10000, .01);
+        sample(.05, 100000, .10);
+        sample(.75, 50, 0);
+        const auto events = journal.report(njson::object(), "master").at("entries");
+        require(events.size() == 9 && events[0]["level"] == "warn" && events[1]["code"] == "queue.delay" &&
+                events[2]["code"] == "link.degraded" && events[5]["level"] == "error" &&
+                events[6]["code"] == "bandwidth.recovered" && events[7]["code"] == "queue.recovered" &&
+                events[8]["code"] == "link.recovered", "Health event repetition or recovery error");
 
         require(!topology.snapshot_message(54), "Snapshot existed before membership");
         stage = "update members";

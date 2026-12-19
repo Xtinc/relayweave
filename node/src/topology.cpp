@@ -3,6 +3,7 @@
 #include "node_control.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <limits>
 #include <set>
 
@@ -133,9 +134,9 @@ void Topology::validate_snapshot(const njson &params, std::string_view location)
 }
 
 Topology::Topology(asio::io_context &io_context, std::string node_id, bool master, ClusterMgr &cluster_mgr,
-                   const NodeMetrics &metrics)
+                   const NodeMetrics &metrics, NodeJournal *journal)
     : io_context_(io_context), node_id_(std::move(node_id)), master_(master), cluster_mgr_(cluster_mgr),
-      metrics_(metrics), wake_timer_(io_context), finished_(io_context.get_executor()), probes_(io_context)
+      metrics_(metrics), journal_(journal), wake_timer_(io_context), finished_(io_context.get_executor()), probes_(io_context)
 {
     if (node_id_.empty())
     {
@@ -239,6 +240,18 @@ bool Topology::update_members(const njson &params)
         throw std::invalid_argument("topology.members does not contain this node and master");
     }
 
+    if (journal_)
+    {
+        for (const auto &[id, address] : members_)
+            if (!members.contains(id))
+            {
+                link_levels_.erase(id);
+                journal_->record(NodeJournal::Level::Warn, "cluster.member_left", {id});
+            }
+        for (const auto &[id, address] : members)
+            if (id != node_id_ && !members_.contains(id))
+                journal_->record(NodeJournal::Level::Info, "cluster.member_joined", {id});
+    }
     epoch_ = epoch;
     members_version_ = version;
     master_id_ = master;
@@ -339,11 +352,67 @@ asio::awaitable<void> Topology::run()
     }
     catch (...)
     {
+        if (journal_)
+            journal_->record(NodeJournal::Level::Error, "topology.failed", {"Topology reporting stopped"});
         PROXY_ERROR_PRINT("Topology failed reason=%s", exception_description(std::current_exception()).c_str());
     }
 
     co_await probes_.close();
     state_ = State::Stopped;
+}
+
+// A sustained condition emits one event, followed by an update on escalation,
+// downgrade or recovery. Skip unmeasured queues and links without completed probes.
+void Topology::record_health(double available, const std::array<std::uint32_t, 3> &queues,
+                             const std::vector<ProbeSet::Metric> &samples)
+{
+    using Level = NodeJournal::Level;
+    const auto bandwidth = available < .1 ? Level::Error : available < .3 ? Level::Warn : Level::Info;
+    if (bandwidth != bandwidth_level_)
+    {
+        bandwidth_level_ = bandwidth;
+        journal_->record(bandwidth, bandwidth == Level::Info ? "bandwidth.recovered" : "bandwidth.low",
+                         {"Remaining capacity ", std::to_string(static_cast<int>(available * 100)), "%"});
+    }
+    constexpr std::array names{"Control", "TCP", "UDP"};
+    for (std::size_t i = 0; i < queues.size(); ++i)
+    {
+        if (queues[i] == std::numeric_limits<std::uint32_t>::max())
+            continue;
+        const auto level = queues[i] >= 100000 ? Level::Error : queues[i] >= 10000 ? Level::Warn : Level::Info;
+        if (level != queue_levels_[i])
+        {
+            queue_levels_[i] = level;
+            journal_->record(level, level == Level::Info ? "queue.recovered" : "queue.delay",
+                             {names[i], " queue ", std::to_string(queues[i]), " µs"});
+        }
+    }
+    for (const auto &sample : samples)
+    {
+        const auto &a = sample.assessment;
+        const auto &rtt = a.metrics.rtt;
+        if (!a.total_completed)
+            continue;
+        const bool lost = !rtt || a.last_success_age >= std::chrono::seconds(45);
+        const auto level = lost || !a.quality.usable || a.metrics.loss_rate >= .1 ? Level::Error
+            : a.metrics.loss_rate >= .01 || rtt->mean_ms >= 200 || rtt->jitter_ms >= 50 ? Level::Warn : Level::Info;
+        auto &previous = link_levels_[sample.node_id];
+        if (previous != level)
+        {
+            previous = level;
+            if (level == Level::Info)
+                journal_->record(level, "link.recovered", {sample.node_id});
+            else if (lost)
+                journal_->record(level, "link.degraded", {"No recent reply · ", sample.node_id});
+            else
+            {
+                char measurement[96];
+                std::snprintf(measurement, sizeof(measurement), "%sRTT %.1f ms, jitter %.1f ms, loss %.1f%%",
+                              a.quality.usable ? "" : "Unusable · ", rtt->mean_ms, rtt->jitter_ms, a.metrics.loss_rate * 100);
+                journal_->record(level, "link.degraded", {measurement, " · ", sample.node_id});
+            }
+        }
+    }
 }
 
 void Topology::publish_report()
@@ -353,6 +422,9 @@ void Topology::publish_report()
 
     const auto delays = metrics_.queue_delays();
     auto samples = probes_.metrics();
+    if (journal_)
+        record_health(metrics_.available(), {delays.control_queue_delay_us, delays.transfer_tcp_queue_delay_us,
+                                             delays.transfer_udp_queue_delay_us}, samples);
     ++report_sequence_;
     if (master_)
     {

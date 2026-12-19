@@ -25,8 +25,8 @@ window and a `history_cursor`; later requests send that cursor as
 `history_after` and receive only newer chart samples.  Changing either chart
 range or mouse selection resets the cursor and performs a new full-window request.
 Both charts offer **1m / 1h / 1d / 7d**. Drag across a chart to zoom into an
-interval, scroll to zoom around the pointer, and double-click to restore the
-selected preset. Time axes remain continuous; missing samples leave blank gaps.
+interval or hold Ctrl, Command or Shift while scrolling to zoom around the pointer.
+Double-click or choose **Reset zoom** to restore the selected preset. Time axes remain continuous; missing samples leave blank gaps.
 Zoom queries filter their exact interval before downsampling. Chart samples
 expire after seven days in SQLite and in browser history; the database size
 cap can remove older samples sooner. Expired rows are cleaned at startup and
@@ -61,8 +61,8 @@ schema detection or migration. New history survives normal restarts.
 - **Commands used here**:
   - `server.identify {}` → `server.identified {node_id, network_ports}`. This handshake is
     completed before cluster polling starts.
-  - `server.cluster {request_id}` → one complete `server.status.reported` message per node with
-    `{request_id, node_id, uptime_ms, services:[...], relays:[...]}`. `proxy_protocol.MessageReceiver`
+  - `server.cluster {request_id, journal_after?}` → one complete `server.status.reported` message per node with
+    `{request_id, node_id, uptime_ms, services:[...], relays:[...], journal?}`. `proxy_protocol.MessageReceiver`
     transparently assembles large messages before they reach the client. Single services
     and accessor maps can span frames. Node membership, advertised addresses, and queue
     delays are supplied only by `topology.snapshot`.
@@ -76,7 +76,7 @@ schema detection or migration. New history survives normal restarts.
     TX is consumer → producer. The dashboard shows each service's live RX/TX
     rate and cumulative bytes in the service table, and plots the selected
     service's RX/TX history in the realtime bandwidth chart. The service table
-    renders each service and its current accessors as a tree.
+    shows the connection count beside each service. Expand a service to see its accessors.
   - `topology.query {request_id}` is accepted by any Node and routed to the
     Cluster Master. The Master returns one complete `topology.snapshot` message
     containing one coherent `epoch`, `snapshot_version`, `created_age_ms`,
@@ -99,8 +99,12 @@ TCP, and UDP executor queue delays every five seconds. The Master replaces a
 complete versioned snapshot after membership or report changes; raw ICMP
 samples are not centralized.
 
-The page starts with cluster status and the cluster-wide Current Flows metro
-map, followed by responsive queue/bandwidth charts, then registered services.
+Overview shows cluster status, current alerts, the flow map and history charts.
+Topology expands the map. Analytics groups
+the charts, a directed link matrix and the five largest traffic contributors.
+The matrix supports RTT, jitter, loss and quality score. Its cell colors always
+reflect overall link health. Select a cell to open both link directions.
+Services lists all registrations and Events provides the searchable journal.
 The Node picker belongs to the queue chart; the header identifies the collection
 entry. The map shows established TCP/TLS/UDP businesses, independently of the
 Node selected for queue history. Agent route calculations,
@@ -109,6 +113,55 @@ current membership and queue values; the API retains link quality data. The scor
 in that data is derived from cost as `100 * exp(-cost / 100)` and is not transmitted by Nodes.
 Snapshot and source-report ages must remain below 15 seconds, and link age below
 45 seconds; disconnects invalidate current availability while preserving historical scores.
+
+## Node event journal
+
+Each RelayNode owns a [NodeJournal](../node/inc/node_journal.h) on its control
+executor. Its fixed 256-entry memory ring is independent of the normal log level.
+It records startup, cluster connection and membership changes, service registration,
+rejection and removal, control failures, relay admission and execution errors.
+Local topology reports sample bandwidth, queue and ICMP health every five seconds.
+These metrics generate events when severity changes, including recovery.
+Routine transfers and polling generate no journal entries.
+
+The collector sends `journal_after` as an object in `server.cluster`. An empty
+object requests all retained entries. Subsequent requests send the latest
+`{instance, seq}` for each known Node, keyed by Node ID. Omit the field to keep
+the original status reply. The entry Node forwards the cursors through
+`server.status.query` and validates remote journals in `server.status.report`.
+Each responding Node returns its own optional `journal` in `server.status.reported`.
+
+```json
+{
+  "instance": 495,
+  "next_seq": 3,
+  "dropped": 0,
+  "entries": [
+    {"seq": 2, "time_ms": 1797732000000, "uptime_ms": 5000,
+     "level": "warn", "code": "queue.delay", "detail": "TCP queue 15000 µs"}
+  ]
+}
+```
+
+Sequences begin at 1. An instance mismatch or unknown Node requests the
+retained window. Otherwise only records strictly newer than the cursor are
+returned, oldest first. `dropped` counts overwrites since startup, including
+entries a dashboard may already have read. Wall time is Unix milliseconds
+from each Node's clock. Clock skew can affect cross-node ordering.
+Upgrade cluster Nodes before enabling the new collector. Legacy Nodes may
+omit the journal and still supply service status.
+
+Dashboard retains up to 512 recent events in process memory, including events
+from previous Node instances. It deduplicates on Node ID, instance and sequence.
+The HTTP snapshot exposes `events` newest first with string instance and sequence
+IDs. Only the Events tab requests the list. Other tabs use `include_events=0`
+to receive the journal version without event rows. A matching `journal_version`
+also returns `events: null` to reuse the browser's cached list.
+Node and severity filters, text search and paging run
+locally. Active alerts use the current snapshot independently of event history.
+Only the Node's surviving ring can be reread after Dashboard restarts. Events
+never enter SQLite. A process that stops before the next poll can lose its
+final events. Keep the ordinary logs for post-mortem diagnostics.
 
 ## Current Flows
 
@@ -147,7 +200,7 @@ same track. Selecting a route overlays Consumer-to-Producer direction arrows.
 ### Map drawing rules
 
 The constants and routing helpers in [`flow_map.py`](flow_map.py) are the source
-of geometry and width policy. The pipeline is fixed: stable station placement →
+of centerlines and initial SVG widths. The server uses stable station placement →
 station-to-station routing → union of shared geometry → connection weighting →
 SVG. [`test_flow_map.py`](test_flow_map.py) checks the following contracts:
 
@@ -201,13 +254,42 @@ SVG. [`test_flow_map.py`](test_flow_map.py) checks the following contracts:
    a 7-unit track with flat arc ends for a sharp used/remaining boundary.
    The station body has no outer outline or blank halo; its
    radius matches the capacity ring's outer edge (currently 21.5). Incoming
-   tracks meet that edge directly. The capacity ring shows bandwidth
-   used (`1 - available`); the center shows estimated remaining capacity. No used
-   arc is drawn at 100% headroom. Status is green at 30% or above, amber below
+   tracks meet that edge directly. The colored arc and center percentage both
+   show estimated remaining capacity (`available`). Zero headroom leaves
+   only the pale track. Status is green at 30% or above, amber below
    30% or with queue delay at least 10 ms, and red below 10% or with queue delay
    at least 100 ms. Unknown capacity uses a dash and a dashed ring. A `!` badge
    marks warnings and a `?` marks unknown/stale measurements. Agent squares are
    14 units, with role labels. All dimensions scale together when zoomed.
+
+#### Interactive route lanes
+
+The browser uses the server's centerlines and route IDs to lay out parallel
+lanes in [dashboard.html](templates/dashboard.html). The widths and shares in
+steps 5 and 6 describe the original SVG and remain available in the API.
+
+- Join matching routes on the same axis at all vertices, including interior
+  branches and stations. Each route keeps one transverse coordinate for the
+  entire straight run. At a right-angle turn inside a station, intersect the
+  two offset axes so each straight remains horizontal or vertical. Routes that
+  meet only inside a station can reuse a slot. Perpendicular crossings stay
+  independent.
+- Center the longest continuous routes as a group. Odd groups have a middle
+  lane and even groups straddle the axis by half a spacing. Shorter routes
+  use the side they turn toward, with earlier exits farther out. A one-sided
+  branch can make the bundle asymmetric so the through routes stay straight.
+  A visible exit takes precedence over a distant station turn. Order it
+  outside the other routes sharing that vertex, even when it also continues
+  straight. Conflicting exit constraints fall back to the preferred trunk
+  order, with stable route IDs breaking ties.
+- Carry lane order around shared turns starting with branching trunks. Intersect
+  the shifted tangents to get each curve's control point. Limit offsets to
+  6.4 SVG units and 75% of the adjacent turn radius to avoid folded curves.
+- Use the resulting paths for the colored lanes and selection overlays.
+  Position direction arrows on the corresponding shifted straights.
+
+Run `node test/tools/dashboard_lanes_test.cjs` at the repository root to check
+lane geometry without installing browser dependencies.
 
 Shortened station labels retain their full names in hover titles. The map uses
 background-colored label outlines where tracks pass behind text.
@@ -237,10 +319,10 @@ protocol filters affect the map while retaining idle topology members. Refreshes
 retain the selected item while it remains visible; disappearing or filtered items
 clear selection and show an explanatory message.
 
-The map and inspector share a fixed 480px desktop workspace, with the inspector
-scrolling internally. On small screens the map is 360px high and the inspector
-occupies its own 300px row. Refreshing, filtering and selecting items update content
-without resizing the workspace. Route legends scroll horizontally in a fixed
+The desktop map and inspector share a responsive row. On small screens
+the inspector moves below the map. Its node list shows bandwidth headroom
+and prioritizes critical and warning states. Select a row to inspect the node
+and use the Node health button to return to the list. Route legends scroll horizontally in a fixed
 footer row. Diagnostic fields and business identifiers expand in the inspector;
 the default page has concise labels and no persistent instruction paragraphs.
 
@@ -255,10 +337,9 @@ nor Agent access-link measurements are inferred.
 Node stations show their name and capacity, with connection counts in the panel.
 The initial map automatically
 fits the available area without scrollbars, reserving room for Agents when only
-idle Nodes are present. Zoom buttons, directional buttons
-and Fit adjust the view explicitly; hovering, dragging and the mouse wheel do
-not change the map view. Default fitting caps enlargement at 125% so small maps
-keep comfortable Node and text sizes; resizing refits the available area.
+idle Nodes are present. After zooming in, drag the map or use the directional
+buttons to pan. Hovering or focusing a legend entry previews the route. The
+mouse wheel scrolls the page. Default fitting caps enlargement at 125%.
 All snapshot refreshes preserve the current view, including route and membership
 changes. Fit explicitly reframes all current stations and routes, including new
 endpoints outside the existing view. Flow data is only held in memory
@@ -444,8 +525,24 @@ python test/tools/dashboard_service_smoke.py --build-dir build --two-nodes
 
 The Node selector inside the queue chart chooses its history.
 The registered-services table combines services from all discovered nodes.
-The cluster Flow map comes first; queue-delay and per-service bandwidth
-charts share a row on wide screens and stack on narrow screens.
+The summary shows online nodes, active flows, services, usable directed links and the sum of RX and TX
+service rates on online nodes. An incomplete flow round or missing node
+reports mark the corresponding totals with ≥. Map filters only affect the
+map and its inspector. The header lets you pause automatic polling while
+you inspect a snapshot. Changing a map filter or history range requests data.
+Switching a chart's node or service reuses the current history unless it resets
+a zoomed window. Link counts distinguish unknown probes from unusable links.
+
+The bandwidth selector defaults to an estimate for currently online Nodes.
+The estimate averages each service's available samples in aligned time buckets
+and sums the averages, leaving gaps for missing contributing Nodes. The RX/TX
+sparklines follow this aggregate for the selected window. The numeric totals
+always use the latest reports. Select any individual service for its stored history.
+Queue delay and bandwidth charts appear below the map. They
+share a row on wide screens and stack on narrow screens. The legends show
+the latest sample and peak in each window, plus the sample average for bandwidth.
+Search by node, service, protocol or accessor. Use the column headers or the
+sort menu to order by node, RX/TX rate or byte count in either direction. Offline rows show last reported values.
 Both chart cards use the same header, compact selector toolbar and plotting
 dimensions. Services paginate in groups of at most ten, retaining the page across
 refreshes and clamping it when records disappear. The table has no internal
@@ -461,7 +558,7 @@ that report is received; the frontend uses this complete Node view directly.
 The dashboard uses a categorical palette, thin 2px lines, 8px end-markers,
 hairline gridlines, a crosshair tooltip, a legend for ≥2 series, a table
 view, and light/dark/auto themes. The realtime bandwidth chart uses palette
-slots 5 (magenta = RX) and 6 (green = TX); a
+slots 5 (blue = RX) and 6 (purple = TX). A
 per-service dropdown picks which service's history to plot, and the same
 RX/TX color pairing carries to the service table's rate columns so identity
 stays consistent across the table and the chart.

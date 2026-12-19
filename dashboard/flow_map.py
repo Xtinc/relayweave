@@ -5,7 +5,7 @@ predicted routes are deliberately not used to infer an active business.
 """
 from __future__ import annotations
 
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 import hashlib
 import heapq
@@ -227,9 +227,9 @@ def _stations(route: dict) -> list[str]:
             _agent_key(route["producer"])]
 
 
-def _route_hops(route):
-    stations = _stations(route)
-    return [tuple(sorted((left, right))) for left, right in zip(stations, stations[1:])]
+def _hop_pairs(stations):
+    """Keep traversal order, using the same undirected key for either direction."""
+    return [tuple(sorted(pair)) for pair in zip(stations, stations[1:])]
 
 
 def _label(name: str, max_width: float = 168) -> tuple[str, float]:
@@ -308,12 +308,8 @@ def _reverse_piece(piece):
     return (piece[0], *reversed(piece[1:]))
 
 
-def _merge_tracks(hops, routes):
+def _merge_tracks(hops, memberships):
     """Union coincident geometry, counting a business once on each visible piece."""
-    memberships = defaultdict(set)
-    for route in routes:
-        for pair in _route_hops(route):
-            memberships[pair].add(route["id"])
     lines, merged = defaultdict(list), defaultdict(set)
     for pair, (_, points) in sorted(hops.items()):
         for piece in _path_primitives(points):
@@ -611,11 +607,11 @@ class FlowMapRenderer:
         routes = [route for route in snapshot["routes"]
                   if (not service or route["service"] == service) and (not protocol or route["protocol"] == protocol)]
         members = {node["node_id"]: node for node in (topology or {}).get("nodes", [])}
-        node_ids = sorted(set(members) | {node for route in routes for node in route["path"]})
         routes_by_node = defaultdict(list)
         for route in routes:
             for node in route["path"]:
                 routes_by_node[node].append(route)
+        node_ids = sorted(members.keys() | routes_by_node.keys())
         stations = []
         queue_fields = ("control_queue_delay_us", "transfer_tcp_queue_delay_us", "transfer_udp_queue_delay_us")
         for node in node_ids:
@@ -637,8 +633,13 @@ class FlowMapRenderer:
         signature = (tuple(sorted(route["id"] for route in routes)), tuple(node_ids))
         with self._lock:
             if signature != self._signature:
-                self._geometry = self._layout(routes, node_ids)
-                self._tracks = _merge_tracks(self._geometry.hops, routes)
+                memberships = defaultdict(set)
+                for route in routes:
+                    for pair in _hop_pairs(_stations(route)):
+                        memberships[pair].add(route["id"])
+                geometry = self._layout(routes, node_ids, memberships)
+                self._tracks = _merge_tracks(geometry.hops, memberships)
+                self._geometry = geometry
                 self._signature = signature
             geometry, tracks = self._geometry, self._tracks
         shared = _weighted_tracks(tracks, routes)
@@ -656,7 +657,7 @@ class FlowMapRenderer:
                                   for track in shared],
                 "svg": self._svg(geometry, stations, shared, routes)}
 
-    def _layout(self, routes: list[dict], node_ids=()) -> MetroGeometry:
+    def _layout(self, routes: list[dict], node_ids, pairs) -> MetroGeometry:
         agents = {}
         for route in routes:
             for role in ("consumer", "producer"):
@@ -723,7 +724,6 @@ class FlowMapRenderer:
                     radius += 1
         self._known_agents = agents
         positions = {key: self._positions[key] for key in [*("node:" + node for node in node_ids), *agents]}
-        pairs = {pair for route in routes for pair in _route_hops(route)}
         hops = {}
         for left, right in sorted(pairs):
             hops[left, right] = _route_hop(left, right, positions, hops)
@@ -757,7 +757,9 @@ class FlowMapRenderer:
             cursor = -track["width"] / 2
             for contribution in track["routes"]:
                 band_width = track["width"] * contribution["share"]
-                ET.SubElement(group, "path", {"d": _primitive_path(track["pieces"], cursor + band_width / 2),
+                offset = cursor + band_width / 2
+                path = track["path"] if offset == 0 else _primitive_path(track["pieces"], offset)
+                ET.SubElement(group, "path", {"d": path,
                                                "class": "flow-band", "data-route": contribution["id"],
                                                "stroke": contribution["color"], "stroke-width": f"{band_width:.6f}"})
                 cursor += band_width
@@ -766,14 +768,14 @@ class FlowMapRenderer:
             focus = ET.SubElement(layer, "g", {"class": "flow-route-focus", "data-focus-route": route["id"],
                                                "fill": route["color"], "stroke": route["color"]})
             keys = _stations(route)
-            pairs = [tuple(sorted(pair)) for pair in zip(keys, keys[1:])]
-            for left, right in zip(keys, keys[1:]):
-                pair = tuple(sorted((left, right)))
+            pairs = _hop_pairs(keys)
+            visits = Counter(pairs)
+            for left, pair in zip(keys, pairs):
                 path, points = hops[pair]
                 ET.SubElement(focus, "path", {"d": path, "class": "flow-focus-path"})
-                ordered = points if pair == (left, right) else list(reversed(points))
+                ordered = points if pair[0] == left else list(reversed(points))
                 a, b = max(zip(ordered, ordered[1:]), key=lambda segment: math.dist(*segment))
-                fraction = 1 / 3 if pairs.count(pair) > 1 else .5
+                fraction = 1 / 3 if visits[pair] > 1 else .5
                 x, y = tuple(a[index] + (b[index] - a[index]) * fraction for index in (0, 1))
                 angle = math.degrees(math.atan2(b[1] - a[1], b[0] - a[0]))
                 ET.SubElement(focus, "path", {"d": "M-5,-4 L5,0 L-5,4 Z", "stroke": "none",
@@ -796,12 +798,12 @@ class FlowMapRenderer:
                 ET.SubElement(station, "circle", {"r": str(NODE_BODY_RADIUS), "stroke": "none", "class": "flow-node"})
                 ET.SubElement(station, "circle", {"r": str(NODE_RING_RADIUS), "stroke-width": str(NODE_RING_WIDTH),
                                                       "class": "flow-capacity-track"})
-                if available is not None and available < 1:
+                if available is not None and available > 0:
                     circumference = 2 * math.pi * NODE_RING_RADIUS
                     ET.SubElement(station, "circle", {"r": str(NODE_RING_RADIUS), "stroke-width": str(NODE_RING_WIDTH),
                                                       "class": "flow-capacity",
                                                       "transform": "rotate(-90)",
-                                                      "stroke-dasharray": f"{circumference * (1 - available):.3f} {circumference:.3f}"})
+                                                      "stroke-dasharray": f"{circumference * available:.3f} {circumference:.3f}"})
                 ET.SubElement(station, "text", {"y": "3.5", "text-anchor": "middle",
                                                 "class": "flow-headroom"}).text = headroom
                 title = f"Node {name}\nBandwidth headroom: {headroom}"

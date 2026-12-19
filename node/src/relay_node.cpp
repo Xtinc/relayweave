@@ -12,7 +12,7 @@ RelayNode::RelayNode(asio::io_context &control_io, asio::io_context &transfer_tc
       config_(std::move(config)), ssl_context_(ssl_context), control_acceptor_(control_executor_),
       control_sessions_done_(control_executor_), relays_done_(control_executor_),
       registry_(config_.control.max_connections, config_.control.max_services,
-                config_.control.max_services_per_session),
+                config_.control.max_services_per_session, &journal_),
       relay_id_allocator_(std::make_shared<RelayIdAllocator>()),
       tcp_pipeline_(std::make_shared<StreamPipeline>(
           transfer_tcp_executor_, relay_id_allocator_, config_.tcp.address, config_.tcp.port,
@@ -47,12 +47,12 @@ RelayNode::RelayNode(asio::io_context &control_io, asio::io_context &transfer_tc
                                              registry_, config_.bandwidth_mbps);
     topology_ =
         std::make_unique<Topology>(control_io, config_.cluster.node_id,
-                                   config_.cluster.role == ClusterConfig::Role::Master, *cluster_mgr_, *metrics_);
+                                   config_.cluster.role == ClusterConfig::Role::Master, *cluster_mgr_, *metrics_, &journal_);
     nodelink_mgr_ =
         std::make_unique<NodeLinkMgr>(control_executor_, cluster_data_executor_, config_.cluster, config_.tcp.address,
                                       config_.datagram.address, *cluster_mgr_, *topology_);
     control_ = std::make_unique<NodeControl>(registry_, *cluster_mgr_, *topology_, *metrics_, relay_sessions_,
-                                             config_.cluster.node_id, config_.cluster.network_ports);
+                                             config_.cluster.node_id, config_.cluster.network_ports, journal_);
 }
 
 RelayNode::~RelayNode() = default;
@@ -88,6 +88,8 @@ void RelayNode::start(std::function<void(std::string)> failure_handler)
     metrics_->activate();
     rollback.dismiss();
 
+    journal_.record(NodeJournal::Level::Info, "node.started",
+                    {topology_->is_master() ? "Master listening" : "Slave listening"});
     PROXY_INFO_PRINT("Node listening control=%s:%u data=%s:%u udp=%s:%u", config_.control.address.c_str(),
                      static_cast<unsigned int>(config_.control.port), config_.tcp.address.c_str(),
                      static_cast<unsigned int>(config_.tcp.port), config_.datagram.address.c_str(),
@@ -162,6 +164,7 @@ asio::awaitable<void> RelayNode::control_accept_loop()
         }
         if (error)
         {
+            journal_.record(NodeJournal::Level::Error, "control.accept_failed", {"Could not accept connection"});
             PROXY_ERROR_PRINT("Control accept failed reason=%s category=%s", error.message().c_str(),
                               error.category().name());
             continue;
@@ -172,6 +175,7 @@ asio::awaitable<void> RelayNode::control_accept_loop()
         }
         if (registry_.full())
         {
+            journal_.record(NodeJournal::Level::Warn, "control.capacity", {"Control session limit reached"});
             PROXY_ERROR_PRINT("Control rejected active=%zu limit=%zu", registry_.session_count(),
                               config_.control.max_connections);
             continue;
@@ -256,6 +260,8 @@ asio::awaitable<void> RelayNode::run_control_session(SessionId id, ControlSessio
     co_await session->async_disconnect();
     if (!failure.empty() && state_.load() == State::Running)
     {
+        journal_.record(NodeJournal::Level::Warn, connected ? "control.failed" : "control.handshake_failed",
+                        {connected ? "Control session interrupted" : "Control handshake incomplete"});
         PROXY_ERROR_PRINT("Control failed session_id=%llu peer=%.*s reason=%s", static_cast<unsigned long long>(id),
                           static_cast<int>(session->peer().size()), session->peer().data(), failure.c_str());
     }
@@ -286,6 +292,7 @@ void RelayNode::cluster_failed(std::string reason)
     // Wake Flow cleanup before stop_control() waits for the relay tasks to exit.
     nodelink_mgr_->control_failed(reason);
     invalidate_relays(reason);
+    journal_.record(NodeJournal::Level::Error, "cluster.failed", {"Fatal cluster control failure"});
     PROXY_ERROR_PRINT("Node failed reason=%s", reason.c_str());
     if (failure_handler_)
     {
@@ -337,6 +344,7 @@ void RelayNode::handle_cluster_message(CtrlCommand command, CtrlMessage message)
         {
             reason = "cluster control failed";
         }
+        journal_.record(NodeJournal::Level::Error, "cluster.disconnected", {"Master control unavailable"});
         nodelink_mgr_->control_failed(reason);
         invalidate_relays(reason);
         break;
@@ -588,6 +596,11 @@ void RelayNode::handle_relay(CtrlCommand command, const AgentPeer &session, cons
         }
         catch (const std::exception &error)
         {
+            const std::string_view reason = error.what();
+            journal_.record(NodeJournal::Level::Warn, "relay.rejected",
+                            {reason == relay_reason::service_unavailable || reason == relay_reason::protocol_mismatch
+                                 ? reason : "Relay admission failed",
+                             " · ", service, "/", relay_protocol_name(protocol)});
             send_relay_error(session, request, service, protocol, error.what(), multi ? "validate" : "");
         }
         break;

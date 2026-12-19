@@ -10,6 +10,7 @@
 
 class FlowProtocol;
 class Topology;
+class NodeJournal;
 
 /**
  * @brief Own executor queue probes and control-side service and forwarding samples.
@@ -109,12 +110,14 @@ class NodeControl
      * @param cluster Node-owned cluster control manager borrowed for message routing.
      * @param topology Node-owned topology and current membership state borrowed on control_io.
      * @param metrics Node-owned metrics provider borrowed for control-side snapshots.
+     * @param journal Node-owned operational events on control_io.
      * @param relays Node-owned business container borrowed for read-only status reporting.
      * @param node_id Unique nonempty cluster Node identity.
      * @param network_ports Labeled Node addresses borrowed from the owning Node configuration through destruction.
      */
     NodeControl(RegistryMgr &registry, ClusterMgr &cluster, Topology &topology, const NodeMetrics &metrics,
-                const NodeSessionList &relays, std::string node_id, const NodeAddress &network_ports);
+                const NodeSessionList &relays, std::string node_id, const NodeAddress &network_ports,
+                NodeJournal &journal);
     /**
      * @brief Handle a public client command; return false if the command belongs elsewhere.
      * @pre RelayNode has validated the params object; command-specific fields are checked here.
@@ -148,7 +151,7 @@ class NodeControl
     void handle_topology_query(const njson &params);
     void handle_topology_snapshot(CtrlMessage message);
     std::optional<CtrlMessage> service_location(const njson &params);
-    CtrlMessage server_status_message(std::uint64_t request_id);
+    CtrlMessage server_status_message(std::uint64_t request_id, const njson &query);
     void list_services(const ControlSessionPtr &session, const njson &params);
     void report_load(const ControlSessionPtr &session, const njson &params);
     void report_traffic(const ControlSessionPtr &session, const njson &params);
@@ -160,6 +163,7 @@ class NodeControl
     const NodeSessionList &relay_sessions_;
     std::string node_id_;
     const NodeAddress &network_ports_;
+    NodeJournal &journal_;
 };
 
 #endif

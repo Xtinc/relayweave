@@ -573,12 +573,25 @@ asio::awaitable<void> verify_public_queries(const std::shared_ptr<TLSChannel> &p
         for (unsigned i = 0; i < 2; ++i)
         {
             const auto status = co_await client_reply(client, CtrlCommand::ServerStatusReported);
+            require(!status.params->contains("journal"), "Unrequested events in cluster status");
             reported.insert(status.params->at("node_id").get<std::string>());
             require(status.params->at("request_id") == 104U && status.params->at("relays").empty() &&
                         status.params->at("uptime_ms").get<std::uint64_t>() < 30'000,
                     "Status query changed its request, ready-only relays or startup clock");
         }
         require(reported == std::set<std::string>{"slave", "test-master"}, "Cluster status lost or duplicated a node");
+        client->send(CtrlMessage(CtrlCommand::ServerCluster,
+                                 njson{{"request_id", 108U}, {"journal_after", njson::object()}}));
+        for (unsigned i = 0; i < 2; ++i)
+        {
+            const auto status = co_await client_reply(client, CtrlCommand::ServerStatusReported);
+            const auto &events = status.params->at("journal").at("entries");
+            require(!events.empty() && events.front().at("code") == "node.started", "Missing startup event");
+            if (status.params->at("node_id") == "slave")
+                require(std::any_of(events.begin(), events.end(), [](const auto &event) {
+                    return event.at("code") == "service.registered" && event.at("detail") == "public-query/tcp";
+                }), "Missing registration event");
+        }
         client->send(CtrlMessage(CtrlCommand::ServerLoad, njson{{"request_id", 105U}}));
         const auto load = co_await client_reply(client, CtrlCommand::ServerLoaded);
         require(load.params->contains("transfer_udp_queue_delay_us"), "Load query lost executor metrics");

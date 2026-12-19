@@ -272,7 +272,7 @@ class FlowMapTest(unittest.TestCase):
         self.assertEqual(nodes["b"]["available"], .18)
         svg = ET.fromstring(result["svg"])
         ns = {"s": "http://www.w3.org/2000/svg"}
-        self.assertEqual(len(svg.findall(".//s:circle[@class='flow-capacity']", ns)), 3)
+        self.assertEqual(len(svg.findall(".//s:circle[@class='flow-capacity']", ns)), 4)
         self.assertIn('flow-node-station warning', result["svg"])
         self.assertIn('18%', result["svg"])
 
@@ -600,9 +600,9 @@ class FlowMapTest(unittest.TestCase):
         self.assertEqual(body.get("stroke"), "none")
         self.assertIsNone(station.find("s:circle[@class='flow-node-halo']", ns))
         arc = station.find("s:circle[@class='flow-capacity']", ns)
-        used, circumference = map(float, arc.get("stroke-dasharray").split())
+        remaining, circumference = map(float, arc.get("stroke-dasharray").split())
         self.assertAlmostEqual(circumference, 2 * 3.141592653589793 * 18, places=3)
-        self.assertAlmostEqual(used / circumference, .36, places=4)
+        self.assertAlmostEqual(remaining / circumference, .64, places=4)
 
     def test_metro_tracks_are_orthogonal_with_every_turn_rounded(self):
         for start, end in (((0, 0), (300, 0)), ((100, 100), (100, 400)), ((50, 60), (400, 350))):

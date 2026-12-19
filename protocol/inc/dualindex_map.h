@@ -67,15 +67,25 @@ class DualIndexMap
         return item == primary_.end() ? nullptr : &item->second;
     }
 
-    /** @brief Remove exactly the entries belonging to this secondary key. */
-    void erase_secondary(const SecondaryKey &secondary)
+    /** @brief Remove one group, notifying the caller before each entry is destroyed. */
+    template <class Function> void erase_secondary(const SecondaryKey &secondary, Function &&on_remove)
     {
         const auto group = groups_.find(secondary);
         if (group == groups_.end())
             return;
         for (auto item : group->second)
+        {
+            // Throwing after a partial erase would leave dangling iterators in the group.
+            static_assert(noexcept(on_remove(item->first, std::as_const(item->second.value))));
+            on_remove(item->first, std::as_const(item->second.value));
             primary_.erase(item);
+        }
         groups_.erase(group);
+    }
+
+    void erase_secondary(const SecondaryKey &secondary)
+    {
+        erase_secondary(secondary, [](const PrimaryKey &, const Value &) noexcept {});
     }
 
     /** @brief Visit primary keys and values in primary-key order without modifying either index. */

@@ -17,6 +17,7 @@ import socket
 import ssl
 import threading
 import time
+import uuid
 from dataclasses import dataclass, field, replace
 
 from history_store import HistoryStore
@@ -144,6 +145,8 @@ class NodeSnapshot:
     service_traffic: dict[str, ServiceTraffic] = field(default_factory=dict)
     service_traffic_updated: float = 0.0
     last_round: int = 0
+    journal_cursor: tuple[int, int] | None = None
+    journal_dropped: int = 0
     connected: bool = False
     last_error: str = ""
     queue_history: list[QueueSample] = field(default_factory=list)
@@ -162,6 +165,8 @@ class Snapshot:
     nodes: dict[str, NodeSnapshot] = field(default_factory=dict)
     topology: TopologySnapshot | None = None
     flow_map: dict = field(default_factory=lambda: FlowCollection().snapshot(False))
+    journal: tuple[dict, ...] = ()
+    journal_version: str = ""
 
 
 class ProxyControlClient:
@@ -264,6 +269,8 @@ class ProxyControlClient:
                 peer=self._snapshot.peer,
                 nodes=nodes,
                 topology=topology,
+                journal=self._snapshot.journal,
+                journal_version=self._snapshot.journal_version,
                 flow_map=self._flows.snapshot(self._snapshot.connected),
             )
         for node in snap.nodes.values():
@@ -539,7 +546,11 @@ class ProxyControlClient:
             }
             retained_requests = self._rounds.keys()
             self._discarded_topology.intersection_update(retained_requests)
-        self._send(sock, CtrlMessage("server.cluster", {"request_id": request_id}))
+            cursors = {
+                name: {"instance": node.journal_cursor[0], "seq": node.journal_cursor[1]}
+                for name, node in self._nodes.items() if node.journal_cursor is not None
+            }
+        self._send(sock, CtrlMessage("server.cluster", {"request_id": request_id, "journal_after": cursors}))
         self._send(sock, CtrlMessage("topology.query", {"request_id": request_id}))
 
     @staticmethod
@@ -551,6 +562,55 @@ class ProxyControlClient:
             raise ValueError(f"{name} is out of range")
         return value
 
+    def _journal_batch(self, node_id: str, report: dict) -> tuple[int, int, int, list[dict]]:
+        """Validate an ascending suffix before modifying the current event window."""
+        if not isinstance(report, dict) or set(report) != {"instance", "next_seq", "dropped", "entries"}:
+            raise ValueError("invalid journal fields")
+        uint64 = 2**64 - 1
+        instance = self._unsigned(report, "instance", uint64)
+        next_seq = self._unsigned(report, "next_seq", uint64)
+        dropped = self._unsigned(report, "dropped", uint64)
+        entries = report["entries"]
+        if (not instance or not next_seq or not isinstance(entries, list)
+                or len(entries) > min(256, next_seq - 1) or dropped != max(0, next_seq - 257)):
+            raise ValueError("invalid journal window")
+        batch = []
+        for seq, event in enumerate(entries, next_seq - len(entries)):
+            if not isinstance(event, dict) or set(event) != {"seq", "time_ms", "uptime_ms", "level", "code", "detail"}:
+                raise ValueError("invalid journal entry")
+            if self._unsigned(event, "seq") != seq or event["level"] not in ("info", "warn", "error"):
+                raise ValueError("invalid event sequence or severity")
+            self._unsigned(event, "time_ms", 8640000000000000)
+            self._unsigned(event, "uptime_ms", uint64)
+            for key, limit in (("code", 48), ("detail", 192)):
+                value = event[key]
+                if not isinstance(value, str) or not value or len(value.encode()) > limit:
+                    raise ValueError(f"invalid event {key}")
+            # Preserve unsigned IDs beyond JavaScript's safe integer range.
+            batch.append({**event, "node_id": node_id, "instance": str(instance), "seq": str(seq)})
+        return instance, next_seq - 1, dropped, batch
+
+    def _merge_journal(self, node: NodeSnapshot, old: NodeSnapshot | None, batch: tuple) -> None:
+        """Called under _lock after round and membership checks. Retain events across restarts."""
+        instance, last, dropped, entries = batch
+        cursor = old.journal_cursor if old else None
+        since = cursor[1] if cursor and cursor[0] == instance else 0
+        # Overlapping in-flight polls may repeat a suffix. An unexplained
+        # gap invalidates this cursor so the next query asks for a full window.
+        if last < since or last - len(entries) > max(since, dropped):
+            return
+        node.journal_cursor = (instance, last)
+        node.journal_dropped = dropped
+        if not entries:
+            return
+        events = {(e["node_id"], e["instance"], e["seq"]): e
+                  for e in (*self._snapshot.journal, *entries)}
+        recent = sorted(events.values(), key=lambda e: (e["time_ms"], int(e["seq"])), reverse=True)
+        window = tuple(recent[:512])
+        if window != self._snapshot.journal:
+            self._snapshot.journal = window
+            self._snapshot.journal_version = uuid.uuid4().hex
+
     def _record_status(self, params: dict) -> None:
         request_id = self._unsigned(params, "request_id")
         node_id = params.get("node_id")
@@ -558,6 +618,13 @@ class ProxyControlClient:
             raise ValueError("server.status.reported.node_id must be a non-empty string")
         uptime_ms = self._unsigned(params, "uptime_ms")
         relays = validate_relays(node_id, params.get("relays"))
+
+        batch = None
+        if "journal" in params:
+            try:
+                batch = self._journal_batch(node_id, params["journal"])
+            except ValueError as error:
+                logging.getLogger(__name__).warning("Discarding Node journal: %s", error)
 
         raw_services = params.get("services")
         if not isinstance(raw_services, list):
@@ -626,13 +693,16 @@ class ProxyControlClient:
             current = self._nodes.get(node_id)
             if current is not None and current.last_round >= round_number:
                 return
-            self._nodes[node_id] = NodeSnapshot(
+            node = NodeSnapshot(
                 node_id=node_id,
                 uptime_ms=uptime_ms,
                 service_traffic=by_service,
                 service_traffic_updated=timestamp,
                 last_round=round_number,
             )
+            if batch is not None:
+                self._merge_journal(node, current, batch)
+            self._nodes[node_id] = node
 
     @staticmethod
     def _nullable_unsigned(params: dict, name: str, maximum: int | None = None) -> int | None:

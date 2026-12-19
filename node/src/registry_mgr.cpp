@@ -1,4 +1,5 @@
 #include "registry_mgr.h"
+#include "node_journal.h"
 #include <cassert>
 
 RegistryMgr::Diagnostic RegistryMgr::describe(Result result)
@@ -22,8 +23,10 @@ RegistryMgr::Diagnostic RegistryMgr::describe(Result result)
     return {"unknown", "unknown"};
 }
 
-RegistryMgr::RegistryMgr(std::size_t max_sessions, std::size_t max_services, std::size_t max_services_per_session)
-    : max_sessions_(max_sessions), max_services_(max_services), max_services_per_session_(max_services_per_session)
+RegistryMgr::RegistryMgr(std::size_t max_sessions, std::size_t max_services, std::size_t max_services_per_session,
+                         NodeJournal *journal)
+    : max_sessions_(max_sessions), max_services_(max_services), max_services_per_session_(max_services_per_session),
+      journal_(journal)
 {
 }
 
@@ -50,7 +53,10 @@ RegistryMgr::SessionId RegistryMgr::add(const ControlSessionPtr &session)
 
 void RegistryMgr::remove(SessionId id) noexcept
 {
-    services_.erase_secondary(id);
+    services_.erase_secondary(id, [this](const auto &name, const ServiceEntry &entry) noexcept {
+        if (journal_)
+            journal_->record(NodeJournal::Level::Info, "service.removed", {name, "/", relay_protocol_name(entry.protocol)});
+    });
     sessions_.erase(id);
 }
 
@@ -66,10 +72,13 @@ RegistryMgr::Result RegistryMgr::register_service(SessionId id, const std::strin
         return Result::RegistryStopped;
 
     // A full registry still accepts an identical registration and reports conflicts by name.
-    const bool full = services_.size() >= max_services_;
+    const auto before = services_.size();
+    const bool full = before >= max_services_;
     const auto *entry = services_.try_emplace(service, id, full ? 0 : max_services_per_session_, protocol);
     if (!entry)
         return full ? Result::GlobalLimitReached : Result::SessionLimitReached;
+    if (journal_ && services_.size() != before)
+        journal_->record(NodeJournal::Level::Info, "service.registered", {service, "/", relay_protocol_name(protocol)});
     return entry->secondary == id && entry->value.protocol == protocol ? Result::Registered : Result::NameConflict;
 }
 

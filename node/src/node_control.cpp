@@ -1,4 +1,5 @@
 #include "node_control.h"
+#include "node_journal.h"
 #include "flow_protocol.h"
 #include "topology.h"
 #include <algorithm>
@@ -7,7 +8,9 @@
 static void validate_server_status(const njson &params, std::string_view location)
 {
     using namespace config;
-    reject_unknown_fields(params, {"request_id", "node_id", "uptime_ms", "services", "relays"}, location);
+    reject_unknown_fields(params, {"request_id", "node_id", "uptime_ms", "services", "relays", "journal"}, location);
+    if (params.contains("journal"))
+        NodeJournal::validate_report(params.at("journal"));
     require_unsigned(params, "request_id", true);
     required_string(params, "node_id", location);
     require_unsigned(params, "uptime_ms");
@@ -117,9 +120,9 @@ static void validate_server_status(const njson &params, std::string_view locatio
 
 NodeControl::NodeControl(RegistryMgr &registry, ClusterMgr &cluster, Topology &topology,
                          const NodeMetrics &metrics, const NodeSessionList &relays, std::string node_id,
-                         const NodeAddress &network_ports)
+                         const NodeAddress &network_ports, NodeJournal &journal)
     : registry_(registry), cluster_(cluster), topology_(topology), metrics_(metrics), relay_sessions_(relays),
-      node_id_(std::move(node_id)), network_ports_(network_ports)
+      node_id_(std::move(node_id)), network_ports_(network_ports), journal_(journal)
 {
 }
 
@@ -232,6 +235,8 @@ void NodeControl::register_service(SessionId id, const ControlSessionPtr &sessio
     if (result != RegistryMgr::Result::Registered)
     {
         const auto [code, reason] = RegistryMgr::describe(result);
+        journal_.record(NodeJournal::Level::Warn, "service.rejected",
+                        {reason, " · ", service, "/", relay_protocol_name(protocol)});
         PROXY_ERROR_PRINT("Service rejected service=%s/%s session_id=%llu reason=%.*s", service.c_str(),
                           relay_protocol_name(protocol).data(), static_cast<unsigned long long>(id),
                           static_cast<int>(reason.size()), reason.data());
@@ -267,8 +272,14 @@ void NodeControl::locate_service(SessionId id, const ControlSessionPtr &session,
 void NodeControl::report_cluster_status(SessionId id, const ControlSessionPtr &session, const njson &params)
 {
     const auto request_id = config::require_unsigned(params, "request_id", true);
-    session->send(server_status_message(request_id));
-    broadcast_client_query(id, CtrlMessage{CtrlCommand::ServerStatusQuery, njson{{"request_id", request_id}}});
+    njson query{{"request_id", request_id}};
+    if (const auto it = params.find("journal_after"); it != params.end())
+    {
+        NodeJournal::validate_query(*it);
+        query["journal_after"] = *it;
+    }
+    session->send(server_status_message(request_id, query));
+    broadcast_client_query(id, CtrlMessage{CtrlCommand::ServerStatusQuery, std::move(query)});
 }
 
 void NodeControl::handle_cluster_lookup(const njson &params)
@@ -302,7 +313,7 @@ void NodeControl::handle_cluster_status_query(const njson &params)
     const auto &requester = params.at("source").get_ref<const std::string &>();
     static_cast<void>(config::require_unsigned(params, "session_id", true));
     const auto request_id = config::require_unsigned(params, "request_id", true);
-    auto report = server_status_message(request_id);
+    auto report = server_status_message(request_id, params);
     report.command = std::string(ctrl_command_name(CtrlCommand::ServerStatusReport));
     attach_cluster_reply_route(report, params);
     cluster_.send(requester, std::move(report));
@@ -387,9 +398,11 @@ std::optional<CtrlMessage> NodeControl::service_location(const njson &params)
     return CtrlMessage{CtrlCommand::ServiceLocated, std::move(reply)};
 }
 
-CtrlMessage NodeControl::server_status_message(std::uint64_t request_id)
+CtrlMessage NodeControl::server_status_message(std::uint64_t request_id, const njson &query)
 {
     njson params{{"request_id", request_id}, {"node_id", node_id_}, {"uptime_ms", metrics_.uptime().count()}};
+    if (const auto it = query.find("journal_after"); it != query.end())
+        params["journal"] = journal_.report(*it, node_id_);
     params["services"] = registry_.traffic_report();
     params["relays"] = njson::array();
     for (const auto &relay : relay_sessions_)

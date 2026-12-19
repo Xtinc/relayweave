@@ -2,6 +2,7 @@
 #define RELAYWEAVE_TOPOLOGY_H
 
 #include "cluster_mgr.h"
+#include "node_journal.h"
 #include "async_event.h"
 #include "probe_set.h"
 #include <chrono>
@@ -29,9 +30,10 @@ class Topology
      * @param master True when this Node aggregates member reports as cluster master.
      * @param cluster_mgr Node-owned cluster manager borrowed for membership and report exchange.
      * @param metrics Node-owned metrics provider borrowed for control-side snapshots.
+     * @param journal Optional control-side sink for membership and health transitions.
      */
     Topology(asio::io_context &io_context, std::string node_id, bool master, ClusterMgr &cluster_mgr,
-             const NodeMetrics &metrics);
+             const NodeMetrics &metrics, NodeJournal *journal = nullptr);
 
     /** @brief Start the reporting task once during bootstrap or on control_io. */
     void start();
@@ -125,6 +127,8 @@ class Topology
 
     asio::awaitable<void> run();
     void publish_report();
+    void record_health(double available, const std::array<std::uint32_t, 3> &queues,
+                       const std::vector<ProbeSet::Metric> &samples);
     void rebuild_snapshot();
     void wake() noexcept;
 
@@ -136,6 +140,10 @@ class Topology
     bool master_;
     ClusterMgr &cluster_mgr_;
     const NodeMetrics &metrics_;
+    NodeJournal *journal_;
+    NodeJournal::Level bandwidth_level_ = NodeJournal::Level::Info;
+    std::array<NodeJournal::Level, 3> queue_levels_{};
+    std::map<std::string, NodeJournal::Level> link_levels_;
     asio::steady_timer wake_timer_;
     AsyncEvent finished_;
     std::exception_ptr drain_error_;

@@ -531,6 +531,7 @@ asio::awaitable<void> ClusterMgr::slave_loop()
                 if (joined.type() == CtrlCommand::ClusterJoined)
                 {
                     joined_ = true;
+                    server_.journal_.record(NodeJournal::Level::Info, "cluster.connected", {"Joined master"});
                     PROXY_INFO_PRINT("Cluster [+] node=%s peer=%s:%u", config_.node_id.c_str(), config_.address.c_str(),
                                      static_cast<unsigned int>(config_.control_port));
                     while (running_)
@@ -560,6 +561,9 @@ asio::awaitable<void> ClusterMgr::slave_loop()
                     }
                     else
                     {
+                        if (!joined_)
+                            server_.journal_.record(NodeJournal::Level::Warn, "cluster.retry",
+                                                    {"Master connection failed, retry in 5 s"});
                         PROXY_ERROR_PRINT("Cluster failed node=%s peer=%s:%u reason=%s retry=5000ms",
                                           config_.node_id.c_str(), config_.address.c_str(),
                                           static_cast<unsigned int>(config_.control_port), exception.what());

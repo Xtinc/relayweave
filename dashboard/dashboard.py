@@ -112,6 +112,7 @@ def api_snapshot():
     nodes = [_node_snapshot(node, now) for node in snap.nodes.values()]
     nodes.sort(key=lambda node: node["node_id"])
     connected_nodes, total_nodes = _cluster_counts(snap)
+    send_events = request.args.get("include_events") != "0" and request.args.get("journal_version") != snap.journal_version
     response = jsonify(
         {
             "now": now,
@@ -120,6 +121,8 @@ def api_snapshot():
             "connected_nodes": connected_nodes,
             "total_nodes": total_nodes,
             "nodes": nodes,
+            "journal_version": snap.journal_version,
+            "events": snap.journal if send_events else None,
             "entry_connected": snap.connected,
             "entry_connecting": snap.connecting,
             "entry_node_id": snap.entry_node_id,
@@ -186,6 +189,7 @@ def _node_snapshot(snap, now: float) -> dict:
         "connected": snap.connected,
         "connecting": False,
         "last_error": snap.last_error,
+        "journal_dropped": snap.journal_dropped if snap.journal_cursor is not None else None,
         "uptime_s": None if snap.uptime_ms is None else snap.uptime_ms / 1000.0,
         "report_age_s": report_age,
         "service_traffic": service_traffic,
