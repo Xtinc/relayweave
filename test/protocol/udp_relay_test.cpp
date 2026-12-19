@@ -1,3 +1,4 @@
+#include "udp_channel.h"
 #include "xfr_channel.h"
 
 #include <algorithm>
@@ -87,6 +88,86 @@ struct Sockets
     }
 };
 
+void fragment_wire_budget()
+{
+    asio::io_context io(1);
+    const udp::endpoint endpoint(asio::ip::address_v4::loopback(), 0);
+    udp::socket sender(io, endpoint);
+    udp::socket receiver(io, endpoint);
+    sender.connect(receiver.local_endpoint());
+    receiver.connect(sender.local_endpoint());
+    const auto session = DatagramHeader::encode(42);
+    UdpChannel channel;
+    channel.configure(session, LnkFrameHeader::maximum_payload);
+    channel.activate(sender, {UdpLimits::budget(1300, true), UdpLimits::largest}, false);
+    BytesBuf data(4000, 0x7a);
+    auto task = asio::co_spawn(io, channel.send(sender, data), asio::use_future);
+    io.run();
+    task.get();
+    receiver.non_blocking(true);
+    std::array<std::uint8_t, 2048> wire;
+    std::size_t offset = 0;
+    for (unsigned i = 0; i < 5; ++i)
+    {
+        const auto size = receiver.receive(asio::buffer(wire));
+        require(size + 28 + LnkFrameHeader::length <= 1300, "Fragment exceeded transit PMTU");
+        require(std::equal(session.begin(), session.end(), wire.begin()), "Session envelope changed");
+        const auto expected = i == 0 ? UdpChannel::encode(0, 1, 1224) : UdpChannel::encode(1, offset, 4000);
+        require(std::equal(expected.begin(), expected.end(), wire.begin() + session.size()),
+                "Invalid UDP probe or fragment header");
+        if (i != 0)
+        {
+            offset += size - session.size() - UdpLimits::header;
+        }
+    }
+    require(offset == data.size(), "UDP fragments did not cover original datagram");
+}
+
+void background_access_update()
+{
+    asio::io_context io(1);
+    const udp::endpoint endpoint(asio::ip::address_v4::loopback(), 0);
+    udp::socket sender(io, endpoint);
+    udp::socket receiver(io, endpoint);
+    sender.connect(receiver.local_endpoint());
+    receiver.connect(sender.local_endpoint());
+    receiver.non_blocking(true);
+    BytesBuf payload(1100, 0x31);
+    std::array<std::uint8_t, 1500> wire;
+    for (const auto measured : {0, 1000})
+    {
+        auto result = std::make_shared<std::atomic_uint16_t>(pmtu::Estimate::probing);
+        UdpChannel channel;
+        channel.configure(DatagramHeader::encode(9), DatagramHeader::maximum_user_payload);
+        auto params = njson::object();
+        channel.offer(params, {pmtu::fallback, result});
+        // The Producer must select the reverse direction even if the forward path is smaller.
+        const auto negotiated = UdpLimits::read(params).intersect({800, UdpLimits::largest});
+        channel.activate(sender, negotiated, true);
+        auto send = [&] {
+            io.restart();
+            auto task = asio::co_spawn(io, channel.send(sender, payload), asio::use_future);
+            io.run();
+            require(task.get(), "UDP payload was dropped");
+        };
+        send();
+        require(receiver.receive(asio::buffer(wire)) + 28 == 1200, "Incorrect initial reverse budget");
+        require(receiver.receive(asio::buffer(wire)) == 1116, "Initial data was held for ICMP");
+
+        result->store(measured);
+        send();
+        require(result.use_count() == 1, "Completed PMTU result retained by the channel");
+        if (!measured)
+        {
+            require(receiver.receive(asio::buffer(wire)) == 1116, "Failed PMTU search changed the budget");
+            continue;
+        }
+        require(receiver.receive(asio::buffer(wire)) + 28 == 1000, "Updated probe ignored access MTU");
+        require(receiver.receive(asio::buffer(wire)) + 28 == 1000, "Updated data ignored access MTU");
+        require(receiver.receive(asio::buffer(wire)) == 160, "Updated data lost its last fragment");
+    }
+}
+
 void payload_boundaries()
 {
     Sockets sockets;
@@ -155,6 +236,8 @@ int main()
 {
     try
     {
+        background_access_update();
+        fragment_wire_budget();
         payload_boundaries();
         invalid_packets_do_not_stop_relay();
         io_failure_drains_other_direction();

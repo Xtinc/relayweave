@@ -1,6 +1,7 @@
 #ifndef RELAYWEAVE_NODE_COMMON_H
 #define RELAYWEAVE_NODE_COMMON_H
 
+#include "udp_limits.h"
 #include "async_event.h"
 #include "tls_channel.h"
 #include "xfr_channel.h"
@@ -59,6 +60,7 @@ struct PeerEvent
     std::string source;
     std::string stage;
     std::string reason;
+    UdpLimits limits;
 };
 
 /** @brief Set service byte rates and burst sizes; a zero rate disables that direction's limit. */
@@ -98,7 +100,7 @@ struct AttachPair
 };
 
 /** @brief Installed relay credentials: absent, one multi-node role, or both local roles. */
-using AttachResult = std::variant<std::monostate, AttachInfo, AttachPair>;
+using AttachResult = std::variant<std::monostate, AttachInfo, AttachPair, UdpLimits>;
 
 /**
  * @brief Share service byte counters, sampled rates, and active accessor counts.
@@ -191,6 +193,10 @@ class RelayTransport
                                                       FlowProtocol &protocol, std::uint64_t epoch,
                                                       std::uint64_t flow_id, SRVTrafficPtr traffic,
                                                       std::string accessor) = 0;
+
+    /** @brief Snapshot the UDP capabilities of authenticated attachments on the transport executor.
+     * @param uuid Prepared relay identity. @return Directional payload limits or legacy mode. */
+    virtual UdpLimits udp_limits(std::uint64_t uuid) const { return {}; }
 
     virtual void activate_local_pair(std::uint64_t uuid) = 0;
     virtual void activate_remote_pair(std::uint64_t uuid) = 0;

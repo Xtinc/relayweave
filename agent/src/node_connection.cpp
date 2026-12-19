@@ -1,3 +1,4 @@
+#include "path_mtu.h"
 #include "node_connection.h"
 #include "relay_agent.h"
 #include "xfr_channel.h"
@@ -42,6 +43,7 @@ asio::awaitable<void> NodeConnection::run(AgentControl &control)
     try
     {
         auto &operations = *operations_;
+        auto ceiling = pmtu::maximum;
         auto reconnect_delay = config_.reconnect_initial_delay;
         while (running_)
         {
@@ -60,8 +62,8 @@ asio::awaitable<void> NodeConnection::run(AgentControl &control)
                     throw asio::system_error(asio::error::operation_aborted);
                 }
                 stage = "connect control endpoint";
-                const auto endpoint = co_await asio::async_connect(
-                    operations.socket, endpoints, asio::cancel_after(config_.connect_timeout, asio::use_awaitable));
+                const auto endpoint = co_await pmtu::connect(
+                    operations.socket, endpoints, config_.connect_timeout, ceiling);
                 if (!running_)
                 {
                     throw asio::system_error(asio::error::operation_aborted);
@@ -72,8 +74,7 @@ asio::awaitable<void> NodeConnection::run(AgentControl &control)
                 channel = std::make_shared<TLSChannel>(std::move(operations.socket), ssl_context_, TLSChannelRole::C,
                                                        config_.channel);
                 channel_ = channel;
-                co_await channel->start(config_.host, config_.server_name);
-
+                co_await pmtu::start_control(*channel, ceiling, config_.host, config_.server_name);
                 stage = "identify server node";
                 channel->send(CtrlMessage{CtrlCommand::ServerIdentify, njson::object()});
                 auto identified = co_await channel->async_receive(config_.channel.handshake_timeout);

@@ -2212,6 +2212,7 @@
           <h2><svg class="icon" aria-hidden="true"><use href="#icon-grid"/></svg>Link quality</h2>
           <select id="matrix-metric" class="svc-select" aria-label="Link metric">
             <option value="rtt_ms">RTT</option><option value="jitter_ms">Jitter</option>
+            <option value="mtu">PMTU</option>
             <option value="loss_rate">Loss</option><option value="quality_score">Quality score</option>
           </select>
         </div>
@@ -3092,6 +3093,7 @@ const pct = (value) => value == null ? "—" : `${(value * 100).toFixed(1)}%`;
 function linkValue(link, metric, lastKnown = false) {
   const value = link[metric];
   if ((link.stale && !lastKnown) || value == null) return "—";
+  if (metric === "mtu") return `${value} B`;
   if (metric === "loss_rate") return pct(value);
   return metric === "quality_score" ? value.toFixed(1) : ms(value);
 }
@@ -3099,6 +3101,7 @@ function linkMetrics(link, lastKnown = false) {
   const lossTone = link.stale ? "" : link.loss_rate >= 0.1 ? "critical" : link.loss_rate >= 0.01 ? "warning" : "";
   return [
     ["RTT", linkValue(link, "rtt_ms", lastKnown)],
+    ["PMTU", linkValue(link, "mtu", lastKnown)],
     ["Jitter", linkValue(link, "jitter_ms", lastKnown)],
     ["Loss", linkValue(link, "loss_rate", lastKnown), lossTone],
     ["Quality score", linkValue(link, "quality_score", lastKnown)],

@@ -60,6 +60,15 @@ ProbeSet::Metric parse_link(const njson &entry, std::string_view location)
         constexpr auto maximum = static_cast<std::uint64_t>(Milliseconds::max().count() - 1);
         assessment.last_success_age = Milliseconds(std::min(config::require_unsigned(entry, "age_ms"), maximum));
     }
+    if (entry.contains("mtu") && !entry.at("mtu").is_null())
+    {
+        const auto mtu = config::require_unsigned(entry, "mtu");
+        if (mtu < pmtu::minimum || mtu > pmtu::maximum)
+        {
+            throw std::invalid_argument("invalid link MTU");
+        }
+        link.mtu = static_cast<std::uint16_t>(mtu);
+    }
     assessment.quality = parse_quality(entry.at("quality"));
     return link;
 }
@@ -89,6 +98,7 @@ njson link_json(const ProbeSet::Metric &link, std::uint64_t elapsed_ms = 0)
             {"received", assessment.total_received},
             {"completed", assessment.total_completed},
             {"age_ms", std::move(age)},
+            {"mtu", link.mtu ? njson(link.mtu) : njson(nullptr)},
             {"quality", quality_json(assessment.quality)}};
 }
 } // namespace

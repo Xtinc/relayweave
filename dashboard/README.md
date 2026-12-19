@@ -327,6 +327,9 @@ footer row. Diagnostic fields and business identifiers expand in the inspector;
 the default page has concise labels and no persistent instruction paragraphs.
 
 ICMP measurements are available through Node and route details in the inspector.
+Select **PMTU** in the Link quality matrix to see the IPv4 path MTU for each
+directed Node link in bytes. A dash indicates a missing, expired or unknown
+`mtu` value. This includes snapshots from earlier versions.
 The map draws business routes without ICMP curves, measurement labels or a layer
 toggle. Display warnings use RTT at least 200 ms, jitter at least 50 ms or loss at least 1%; loss
 at least 10% or an unusable measured link is critical. These are display thresholds,

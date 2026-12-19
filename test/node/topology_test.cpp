@@ -31,6 +31,7 @@ njson link(std::string destination, double rtt, double jitter, double loss)
                  {"received", std::uint64_t{19}},
                  {"completed", std::uint64_t{20}},
                  {"age_ms", std::uint64_t{100}},
+                 {"mtu", 1300u},
                  {"quality", quality_json(LinkQuality::Summary{rtt, 0.8, true})}};
 }
 
@@ -130,6 +131,7 @@ int main()
         require(snapshot.has_value(), "Topology snapshot was missing");
         const auto &params = config::message_params(*snapshot);
         Topology::validate_snapshot(params, "topology.snapshot");
+        require(params.at("links").at(0).at("mtu") == 1300, "Topology dropped the link PMTU");
         require(params.at("request_id") == 55 && params.at("epoch") == 101,
                 "Topology snapshot identity is incorrect");
         require(params.at("nodes").size() == 2 && params.at("links").size() == 2,

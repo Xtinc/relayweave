@@ -181,7 +181,7 @@ std::vector<ProbeSet::Metric> ProbeSet::metrics() const
         if (const auto metric = icmp_->metric(address, now))
         {
             for (const auto &id : ids)
-                result.push_back({id, metric->transmitted, metric->assessment});
+                result.push_back({id, metric->transmitted, metric->assessment, metric->mtu});
         }
     }
     return result;

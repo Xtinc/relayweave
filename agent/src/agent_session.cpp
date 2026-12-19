@@ -1,3 +1,4 @@
+#include "path_mtu.h"
 #include "agent_session.h"
 #include "forwarder.h"
 #include "xfr_channel.h"
@@ -18,9 +19,8 @@ void AgentSession::install_endpoint(const njson &p)
     const auto flow = config::optional_unsigned(p, "flow_id", true);
     if (auto *udp = std::get_if<DatagramData>(&data))
     {
-        udp->session_header = DatagramHeader::encode(config::require_unsigned(p, "session_id", true));
-        if (flow)
-            udp->maximum_payload = LnkFrameHeader::maximum_payload;
+        const auto header = DatagramHeader::encode(config::require_unsigned(p, "session_id", true));
+        udp->channel.configure(header, flow ? LnkFrameHeader::maximum_payload : DatagramHeader::maximum_user_payload);
     }
     endpoint = std::move(parsed);
 }
@@ -115,6 +115,10 @@ void AgentSession::handle(CtrlCommand command, const njson &p)
     }
     else if (command == CtrlCommand::RelayReady && !tunnel_ready())
     {
+        if (auto *udp = std::get_if<DatagramData>(&data))
+        {
+            udp->channel.activate(udp->transfer, UdpLimits::read(p), producer());
+        }
         phase = Phase::TunnelReady;
         changed.cancel();
     }
@@ -217,7 +221,7 @@ asio::awaitable<void> AgentSession::run(std::vector<std::string> configured_path
             auto &sockets = std::get<DatagramData>(data);
             if (producer())
             {
-                co_await relay_udp_connected(*sockets.target, sockets.transfer, sockets.session_header);
+                co_await relay_udp_connected(*sockets.target, sockets.transfer, sockets.channel);
             }
             else
             {
@@ -276,6 +280,12 @@ asio::awaitable<void> AgentSession::attach()
         throw asio::system_error(asio::error::operation_aborted);
     }
 
+    const auto control = selection.server.channel.lock();
+    if (!control)
+    {
+        throw std::runtime_error("primary control unavailable for attachment");
+    }
+    const auto probes = control->executor();
     const auto &host = endpoint->address;
     const auto port = endpoint->port;
     const auto uuid = endpoint->uuid;
@@ -285,7 +295,6 @@ asio::awaitable<void> AgentSession::attach()
 
     if (service.protocol == RelayProtocol::Udp)
     {
-        frame = WireMessage::pack(RelayAttach::to_msg(attachment));
         auto &sockets = std::get<DatagramData>(data);
         if (target)
         {
@@ -311,6 +320,14 @@ asio::awaitable<void> AgentSession::attach()
         const auto address = endpoints.begin()->endpoint();
         sockets.transfer.open(address.protocol());
         sockets.transfer.connect(address);
+        auto message = RelayAttach::to_msg(attachment);
+        if (address.address().is_v4())
+        {
+            const auto path = co_await asio::co_spawn(probes, pmtu::estimate(address.address().to_v4()),
+                                                      asio::use_awaitable);
+            sockets.channel.offer(*message.params, path);
+        }
+        frame = WireMessage::pack(std::move(message));
     }
     else
     {
@@ -323,8 +340,8 @@ asio::awaitable<void> AgentSession::attach()
         auto endpoints = co_await sockets.resolver.async_resolve(
             asio::ip::tcp::v4(), host, std::to_string(port),
             asio::cancel_after(remaining(options.connect_timeout), asio::use_awaitable));
-        co_await asio::async_connect(sockets.transfer, endpoints,
-                                     asio::cancel_after(remaining(options.connect_timeout), asio::use_awaitable));
+        co_await pmtu::connect(sockets.transfer, endpoints, remaining(options.connect_timeout),
+                               pmtu::maximum, probes);
         attachment.connection_id.emplace();
         co_await asio::async_read(sockets.transfer, asio::buffer(*attachment.connection_id),
                                   asio::cancel_at(deadline, asio::use_awaitable));

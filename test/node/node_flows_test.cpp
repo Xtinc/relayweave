@@ -269,6 +269,35 @@ static void verify_flow_transactions()
         require_flow(test_access::NodeLinkMgr_paths_(manager).empty() && take().empty(),
                      "late acknowledgement revived a released transaction");
     }
+    // Only a node's first authenticated reply contributes to each direction.
+    {
+        auto path = test_access::NodeLinkMgr_create_path(manager, std::vector<std::string>{names[0], names[1], names[2]},
+                                                        RelayProtocol::Udp, 0);
+        path->phase = decltype(path->phase)::Preparing;
+        const auto reply = [&](std::size_t index, UdpLimits limits) {
+            auto values = path->params.identity_params();
+            values["source"] = names[index];
+            limits.write(values);
+            manager.handle(CtrlCommand::FlowPrepared, CtrlMessage(CtrlCommand::FlowPrepared, std::move(values)));
+        };
+        reply(0, {UdpLimits::budget(1300, true), UdpLimits::largest});
+        reply(0, {500, 500});
+        reply(1, {UdpLimits::budget(1500, true), UdpLimits::budget(1400, true)});
+        require_flow(path->result.limits.forward == 1224 && path->result.limits.reverse == 1324,
+                     "Directed NodeLink budgets or duplicate acknowledgement handling changed");
+        reply(2, {});
+        require_flow(path->result.limits.forward == 1124 && path->result.limits.reverse == 1124,
+                     "Missing NodeLink measurement skipped the conservative transit budget");
+        take();
+        test_access::NodeLinkMgr_close_path(manager, path, "close", "test complete");
+        take();
+        for (const auto &name : path->params.path)
+        {
+            auto values = path->params.identity_params();
+            values["source"] = name;
+            manager.handle(CtrlCommand::FlowClosed, CtrlMessage(CtrlCommand::FlowClosed, std::move(values)));
+        }
+    }
     // Local invalidation must wake observers before remote close acknowledgements arrive.
     auto timed = test_access::NodeLinkMgr_create_path(manager, std::vector<std::string>{names[0], names[1]}, RelayProtocol::Tcp, 0);
     auto absent = asio::co_spawn(control, manager.wait_flow_closed(timed->params.epoch, timed->params.id), asio::use_future);

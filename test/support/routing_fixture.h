@@ -42,7 +42,10 @@ inline void set_measurements(AgentRouting &routing, asio::io_context &io, std::s
         const asio::ip::address_v4 destination(address++);
         resolved[destination] = {entry.node};
         addresses.emplace(entry.node, destination);
-        auto &session = sessions.try_emplace(destination, io).first->second;
+        auto &session = sessions.try_emplace(destination).first->second;
+        // Keep synthetic samples out of the periodic scheduler on a live Agent.
+        session.sampling = true;
+        session.next_mtu = ICMP::Clock::time_point::max();
         auto &quality = session.state.quality;
         quality = LinkQuality{};
         quality.record(true, entry.access_cost, sampled - LinkQuality::half_life);

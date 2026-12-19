@@ -1,3 +1,4 @@
+#include "udp_channel.h"
 #include "xfr_channel.h"
 #include "asio/experimental/parallel_group.hpp"
 #include <algorithm>
@@ -275,7 +276,7 @@ asio::awaitable<void> relay_tls(tcp::socket &left, tls_stream &right)
 }
 
 static asio::awaitable<void> send_udp_payloads(udp::socket &local_socket, udp::socket &transfer_socket,
-                                               DatagramHeader::Buffer session_header)
+                                               UdpChannel &channel)
 {
     std::array<std::uint8_t, DatagramHeader::maximum_user_payload + 1> payload;
     for (;;)
@@ -290,57 +291,19 @@ static asio::awaitable<void> send_udp_payloads(udp::socket &local_socket, udp::s
             throw asio::system_error(er, "receive target datagram");
         }
 
-        if (nr > DatagramHeader::maximum_user_payload)
-        {
-            continue;
-        }
-
-        const std::array buffers{asio::buffer(session_header), asio::buffer(payload.data(), nr)};
-        auto [wr, nw] = co_await transfer_socket.async_send(buffers, use_nothrow_awaitable);
-        if (wr)
-        {
-            throw asio::system_error(wr, "send relay datagram");
-        }
-        if (nw != session_header.size() + nr)
-        {
-            throw std::runtime_error("truncated relay datagram");
-        }
+        co_await channel.send(transfer_socket, std::span(payload).first(nr));
     }
 }
 
 static asio::awaitable<void> receive_udp_payloads(udp::socket &transfer_socket, udp::socket &local_socket,
-                                                  DatagramHeader::Buffer session_header)
+                                                  UdpChannel &channel)
 {
-    std::array<std::uint8_t, DatagramHeader::maximum_wire_payload + 1> datagram;
+    std::array<std::uint8_t, DatagramHeader::maximum_user_payload> datagram;
     for (;;)
     {
-        auto [er, nr] = co_await transfer_socket.async_receive(asio::buffer(datagram), use_nothrow_awaitable);
-        if (er)
-        {
-            if (er == asio::error::message_size)
-            {
-                continue;
-            }
-            throw asio::system_error(er, "receive relay datagram");
-        }
-
-        if (nr < DatagramHeader::length || nr > DatagramHeader::maximum_wire_payload)
-        {
-            continue;
-        }
-
-        if (!std::equal(session_header.begin(), session_header.end(), datagram.begin()))
-        {
-            continue;
-        }
-
-        auto [ew, nw] = co_await local_socket.async_send(
-            asio::buffer(datagram.data() + DatagramHeader::length, nr - DatagramHeader::length), use_nothrow_awaitable);
-        if (ew)
-        {
-            throw asio::system_error(ew, "send target datagram");
-        }
-        if (nw != nr - DatagramHeader::length)
+        const auto size = co_await channel.receive(transfer_socket, datagram);
+        const auto sent = co_await local_socket.async_send(asio::buffer(datagram.data(), size), asio::use_awaitable);
+        if (sent != size)
         {
             throw std::runtime_error("truncated target datagram");
         }
@@ -348,10 +311,18 @@ static asio::awaitable<void> receive_udp_payloads(udp::socket &transfer_socket, 
 }
 
 asio::awaitable<void> relay_udp_connected(udp::socket &local_socket, udp::socket &transfer_socket,
+                                          UdpChannel &channel)
+{
+    return await_transfers(send_udp_payloads(local_socket, transfer_socket, channel),
+                           receive_udp_payloads(transfer_socket, local_socket, channel));
+}
+
+asio::awaitable<void> relay_udp_connected(udp::socket &local_socket, udp::socket &transfer_socket,
                                           DatagramHeader::Buffer session_header)
 {
-    return await_transfers(send_udp_payloads(local_socket, transfer_socket, session_header),
-                           receive_udp_payloads(transfer_socket, local_socket, session_header));
+    UdpChannel channel;
+    channel.configure(session_header, DatagramHeader::maximum_user_payload);
+    co_await relay_udp_connected(local_socket, transfer_socket, channel);
 }
 
 asio::awaitable<void> await_transfers(asio::awaitable<void> outgoing, asio::awaitable<void> incoming,

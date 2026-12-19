@@ -668,6 +668,11 @@ class ClusterPollingTest(unittest.TestCase):
                 client._poll_once(sock)
                 params = _topology(_request_id(sock.outgoing)).params
                 first, second = params["links"]
+                for invalid in (575, 1501):
+                    first["mtu"] = invalid
+                    with self.assertRaises(ValueError):
+                        client._record_topology_snapshot(params)
+                first["mtu"] = 1300
                 for field in ("rtt_ms", "jitter_ms"):
                     first[field] = None
                     with self.assertRaisesRegex(ValueError, "rtt_ms and jitter_ms"):
@@ -678,6 +683,7 @@ class ClusterPollingTest(unittest.TestCase):
                 client._record_topology_snapshot(params)
                 topology = client.snapshot(None, None).topology
                 rendered = dashboard_module._topology_snapshot(topology, time.monotonic(), True)
+                self.assertEqual([link["mtu"] for link in rendered["links"]], [1300, None])
                 self.assertEqual([(link["rtt_ms"], link["jitter_ms"]) for link in rendered["links"]],
                                  [(0.0, 0.0), (None, None)])
             finally:

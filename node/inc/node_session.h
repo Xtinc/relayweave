@@ -62,9 +62,9 @@ class SessionTransfer : public std::enable_shared_from_this<SessionTransfer>
     asio::awaitable<AttachResult> installed();
     /**
      * @brief Await completed attachment, accounting preparation and any remote Flow binding on control_io.
-     * @return Completes when preparation succeeds; throws on data failure, setup timeout or cancellation.
+     * @return Directional UDP limits or zeroes for streams and legacy peers. Throws on failure, timeout or cancellation.
      */
-    asio::awaitable<void> prepared();
+    asio::awaitable<UdpLimits> prepared();
     /**
      * @brief Permit activation and await its confirmation on control_io before announcing relay.ready.
      * @return Completes when the endpoint is active; throws on data failure, setup timeout or cancellation.
@@ -112,7 +112,7 @@ class SessionTransfer : public std::enable_shared_from_this<SessionTransfer>
     };
     asio::awaitable<void> run();
     /** @brief Send any continuation only when awaited, then receive the expected event or failure on control_io. */
-    asio::awaitable<void> wait(Event expected);
+    asio::awaitable<AttachResult> wait(Event expected);
     /** @brief Publish each event at most once from the transfer executor to control_io. */
     void publish(Event event, AttachResult attachment = {});
     bool remote() const noexcept
@@ -251,6 +251,7 @@ class NodeSession
     std::uint64_t request_id_;
     std::chrono::steady_clock::time_point deadline_;
     SRVTrafficPtr traffic_;
+    UdpLimits udp_limits_;
     std::shared_ptr<SessionTransfer> transfer_;
     Progress progress_ = Progress::Opening;
     std::string stage_ = "open_flow";
@@ -387,6 +388,7 @@ class MultiSession final : public NodeSession
     std::string peer_;
     asio::steady_timer changed_;
     bool ingress_;
+    UdpLimits peer_limits_;
     bool peer_prepared_ = false;
     bool peer_finished_ = false;
     bool from_peer_ = false;

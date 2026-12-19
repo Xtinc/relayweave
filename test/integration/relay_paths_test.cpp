@@ -23,6 +23,9 @@ TEST_MEMBER(RelayAgent, transfer_executor_)
 TEST_MEMBER(RelayAgent, forwarder_)
 TEST_MEMBER(AgentControl, service_locations_)
 TEST_MEMBER(RelayAgent, connection_)
+TEST_MEMBER(ProbeSet, refreshing_)
+TEST_MEMBER(ProbeSet, revision_)
+TEST_MEMBER(ProbeSet, applied_revision_)
 TEST_MEMBER(AgentRouting, path_cache_)
 TEST_MEMBER(AgentRouting, snapshot_)
 TEST_MEMBER(RelayNode, config_)
@@ -55,9 +58,14 @@ struct RelayAgentTestAccess
         {
             const auto &locations = test_access::AgentControl_service_locations_(control(agent));
             const auto destination = locations.find(service);
-            if (routing(agent).epoch() == epoch && destination != locations.end() && destination->second.node == path.back())
+            auto &route = routing(agent);
+            const auto &probes = test_access::AgentRouting_probes_(route);
+            // A pending DNS/ICMP rebuild replaces the fixture's address map when it resumes.
+            const bool settled = !test_access::ProbeSet_refreshing_(probes) &&
+                test_access::ProbeSet_applied_revision_(probes) == test_access::ProbeSet_revision_(probes) &&
+                !route.request_pending(AgentRouting::Clock::now());
+            if (settled && route.epoch() == epoch && destination != locations.end() && destination->second.node == path.back())
             {
-                auto &route = routing(agent);
                 auto &snapshot = test_access::AgentRouting_snapshot_(route);
                 const auto now = AgentRouting::Clock::now();
                 snapshot.created = now;
@@ -114,9 +122,14 @@ struct RelayAgentTestAccess
         for (unsigned i = 0; i < 10; ++i)
         {
             const auto selected = co_await agent.select_relay(service, "master", deadline);
-            if (selected.server.node != "a" || selected.server.channel.lock() != primary.route().channel.lock() ||
-                selected.path != std::vector<std::string>{"a", "b", "master"})
+            if (selected.server.channel.lock() != primary.route().channel.lock())
+            {
                 throw std::runtime_error("Routed selections did not retain the sole primary control");
+            }
+            if (selected.server.node != "a" || selected.path != std::vector<std::string>{"a", "b", "master"})
+            {
+                throw std::runtime_error("Synthetic routing path changed during selection: " + selected.server.node);
+            }
         }
         bool timed_out = false;
         try { co_await agent.select_relay(service, "master", std::chrono::steady_clock::now()); }

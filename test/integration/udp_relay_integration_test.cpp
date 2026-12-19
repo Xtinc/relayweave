@@ -236,8 +236,13 @@ int main()
         settings.control.port = control_port;
         settings.tcp.address = "127.0.0.1";
         settings.tcp.port = tcp_data_port;
+#if defined(__linux__)
+        settings.datagram.address = "127.0.0.3";
+#else
         settings.datagram.address = "127.0.0.1";
-        settings.cluster.network_ports = test_node_address({{"default", "127.0.0.2"}, {"lo:host-a", "127.0.0.1"}});
+#endif
+        const auto relay_address = settings.datagram.address;
+        settings.cluster.network_ports = test_node_address({{"default", "127.0.0.2"}, {"lo:host-a", relay_address}});
         settings.datagram.port = udp_data_port;
         settings.tcp.max_relays = 8;
         settings.datagram.max_relays = 8;
@@ -299,8 +304,8 @@ int main()
         const BytesBuf maximum_payload(DatagramHeader::maximum_user_payload, 0x5a);
         expect_round_trip(probe, maximum_payload);
         expect_round_trip(self_probe, maximum_payload);
-        asio::co_spawn(consumer_transfer_io, test_agent::check_network(*consumer, "127.0.0.1"), asio::use_future).get();
-        asio::co_spawn(producer_transfer_io, test_agent::check_network(*producer, "127.0.0.1"), asio::use_future).get();
+        asio::co_spawn(consumer_transfer_io, test_agent::check_network(*consumer, relay_address), asio::use_future).get();
+        asio::co_spawn(producer_transfer_io, test_agent::check_network(*producer, relay_address), asio::use_future).get();
 
         const BytesBuf oversized_payload(DatagramHeader::maximum_user_payload + 1, 0x6b);
         expect_drop(probe, oversized_payload);

@@ -65,6 +65,32 @@ build/test/tools/test_tls_channel_peer client localhost 18443
 多配置生成器的可执行文件可能位于分组下的 `Debug/` 或 `Release/` 子目录；CTest 自动定位它们。
 性能基准的构建、运行和产物目录见 [benchmark/README.md](../benchmark/README.md)。
 
+## Linux 路径 MTU 验证
+
+需要启用用户和网络命名空间，并安装 `unshare`、`ip`、`ethtool` 和 `nft`。在项目根目录执行以下命令。
+
+```console
+cmake --build build --target test_icmp test_udp_relay_integration test_relay_paths
+test/integration/path_mtu_linux.sh build
+```
+
+脚本仅修改临时网络命名空间。先将回环 MTU 降到 1300，断言 ICMP 探测值并运行单跳和多跳中继，覆盖新旧协议与双向最大数据报。然后恢复到 1500、关闭分段与聚合卸载，静默丢弃超过 1300 字节的 ICMP、TCP 和指定中继地址的 UDP 包。再次运行中继测试，检查 ICMP 超限计数大于零，TCP 和中继 UDP 超限计数均为零。
+
+大包超时期间，脚本还检查连续 4 次小包质量采样均能成功，PMTU 仍显示未知。最后丢弃全部 ICMP，重新启动测试进程，验证冷缓存和 1200 字节保守上限下的 TLS 控制连接及 UDP 中继。`probe_integration` 检查共享套接字数量、冷启动保守值、并发查缓存、重建探测组时的测量复用与取消排空。Linux 还会读取两条 TCP 连接两端的实际 MSS，验证缓存命中后新连接提高 MSS，原连接维持初始值。
+
+### 异构多跳及运行中调整 MTU
+
+另需 Python 3.12 以上版本和 OpenSSL 命令行工具。脚本自动创建临时用户和网络命名空间，在其中启动两个 Agent 和三个 Node。证书和日志位于临时目录，失败时输出各进程的末尾日志。
+
+```console
+cmake --build build --target relayweave_agent relayweave_node
+python3 test/integration/path_mtu_chain.py build
+```
+
+四段 veth 链路的初始 MTU 依次为 1500、1400、1300、1500。脚本验证双向协商的 1224 字节分片预算及实际 IPv4 包长。随后将第一段 NodeLink 调到 1500，在同一 TLS 连接和 UDP 关联上将第二段 NodeLink 依次调整为 1500、1300、1100、1500。入口过滤器在重组前丢弃 IP 分片。每一阶段都校验双向明文、报文序号、完整性和线上的业务包长。降低后要求双向包长达到距离当前 MTU 48 字节以内，恢复到 1500 时要求双向均能发满 1500 字节。
+
+结果给出每阶段首个 UDP 回包耗时、恢复到指定包长的总耗时和超过单向 200 ms 等待期限的请求数。迟到包仍核对内容和序号。此测试通过修改接口 MTU 检查已建立 TCP 连接的内核分段，不模拟已建立 TCP 的远端静默黑洞。
+
 ## 回归边界与整理原则
 
 - 链路质量与拓扑（`link_quality`、`topology`、`agent_routing`）覆盖零 RTT、全丢包、EMA 重置后保留成功时间、不可用链路保留诊断成本、RTT 和抖动成对传输，以及带宽信息缺失和过期。Dashboard 的 `test_dashboard.py` 另测成对解析与 API 输出。

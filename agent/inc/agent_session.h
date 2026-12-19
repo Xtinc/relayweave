@@ -2,6 +2,7 @@
 #define RELAYWEAVE_AGENT_SESSION_H
 
 #include "relay_agent.h"
+#include "udp_channel.h"
 #include "xfr_channel.h"
 #include <variant>
 
@@ -45,8 +46,7 @@ class AgentSession
         asio::ip::udp::resolver resolver;
         asio::ip::udp::socket transfer;
         std::optional<asio::ip::udp::socket> target;
-        DatagramHeader::Buffer session_header{};
-        std::size_t maximum_payload = DatagramHeader::maximum_user_payload;
+        UdpChannel channel;
         asio::ip::udp::endpoint local_peer;
         std::optional<BytesBuf> first_packet;
         std::chrono::steady_clock::time_point last_activity;

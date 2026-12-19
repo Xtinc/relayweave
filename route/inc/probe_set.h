@@ -20,6 +20,7 @@ class ProbeSet
         std::string node_id;
         std::size_t transmitted;
         LinkQuality::Assessment assessment;
+        std::uint16_t mtu = 0;
     };
 
     explicit ProbeSet(asio::io_context &io);

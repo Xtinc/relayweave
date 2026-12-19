@@ -201,6 +201,10 @@ asio::awaitable<void> NodeLinkMgr::receive_events()
                     notify_flow_closed(id, event.reason);
                 }
                 auto params = endpoint->second.params.identity_params();
+                if (event.command == CtrlCommand::FlowPrepared)
+                {
+                    endpoint->second.limits.write(params);
+                }
                 params["stage"] = std::move(event.stage);
                 params["reason"] = std::move(event.reason);
                 cluster_.send(std::string(topology_.master_id()), CtrlMessage(event.command, std::move(params)));
@@ -614,6 +618,10 @@ NodeLinkMgr::MasterPath::MasterPath(asio::any_io_executor executor, FlowParams v
 {
     result.epoch = params.epoch;
     result.id = params.id;
+    if (params.transport == RelayProtocol::Udp)
+    {
+        result.limits = {UdpLimits::largest, UdpLimits::largest};
+    }
     result.stage = "links";
 }
 
@@ -827,10 +835,10 @@ void NodeLinkMgr::finish_open(const std::shared_ptr<MasterPath> &request)
     }
     auto target = std::exchange(request->reply_to, {});
     const auto &result = request->result;
-    cluster_.send(std::move(target), CtrlMessage(CtrlCommand::FlowOpened, njson{{"epoch", result.epoch},
-                                                                                {"flow_id", result.id},
-                                                                                {"stage", result.stage},
-                                                                                {"reason", result.reason}}));
+    njson values{{"epoch", result.epoch}, {"flow_id", result.id},
+                 {"stage", result.stage}, {"reason", result.reason}};
+    result.limits.write(values);
+    cluster_.send(std::move(target), CtrlMessage(CtrlCommand::FlowOpened, std::move(values)));
 }
 
 bool NodeLinkMgr::send_all(const MasterPath &r, CtrlCommand command)
@@ -988,7 +996,14 @@ void NodeLinkMgr::handle_flow_command(CtrlCommand type, const njson &p, std::uin
             spec.next = edge_ids[index];
             spec.next_peer = path[index + 1];
         }
-        local_flows_.try_emplace(id, LocalFlow{std::move(params)});
+        auto [local, inserted] = local_flows_.try_emplace(id, LocalFlow{std::move(params)});
+        if (inserted && spec.transport == RelayProtocol::Udp)
+        {
+            const auto outgoing = [&](const std::string &peer) {
+                return peer.empty() ? UdpLimits::largest : UdpLimits::budget(topology_.mtu(peer), true);
+            };
+            local->second.limits = {outgoing(spec.next_peer), outgoing(spec.previous_peer)};
+        }
         asio::post(protocol_->executor(), [data = protocol_, spec = std::move(spec)]() mutable {
             try
             {
@@ -1074,6 +1089,11 @@ void NodeLinkMgr::handle_flow_reply(CtrlCommand type, const njson &p, std::uint6
     }
     else if (r->phase == PathPhase::Preparing && type == CtrlCommand::FlowPrepared)
     {
+        if (r->params.transport == RelayProtocol::Udp && !(r->acknowledged & bit))
+        {
+            const auto limits = UdpLimits::read(p);
+            r->result.limits = r->result.limits.intersect(limits.forward ? limits : UdpLimits::unknown_link());
+        }
         r->acknowledged |= bit;
         if (r->acknowledged == all)
         {
@@ -1190,7 +1210,8 @@ void NodeLinkMgr::handle_flow_request(CtrlCommand command, CtrlMessage message)
         const auto it = pending_opens_.find(id);
         if (source == topology_.master_id() && it != pending_opens_.end() && it->second.result.epoch == epoch)
         {
-            it->second.result = {epoch, id, p.at("stage").get<std::string>(), p.at("reason").get<std::string>()};
+            it->second.result = {epoch, id, p.at("stage").get<std::string>(), p.at("reason").get<std::string>(),
+                                 UdpLimits::read(p)};
             it->second.completed.notify_all();
         }
         return;

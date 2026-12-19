@@ -285,7 +285,7 @@ asio::awaitable<void> Forwarder::receive_local_datagrams(DatagramForwardId forwa
         // The session task may unregister this association while the listener awaits its send.
         auto relay = relays_.at(client->second);
         auto &sockets = std::get<AgentSession::DatagramData>(relay->data);
-        if (!relay->reason.empty() || !relay->ready() || sockets.first_packet || size > sockets.maximum_payload)
+        if (!relay->reason.empty() || !relay->ready() || sockets.first_packet)
         {
             continue;
         }
@@ -576,54 +576,32 @@ void Forwarder::relay_finished(AgentSession &relay)
 asio::awaitable<void> Forwarder::send_datagram(AgentSession &relay, std::span<const std::uint8_t> payload)
 {
     auto &sockets = std::get<AgentSession::DatagramData>(relay.data);
-    const std::array<asio::const_buffer, 2> buffers{asio::buffer(sockets.session_header),
-                                                    asio::buffer(payload.data(), payload.size())};
-    const auto sent = co_await sockets.transfer.async_send(buffers, asio::use_awaitable);
-    if (sent != sockets.session_header.size() + payload.size())
+    if (co_await sockets.channel.send(sockets.transfer, payload))
     {
-        throw std::runtime_error("truncated relay datagram");
+        sockets.last_activity = Clock::now();
     }
-    sockets.last_activity = Clock::now();
 }
 
 asio::awaitable<void> Forwarder::relay_datagrams(AgentSession &relay)
 {
     auto &sockets = std::get<AgentSession::DatagramData>(relay.data);
     sockets.last_activity = Clock::now();
-    if (sockets.first_packet->size() <= sockets.maximum_payload)
-    {
-        co_await send_datagram(relay, *sockets.first_packet);
-    }
+    co_await send_datagram(relay, *sockets.first_packet);
     sockets.first_packet.reset();
 
     auto &listener = datagram_forwards_[*relay.forward];
-    const auto &header = sockets.session_header;
-    std::array<std::uint8_t, DatagramHeader::maximum_wire_payload + 1> buffer;
+    std::array<std::uint8_t, DatagramHeader::maximum_user_payload> buffer;
     while (relay.reason.empty())
     {
-        const auto [error, size] = co_await sockets.transfer.async_receive(asio::buffer(buffer), use_nothrow_awaitable);
+        const auto payload_size = co_await sockets.channel.receive(sockets.transfer, buffer);
         if (!relay.reason.empty())
         {
             co_return;
         }
-        if (error == asio::error::message_size)
-        {
-            continue;
-        }
-        if (error)
-        {
-            throw asio::system_error(error);
-        }
-        if (size < header.size() || size > header.size() + sockets.maximum_payload ||
-            !std::equal(header.begin(), header.end(), buffer.begin()))
-        {
-            continue;
-        }
         sockets.last_activity = Clock::now();
         const auto peer = sockets.local_peer;
-        const auto payload_size = size - header.size();
         const auto sent = co_await listener.listener_socket.async_send_to(
-            asio::buffer(buffer.data() + header.size(), payload_size), peer, asio::use_awaitable);
+            asio::buffer(buffer.data(), payload_size), peer, asio::use_awaitable);
         if (sent != payload_size)
         {
             throw std::runtime_error("truncated local datagram");

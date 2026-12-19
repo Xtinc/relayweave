@@ -152,7 +152,7 @@ asio::awaitable<void> SingleSession::run()
             offer["protocol"] = relay_protocol_name(protocol_);
             send_agent(producer_, CtrlMessage(CtrlCommand::RelayOffer, std::move(offer)));
             stage_ = "prepare";
-            co_await transfer_->prepared();
+            udp_limits_ = co_await transfer_->prepared();
             co_await transfer_->activate();
         }
         if (!close_reason_)
@@ -250,6 +250,7 @@ void SingleSession::notify_consumer() const
 void SingleSession::ready_agents() const
 {
     njson values{{"uuid", uuid()}};
+    udp_limits_.write(values);
     send_agent(consumer_, CtrlMessage(CtrlCommand::RelayReady, values));
     if (producer_ != consumer_)
     {
@@ -304,6 +305,10 @@ asio::awaitable<void> MultiSession::run()
                         stage_ = flow.stage;
                     }
                     throw std::runtime_error(flow.reason);
+                }
+                if (protocol_ == RelayProtocol::Udp)
+                {
+                    udp_limits_ = flow.limits.forward ? flow.limits : UdpLimits::unknown_link();
                 }
                 epoch_ = flow.epoch;
                 flow_id_ = flow.id;
@@ -375,14 +380,17 @@ asio::awaitable<void> MultiSession::establish_and_transfer()
     progress_ = Progress::AgentNotified;
     notify_agents();
     stage_ = "prepare";
-    co_await transfer_->prepared();
+    const auto access = co_await transfer_->prepared();
+    udp_limits_ = ingress_ ? udp_limits_.intersect(access) : access;
     if (close_reason_)
     {
         co_return;
     }
     if (!ingress_)
     {
-        send_peer(CtrlCommand::RelayPeerAttached, njson::object());
+        auto values = njson::object();
+        udp_limits_.write(values);
+        send_peer(CtrlCommand::RelayPeerAttached, std::move(values));
     }
     changed_.expires_at(deadline_);
     while (!peer_prepared_)
@@ -406,9 +414,12 @@ asio::awaitable<void> MultiSession::establish_and_transfer()
     {
         throw asio::system_error(asio::error::timed_out);
     }
+    udp_limits_ = udp_limits_.intersect(peer_limits_);
     if (ingress_)
     {
-        send_peer(CtrlCommand::RelayPeerReady, njson::object());
+        auto values = njson::object();
+        udp_limits_.write(values);
+        send_peer(CtrlCommand::RelayPeerReady, std::move(values));
     }
     ready_agents();
     mark_ready();
@@ -487,6 +498,7 @@ void MultiSession::handle_peer(CtrlCommand command, const PeerEvent &event)
          (command == CtrlCommand::RelayPeerReady && !ingress_)) &&
         !peer_prepared_)
     {
+        peer_limits_ = event.limits;
         peer_prepared_ = true;
     }
     else if (command == CtrlCommand::RelayPeerFinished && !peer_finished_)
@@ -545,7 +557,9 @@ void MultiSession::notify_agents() const
 
 void MultiSession::ready_agents() const
 {
-    send_agent(agent_, CtrlMessage(CtrlCommand::RelayReady, njson{{"uuid", uuid()}}));
+    njson values{{"uuid", uuid()}};
+    udp_limits_.write(values);
+    send_agent(agent_, CtrlMessage(CtrlCommand::RelayReady, std::move(values)));
 }
 
 void MultiSession::close_agents() const
@@ -595,24 +609,22 @@ void SessionTransfer::start()
 
 asio::awaitable<AttachResult> SessionTransfer::installed()
 {
-    auto [event, attachment] = co_await events_.async_receive(asio::cancel_at(setup_.deadline, asio::use_awaitable));
-    assert(event == Event::Installed);
-    co_return std::move(attachment);
+    return wait(Event::Installed);
 }
 
-asio::awaitable<void> SessionTransfer::prepared()
+asio::awaitable<UdpLimits> SessionTransfer::prepared()
 {
-    return wait(Event::Prepared);
+    co_return std::get<UdpLimits>(co_await wait(Event::Prepared));
 }
 
 asio::awaitable<void> SessionTransfer::activate()
 {
-    return wait(Event::Activated);
+    co_await wait(Event::Activated);
 }
 
 asio::awaitable<void> SessionTransfer::transfer()
 {
-    return wait(Event::Finished);
+    co_await wait(Event::Finished);
 }
 
 void SessionTransfer::attach(const RelayAttach &request)
@@ -636,7 +648,7 @@ void SessionTransfer::attach(const RelayAttach &request)
     }
 }
 
-asio::awaitable<void> SessionTransfer::wait(Event expected)
+asio::awaitable<AttachResult> SessionTransfer::wait(Event expected)
 {
     if (expected == Event::Activated || expected == Event::Finished)
     {
@@ -652,6 +664,7 @@ asio::awaitable<void> SessionTransfer::wait(Event expected)
         event = co_await events_.async_receive(asio::use_awaitable);
     }
     assert(std::get<0>(event) == expected);
+    co_return std::move(std::get<1>(event));
 }
 
 asio::awaitable<void> SessionTransfer::stop()
@@ -711,7 +724,7 @@ asio::awaitable<void> SessionTransfer::run()
                                                    std::move(setup_.accessor));
         }
         authorizations_.close();
-        publish(Event::Prepared);
+        publish(Event::Prepared, transport_.udp_limits(uuid));
         co_await proceed_.async_receive(asio::use_awaitable);
         if (Clock::now() >= setup_.deadline)
         {

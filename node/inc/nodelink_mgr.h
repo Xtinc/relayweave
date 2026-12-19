@@ -5,6 +5,7 @@
 #include "cluster_mgr.h"
 #include "flow_protocol.h"
 #include "topology.h"
+#include "udp_limits.h"
 #include <map>
 #include <tuple>
 
@@ -15,6 +16,7 @@ struct FlowResult
     std::uint64_t id = 0;
     std::string stage;
     std::string reason;
+    UdpLimits limits;
     /**
      * @brief Return whether a nonzero epoch and Flow ID were committed without error.
      * @return True when the transaction has a usable nonzero identity and no failure reason.
@@ -171,6 +173,7 @@ class NodeLinkMgr
     struct LocalFlow
     {
         FlowParams params;
+        UdpLimits limits;
         bool committed = false;
         std::shared_ptr<CloseNotice> closure;
     };

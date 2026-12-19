@@ -106,6 +106,8 @@ class DatagramMgr : public RelayTransport, public std::enable_shared_from_this<D
      */
     asio::awaitable<void> prepare_local_pair(std::uint64_t uuid, Authorizations &authorizations, SRVTrafficPtr traffic,
                                              std::string accessor) override;
+    /** @copydoc RelayTransport::udp_limits */
+    UdpLimits udp_limits(std::uint64_t uuid) const override;
     /** @brief Activate the prepared local pair before relay.ready. */
     void activate_local_pair(std::uint64_t uuid) override;
     /**

@@ -615,6 +615,10 @@ void RelayNode::handle_relay_peer(CtrlCommand command, const CtrlMessage &messag
     const auto &params = *message.params;
     PeerEvent event{config::require_unsigned(params, "epoch", true), config::require_unsigned(params, "flow_id", true),
                     params.at("source").get<std::string>()};
+    if (command == CtrlCommand::RelayPeerAttached || command == CtrlCommand::RelayPeerReady)
+    {
+        event.limits = UdpLimits::read(params);
+    }
     if (command == CtrlCommand::RelayPeerClose)
     {
         event.stage = config::optional_string(params, "stage", "control");

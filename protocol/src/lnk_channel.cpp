@@ -1,3 +1,4 @@
+#include "path_mtu.h"
 #include "flow_protocol.h"
 #include "tls_channel.h"
 #include <asio/experimental/parallel_group.hpp>
@@ -307,8 +308,11 @@ asio::awaitable<void> LnkChannel::establish(std::shared_ptr<NodeLink> link)
         }
         auto endpoint = endpoints.begin()->endpoint();
         link->phase = LinkPhase::Connecting;
-        co_await link->socket->async_connect(endpoint,
-                                             asio::cancel_after(link->deadline - Clock::now(), asio::use_awaitable));
+        if (auto error = co_await pmtu::connect_one(*link->socket, endpoint, link->deadline,
+                                                    protocol_.events_.get_executor()))
+        {
+            throw asio::system_error(error);
+        }
         if (link->phase == LinkPhase::Closed)
         {
             co_return;
@@ -734,6 +738,10 @@ asio::awaitable<void> LnkChannel::udp_write()
             asio::buffer(datagram.frame.payload.data(), datagram.frame.payload.size())};
         // Copy the destination; the Link may be removed during the send.
         auto [error, size] = co_await udp_socket_.async_send_to(buffers, endpoint, use_nothrow_awaitable);
+        if (error == asio::error::message_size && datagram.frame.header.kind == LnkFrType::Data)
+        {
+            continue;
+        }
         if (error)
         {
             const auto current = connections_.find(datagram.link_id);

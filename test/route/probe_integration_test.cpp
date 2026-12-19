@@ -1,4 +1,5 @@
 #include "node_address_fixture.h"
+#include "path_mtu.h"
 #include "agent_routing.h"
 #include "link_quality.h"
 #include "member_access.h"
@@ -8,6 +9,10 @@ TEST_MEMBER(AgentRouting, best_path)
 
 #include <algorithm>
 #include <cmath>
+#if defined(__linux__)
+#include <filesystem>
+#include <netinet/tcp.h>
+#endif
 #include <iostream>
 #include <stdexcept>
 
@@ -33,18 +38,92 @@ asio::awaitable<void> wait(std::chrono::milliseconds duration)
     co_await timer.async_wait(asio::use_awaitable);
 }
 
+#if defined(__linux__)
+std::size_t raw_icmp_count()
+{
+    std::size_t count = 0;
+    for (const auto &file : std::filesystem::directory_iterator("/proc/self/fd"))
+    {
+        const auto fd = std::stoi(file.path().filename().string());
+        int protocol = 0;
+        socklen_t length = sizeof(protocol);
+        if (::getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &protocol, &length) == 0 && protocol == IPPROTO_ICMP)
+        {
+            ++count;
+        }
+    }
+    return count;
+}
+
+asio::awaitable<void> verify_tcp_mss(asio::io_context &io)
+{
+    using asio::ip::tcp;
+    const auto peer = asio::ip::make_address_v4("127.0.0.8");
+    tcp::acceptor listener(io, {peer, 0});
+    const auto connect = [&](tcp::socket &client) -> asio::awaitable<tcp::socket> {
+        const auto ec = co_await pmtu::connect_one(client, listener.local_endpoint(), pmtu::Clock::now() + 1s, {});
+        require(!ec, "TCP connection failed during PMTU bootstrap");
+        co_return co_await listener.async_accept(asio::use_awaitable);
+    };
+    const auto mss = [](tcp::socket &socket) {
+        int value = 0;
+        socklen_t length = sizeof(value);
+        require(::getsockopt(socket.native_handle(), IPPROTO_TCP, TCP_MAXSEG, &value, &length) == 0,
+                "Could not read effective TCP MSS");
+        return value;
+    };
+    tcp::socket first(io), second(io);
+    auto first_peer = co_await connect(first);
+    const auto initial = mss(first_peer);
+    require(initial > 0 && initial <= pmtu::fallback - 40 && mss(first) <= pmtu::fallback - 40,
+            "Cold connection did not advertise the conservative MSS");
+    require(co_await pmtu::measure(peer, pmtu::Clock::now() + 1s) == pmtu::maximum, "TCP probe did not finish");
+    auto second_peer = co_await connect(second);
+    require(mss(second_peer) > initial && mss(second) > initial && mss(first_peer) == initial,
+            "Cached measurement must apply to new TCP connections only");
+}
+#endif
+
 asio::awaitable<void> verify(asio::io_context &io)
 {
     const auto loopback = asio::ip::make_address_v4("127.0.0.1");
     const auto other = asio::ip::make_address_v4("127.0.0.2");
     ICMP probes(io, 100ms, 80ms);
     ICMP concurrent(io, 100ms, 80ms);
+#if defined(__linux__)
+    const auto before_open = raw_icmp_count();
+#endif
     probes.run({loopback, other});
     concurrent.run({loopback});
     while (probes.metric(loopback)->assessment.total_received < 3 || probes.metric(other)->assessment.total_received < 3 ||
            concurrent.metric(loopback)->assessment.total_received < 3)
+    {
         co_await wait(1ms);
+    }
+#if defined(__linux__)
+    const auto cold_peer = asio::ip::make_address_v4("127.0.0.7");
+    const auto bootstrap = co_await pmtu::estimate(cold_peer);
+    const auto simultaneous = co_await pmtu::estimate(cold_peer);
+    require(bootstrap.mtu == pmtu::fallback && bootstrap.pending &&
+                (bootstrap.pending == simultaneous.pending || simultaneous.mtu == pmtu::maximum),
+            "A cache miss blocked startup or duplicated a pending search");
+    const auto measured = co_await pmtu::measure(cold_peer, pmtu::Clock::now() + 1s);
+    const auto cached = co_await pmtu::estimate(cold_peer);
+    require(measured == pmtu::maximum && bootstrap.pending->load() == measured &&
+                cached.mtu == measured && !cached.pending, "Background search did not populate the PMTU cache");
+    co_await verify_tcp_mss(io);
+    require(raw_icmp_count() == before_open + 1,
+            "Concurrent quality and PMTU probes must share a single ICMP socket per context");
+    require(probes.metric(loopback)->mtu == 1500 && probes.metric(other)->mtu == 1500 &&
+                concurrent.metric(loopback)->mtu == 1500,
+            "Shared ICMP socket failed to distinguish PMTU probes from quality echoes");
+#endif
     co_await probes.close();
+    const auto received_before_close = concurrent.metric(loopback)->assessment.total_received;
+    while (concurrent.metric(loopback)->assessment.total_received == received_before_close)
+    {
+        co_await wait(1ms);
+    }
     co_await concurrent.close();
     require(concurrent.metric(loopback)->assessment.total_received >= 3,
             "Concurrent ICMP instances interfered with one another");
@@ -58,13 +137,16 @@ asio::awaitable<void> verify(asio::io_context &io)
                 "Real replies did not produce usable quality");
     }
 
-    const auto previous = probes.history().at(loopback);
+    const auto history = probes.history();
+    const auto &previous = history.at(loopback);
     const auto previous_metrics = probes.metric(loopback).value();
     ICMP resumed(io, 100ms, 80ms);
-    resumed.run({loopback}, probes.history());
+    resumed.run({loopback}, history);
     while (resumed.metric(loopback)->assessment.total_received < previous_metrics.assessment.total_received + 2)
         co_await wait(1ms);
     co_await resumed.close();
+    require(resumed.history().at(loopback).measured == previous.measured,
+            "Rebuilding a fresh target repeated its PMTU search");
     const auto restored = resumed.metric(loopback).value();
     require(restored.transmitted >= previous.transmitted + 2 &&
                 restored.assessment.total_completed >= previous_metrics.assessment.total_completed + 2 &&
@@ -73,7 +155,7 @@ asio::awaitable<void> verify(asio::io_context &io)
 
     // Two cancelled sends distinguish retained history from a single new probe in flight.
     // co_spawn may start the next send inline when run() is called on the probe executor.
-    auto cancelled_send_history = probes.history();
+    auto cancelled_send_history = history;
     cancelled_send_history.at(loopback).transmitted += 2;
     ICMP retained_sends(io, 100ms, 80ms);
     retained_sends.run({loopback}, cancelled_send_history);
@@ -261,6 +343,11 @@ asio::awaitable<void> verify(asio::io_context &io)
     co_await (closing->close() && closing->close());
     require(refresh_finished && closing->metrics().empty(), "Close returned before DNS refresh drained");
 
+    ICMP immediate(io, 100ms, 80ms);
+    immediate.run({loopback, other});
+    co_await immediate.close();
+    require(!immediate.active(), "Stopping during the first shared tick left a probe active");
+
     ICMP cancelled(io, 100ms, 80ms);
     cancelled.run({loopback});
     co_await asio::post(io, asio::use_awaitable);
@@ -293,6 +380,7 @@ int main()
         {
             throw asio::system_error(error);
         }
+        check.close();
         asio::io_context io(1);
         auto result = asio::co_spawn(io, verify(io), asio::use_future);
         io.run();

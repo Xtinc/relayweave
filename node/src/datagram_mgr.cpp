@@ -48,6 +48,8 @@ struct DatagramMgr::LocalPair : LocalRelayPair
         return side == Side::Producer ? rx_limiter.try_consume(payload_size) : tx_limiter.try_consume(payload_size);
     }
 
+    UdpLimits producer_limits;
+    UdpLimits consumer_limits;
     AsyncEvent finished;
     std::uint64_t producer_session_id = 0;
     std::uint64_t consumer_session_id = 0;
@@ -71,6 +73,7 @@ struct DatagramMgr::RemotePair : RemoteRelayPair
         RemoteRelayPair::close();
     }
 
+    UdpLimits limits;
     std::shared_ptr<lnk::FlowDatagram> flow;
     std::uint64_t session_id = 0;
     std::optional<udp::endpoint> source;
@@ -173,7 +176,15 @@ asio::awaitable<void> DatagramMgr::run_remote_pair(std::uint64_t uuid)
             continue;
         }
         const std::array<asio::const_buffer, 2> buffers{asio::buffer(header), asio::buffer(data.data(), data.size())};
-        const auto sent = co_await socket_.async_send_to(buffers, *endpoint->source, asio::use_awaitable);
+        auto [error, sent] = co_await socket_.async_send_to(buffers, *endpoint->source, use_nothrow_awaitable);
+        if (error == asio::error::message_size)
+        {
+            continue;
+        }
+        if (error)
+        {
+            throw asio::system_error(error, "send relay datagram");
+        }
         if (sent != header.size() + data.size())
         {
             throw std::runtime_error("truncated relay datagram");
@@ -233,6 +244,16 @@ asio::awaitable<void> DatagramMgr::prepare_local_pair(std::uint64_t uuid, Author
 {
     auto pair = local_pairs_.at(uuid);
     co_await pair->prepare(config_, std::move(traffic), std::move(accessor));
+}
+
+UdpLimits DatagramMgr::udp_limits(std::uint64_t uuid) const
+{
+    if (const auto it = remote_pairs_.find(uuid); it != remote_pairs_.end())
+    {
+        return it->second->limits;
+    }
+    const auto &pair = *local_pairs_.at(uuid);
+    return pair.producer_limits.intersect(pair.consumer_limits);
 }
 
 void DatagramMgr::activate_local_pair(std::uint64_t uuid)
@@ -361,9 +382,12 @@ asio::awaitable<void> DatagramMgr::receive_datagram()
 void DatagramMgr::handle_attach(std::span<const std::uint8_t> datagram, const udp::endpoint &source)
 {
     RelayAttach attach;
+    UdpLimits limits;
     try
     {
-        attach = RelayAttach::from_msg(decode_ctrl_datagram(datagram));
+        const auto message = decode_ctrl_datagram(datagram);
+        attach = RelayAttach::from_msg(message);
+        limits = UdpLimits::read(config::message_params(message));
         if (attach.connection_id)
         {
             return;
@@ -380,6 +404,7 @@ void DatagramMgr::handle_attach(std::span<const std::uint8_t> datagram, const ud
         auto &endpoint = *path->second;
         if (!endpoint.source && attach.role == endpoint.role && attach.ticket == endpoint.ticket)
         {
+            endpoint.limits = limits;
             endpoint.source = source;
             endpoint.attached.notify_all();
         }
@@ -398,6 +423,7 @@ void DatagramMgr::handle_attach(std::span<const std::uint8_t> datagram, const ud
     {
         return;
     }
+    (side == Side::Producer ? pair->producer_limits : pair->consumer_limits) = limits;
     source_endpoint = source;
     if (pair->producer_endpoint && pair->consumer_endpoint)
     {

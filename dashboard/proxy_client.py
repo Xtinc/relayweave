@@ -123,6 +123,7 @@ class TopologyLink:
     quality_cost: float | None
     confidence: float
     usable: bool
+    mtu: int | None = None
 
 
 @dataclass(frozen=True)
@@ -810,6 +811,9 @@ class ProxyControlClient:
                 raise ValueError("topology.snapshot.quality confidence/usable is invalid")
             if (cost is None and usable) or (cost is not None and cost > 1e9):
                 raise ValueError("topology.snapshot.quality cost is invalid")
+            mtu = self._nullable_unsigned(entry, "mtu", 1500)
+            if mtu is not None and mtu < 576:
+                raise ValueError("topology.snapshot.mtu is out of range")
             links.append(
                 TopologyLink(
                     source=source,
@@ -820,6 +824,7 @@ class ProxyControlClient:
                     received=self._unsigned(entry, "received"),
                     completed=self._unsigned(entry, "completed"),
                     age_ms=self._nullable_unsigned(entry, "age_ms"),
+                    mtu=mtu,
                     quality_cost=cost,
                     confidence=confidence,
                     usable=usable,

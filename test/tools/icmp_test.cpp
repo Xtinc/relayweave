@@ -51,6 +51,7 @@ void print_metrics(std::string_view target, const ICMP::Metrics &metrics)
     std::cout << "\n--- " << target << " ping metrics ---\n"
               << metrics.transmitted << " packets transmitted, " << metrics.assessment.total_received << " received, "
               << std::fixed << std::setprecision(1) << probe_metrics.loss_rate * 100.0 << "% packet loss\n";
+    std::cout << "PMTU = " << (metrics.mtu ? std::to_string(metrics.mtu) : "unknown") << '\n';
     if (const auto &rtt = probe_metrics.rtt)
     {
         std::cout << std::setprecision(3) << "rtt_ema_30s = " << rtt->mean_ms

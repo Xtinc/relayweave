@@ -9,7 +9,6 @@
 #include <cstdint>
 #include <map>
 #include <optional>
-#include <span>
 #include <vector>
 
 class ICMP
@@ -22,6 +21,7 @@ class ICMP
     {
         std::size_t transmitted = 0;
         LinkQuality::Assessment assessment;
+        std::uint16_t mtu = 0;
     };
 
     ICMP(asio::io_context &io_context, Duration interval, Duration timeout);
@@ -38,6 +38,8 @@ class ICMP
     {
         std::size_t transmitted = 0;
         LinkQuality quality;
+        std::uint16_t mtu = 0;
+        Clock::time_point measured{};
     };
 
     using History = std::map<asio::ip::address_v4, ProbeState>;
@@ -57,35 +59,31 @@ class ICMP
   private:
     struct Session
     {
-        explicit Session(asio::io_context &io_context);
+        Session() = default;
 
         Session(const Session &) = delete;
         Session &operator=(const Session &) = delete;
 
+        asio::cancellation_signal cancel_mtu;
+        asio::cancellation_signal cancel_quality;
         ProbeState state;
-        asio::steady_timer timer;
-        Clock::time_point sent_at;
-        std::uint16_t sequence = 0;
-        bool in_flight = false;
+        Clock::time_point next_mtu{};
+        bool sampling = false;
     };
 
-    asio::awaitable<void> probe_loop(asio::ip::address_v4 destination);
-    asio::awaitable<void> receive_loop();
+    /** @brief Share one periodic wakeup for all active destinations and both probe types on control_io. */
+    asio::awaitable<void> schedule();
+    void completed(std::exception_ptr failure) noexcept;
     asio::awaitable<void> close_on_executor();
-    void handle_packet(std::span<const std::uint8_t> packet, asio::ip::address_v4 source) noexcept;
-    std::optional<std::uint16_t> parse_reply(std::span<const std::uint8_t> packet) const noexcept;
     void stop() noexcept;
-    void notify_finished() noexcept;
 
     asio::io_context &io_context_;
     const Duration interval_;
     const Duration timeout_;
-    asio::ip::icmp::socket socket_;
-    std::uint64_t instance_ = 0;
+    asio::steady_timer tick_;
     asio::steady_timer finished_wait_;
     std::map<asio::ip::address_v4, Session> sessions_;
     std::size_t running_probes_ = 0;
-    bool receiving_ = false;
     bool stopping_ = false;
 };
 
