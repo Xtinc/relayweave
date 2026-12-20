@@ -365,12 +365,12 @@ static asio::awaitable<void> send_udp_payloads(udp::socket &local_socket, udp::s
 static asio::awaitable<void> receive_udp_payloads(udp::socket &transfer_socket, udp::socket &local_socket,
                                                   UdpChannel &channel)
 {
-    std::array<std::uint8_t, DatagramHeader::maximum_user_payload> datagram;
+    UdpChannel::Receiver receiver(channel);
     for (;;)
     {
-        const auto size = co_await channel.receive(transfer_socket, datagram);
-        const auto sent = co_await local_socket.async_send(asio::buffer(datagram.data(), size), asio::use_awaitable);
-        if (sent != size)
+        const auto payload = co_await receiver.receive(transfer_socket);
+        const auto sent = co_await local_socket.async_send(payload, asio::use_awaitable);
+        if (sent != payload.size())
         {
             throw std::runtime_error("truncated target datagram");
         }

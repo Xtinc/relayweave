@@ -5,7 +5,7 @@
 #include "message.h"
 #include <algorithm>
 #include <asio.hpp>
-#include <map>
+#include <bitset>
 
 /** @brief Carry directional fragment payload budgets on the existing attachment and ready messages.
  * Zero in both directions selects legacy unframed datagrams. Values always use Consumer perspective. */
@@ -76,7 +76,6 @@ struct UdpLimits
  * Both directions borrow the same connected relay socket until their operations drain. */
 class UdpChannel
 {
-    using Clock = std::chrono::steady_clock;
     using Socket = asio::ip::udp::socket;
     using Bytes = std::span<const std::uint8_t>;
 
@@ -84,7 +83,7 @@ class UdpChannel
     /** @brief Bind the session header and original datagram limit from the relay endpoint. */
     void configure(DatagramHeader::Buffer header, std::size_t limit);
 
-    /** @brief Select the outgoing budget from relay.ready and enable DF for negotiated sessions. */
+    /** @brief Select both directional budgets from relay.ready and enable DF for negotiated sessions. */
     void activate(Socket &socket, const UdpLimits &limits, bool producer);
 
     /** @brief Send a local datagram as one or more relay packets.
@@ -92,15 +91,30 @@ class UdpChannel
      * @return True after sending all fragments, false for an oversized packet. */
     asio::awaitable<bool> send(Socket &socket, Bytes payload);
 
-    /** @brief Receive one complete datagram, reassembling fragments internally.
-     * @param socket Connected relay socket. @param output Writable buffer of at least the configured limit.
-     * @return User byte count, including zero for an empty datagram. */
-    asio::awaitable<std::size_t> receive(Socket &socket, std::span<std::uint8_t> output);
+    /** @brief Keep one receiver alive for the entire receive loop on transfer_io. */
+    class Receiver
+    {
+      public:
+        explicit Receiver(const UdpChannel &channel) : channel_(channel) {}
 
-    /** @brief Consume one session-stripped data fragment on transfer_io.
-     * @param frame Fragment header and data. @param output Reconstructed user datagram storage.
-     * @param now Monotonic arrival time. @return Complete length, or empty for discarded or pending input. */
-    std::optional<std::size_t> accept(Bytes frame, std::span<std::uint8_t> output, Clock::time_point now);
+        /** @brief Borrow a complete datagram, including an empty one, until the next receive. */
+        asio::awaitable<asio::const_buffer> receive(Socket &socket);
+
+      private:
+        std::optional<asio::const_buffer> accept(Bytes frame);
+
+        const UdpChannel &channel_;
+        // Receive one extra byte to distinguish oversized datagrams from a full buffer.
+        std::array<std::uint8_t, DatagramHeader::length + UdpLimits::header + UdpLimits::largest + 1> packet_;
+        std::array<std::uint8_t, DatagramHeader::maximum_wire_payload + 1> datagram_;
+
+        // A single-packet datagram can pass through without disturbing the current assembly.
+        std::uint32_t id_ = 0;
+        std::uint16_t total_ = 0;
+        std::uint16_t received_ = 0;
+        std::bitset<UdpLimits::routed_burst> fragments_;
+        std::array<std::uint32_t, 64> completed_{};
+    };
 
     /** @brief Encode one fragment header in network order.
      * @param id Nonzero datagram sequence. @param offset First user byte. @param total Original user bytes.
@@ -109,32 +123,11 @@ class UdpChannel
                                                              std::uint16_t total);
 
   private:
-    /** @brief Store disjoint ranges of one incomplete datagram for at most two seconds. */
-    struct Partial
-    {
-        Partial(std::size_t length, Clock::time_point now);
-        ~Partial();
-        Partial(const Partial &) = delete;
-        Partial &operator=(const Partial &) = delete;
-        BytesBuf data;
-        std::map<std::size_t, std::size_t> ranges;
-        std::size_t received = 0;
-        Clock::time_point expires;
-    };
-
-    void expire(Clock::time_point now);
-
     DatagramHeader::Buffer header_{};
     std::size_t limit_ = 0;
-
-    // The negotiated outgoing budget is fixed for this association.
     std::uint32_t sequence_ = 0;
-    std::uint16_t budget_ = 0;
-
-    // Incoming fragments are independent of our outgoing size.
-    std::map<std::uint32_t, Partial> pending_;
-    Clock::time_point next_expiry_ = Clock::time_point::max();
-    std::array<std::uint32_t, 64> completed_{};
+    std::uint16_t send_budget_ = 0;
+    std::uint16_t receive_budget_ = 0;
 };
 
 /** @brief Relay UDP in both directions on the Producer transfer executor.

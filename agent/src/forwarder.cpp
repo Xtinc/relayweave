@@ -582,19 +582,18 @@ asio::awaitable<void> Forwarder::relay_datagrams(AgentSession &relay)
     sockets.last_activity = Clock::now();
 
     auto &listener = datagram_forwards_[*relay.forward];
-    std::array<std::uint8_t, DatagramHeader::maximum_user_payload> buffer;
+    UdpChannel::Receiver receiver(sockets.channel);
     while (relay.reason.empty())
     {
-        const auto payload_size = co_await sockets.channel.receive(sockets.transfer, buffer);
+        const auto payload = co_await receiver.receive(sockets.transfer);
         if (!relay.reason.empty())
         {
             co_return;
         }
         sockets.last_activity = Clock::now();
-        const auto peer = sockets.local_peer;
-        const auto sent = co_await listener.listener_socket.async_send_to(
-            asio::buffer(buffer.data(), payload_size), peer, asio::use_awaitable);
-        if (sent != payload_size)
+        const auto sent =
+            co_await listener.listener_socket.async_send_to(payload, sockets.local_peer, asio::use_awaitable);
+        if (sent != payload.size())
         {
             throw std::runtime_error("truncated local datagram");
         }

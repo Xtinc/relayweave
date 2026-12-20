@@ -28,13 +28,14 @@ struct Sockets
     UdpChannel channel;
     std::future<void> relay;
 
-    Sockets()
+    explicit Sockets(UdpLimits limits = {})
     {
         target.connect(target_peer.local_endpoint());
         target_peer.connect(target.local_endpoint());
         transfer.connect(transfer_peer.local_endpoint());
         transfer_peer.connect(transfer.local_endpoint());
         channel.configure(header, DatagramHeader::maximum_user_payload);
+        channel.activate(transfer, limits, true);
         relay = asio::co_spawn(io, relay_udp_connected(target, transfer, channel), asio::use_future);
         io.poll(); // Both directions are waiting before injecting a packet/error.
     }
@@ -125,6 +126,73 @@ void fragment_wire_budget(bool producer, std::size_t budget)
     }
 }
 
+void fragment_reassembly()
+{
+    constexpr auto budget = UdpLimits::smallest;
+    Sockets sockets({budget, 800});
+    const auto send = [&](std::uint32_t id, unsigned offset, unsigned length, unsigned total) {
+        const auto header = UdpChannel::encode(id, offset, total);
+        BytesBuf packet(sockets.header.begin(), sockets.header.end());
+        packet.insert(packet.end(), header.begin(), header.end());
+        for (unsigned i = 0; i < length; ++i)
+            packet.push_back(static_cast<std::uint8_t>(id + offset + i));
+        sockets.transfer_peer.send(asio::buffer(packet));
+        sockets.io.poll();
+    };
+    const auto expect = [&](std::uint32_t id, unsigned total) {
+        const auto data = sockets.receive(sockets.target_peer);
+        require(data.size() == total, "Unexpected reassembled length or delivery order");
+        for (unsigned i = 0; i < total; ++i)
+            require(data[i] == static_cast<std::uint8_t>(id + i), "Interleaved or stale UDP payload");
+    };
+
+    // Tail first, then a complete single packet while this assembly is still live.
+    constexpr auto first = UINT32_MAX - 1;
+    send(first, 1000, 1, 1001);
+    send(first, 1000, 1, 1001);
+    send(first, 0, budget, 1001);
+    send(first, 500, 499, 1001); // short middle
+    send(first, 500, 500, 1002); // conflicting total
+    send(first, 0, 1, 1);       // conflicting single packet
+    send(UINT32_MAX, 0, budget, budget);
+    expect(UINT32_MAX, budget);
+    send(UINT32_MAX, 0, budget, budget); // duplicate single
+    send(1, 1, 500, 1001);               // misaligned, must not displace first
+    send(1, 0, budget + 1, 1001);        // truncated input must not look like a full fragment
+    send(1, 1000, 2, 1001);              // oversized tail
+    send(1, 1000, 0, 1000);              // empty tail
+    send(first, 500, budget, 1001);
+    expect(first, 1001);
+    send(first, 0, 1, 1); // completed ID
+    send(0, 0, 1, 1);
+    send(1, 0, 0, 0);
+    expect(1, 0);
+
+    // A newer fragmented datagram supersedes the old one, even across sequence wrap.
+    send(2, 0, budget, 501);
+    send(first, 500, 1, 501);
+    send(3, 500, 1, 501);
+    send(2, 500, 1, 501);
+    send(3, 0, budget, 501);
+    expect(3, 501);
+
+    // Repeated losses must not block the next complete maximum-sized datagram.
+    for (unsigned id = 4; id < 16; ++id)
+        send(id, 0, budget, 501);
+    constexpr auto maximum = DatagramHeader::maximum_user_payload;
+    for (std::size_t offset = 0; offset < maximum; offset += budget)
+        send(16, offset, std::min<std::size_t>(budget, maximum - offset), maximum);
+    expect(16, maximum);
+
+    // A long run of single packets can advance the sequence by more than half its range.
+    send(0x40000020, 0, 1, 1);
+    expect(0x40000020, 1);
+    send(0x80000020, 0, budget, 501);
+    send(0x80000020, budget, 1, 501);
+    expect(0x80000020, 501);
+    sockets.require_no_packet(sockets.target_peer);
+}
+
 void payload_boundaries()
 {
     Sockets sockets;
@@ -195,10 +263,11 @@ int main()
     {
         fragment_wire_budget(false, 1224);
         fragment_wire_budget(true, 800);
+        fragment_reassembly();
         payload_boundaries();
         invalid_packets_do_not_stop_relay();
         io_failure_drains_other_direction();
-        std::cout << "[PASS] UDP payload boundaries, invalid packet recovery and bidirectional failure drain\n";
+        std::cout << "[PASS] UDP fragmentation, payload boundaries, invalid packet recovery and bidirectional failure drain\n";
         return 0;
     }
     catch (const std::exception &error)

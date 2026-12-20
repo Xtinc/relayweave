@@ -499,7 +499,7 @@ void test_mtu_schedule()
     }
 }
 
-void test_udp_fragments()
+void test_udp_limits()
 {
     require(UdpLimits::budget(1300, false) == 1256 && UdpLimits::budget(1300, true) == 1224,
             "UDP headers were counted incorrectly");
@@ -510,36 +510,6 @@ void test_udp_fragments()
             "Peer limit or legacy negotiation failed");
     params["udp_forward_bytes"] = 0u;
     require_throws([&]() { UdpLimits::read(params); }, "Zero fragment budget accepted");
-
-    using namespace std::chrono_literals;
-    UdpChannel channel;
-    channel.configure(DatagramHeader::encode(7), DatagramHeader::maximum_user_payload);
-    const auto now = std::chrono::steady_clock::now();
-    BytesBuf output(4000);
-    const auto fragment = [](unsigned id, unsigned offset, unsigned length, unsigned total = 4000) {
-        const auto header = UdpChannel::encode(id, offset, total);
-        BytesBuf frame(header.begin(), header.end());
-        for (unsigned i = 0; i < length; ++i)
-        {
-            frame.push_back(static_cast<std::uint8_t>(offset + i));
-        }
-        return frame;
-    };
-    require(!channel.accept(fragment(1, 3672, 328), output, now), "Last fragment alone completed");
-    require(!channel.accept(fragment(1, 3672, 328), output, now), "Duplicate fragment completed");
-    require(!channel.accept(fragment(1, 0, 1224), output, now), "Partial fragment completed");
-    require(!channel.accept(fragment(1, 1200, 1224), output, now), "Overlapping fragment accepted");
-    require(!channel.accept(fragment(1, 1224, 1224), output, now), "Gap completed");
-    require(channel.accept(fragment(1, 2448, 1224), output, now) == 4000, "Out-of-order assembly failed");
-    for (unsigned i = 0; i < output.size(); ++i)
-    {
-        require(output[i] == static_cast<std::uint8_t>(i), "Reassembled data mismatch");
-    }
-    require(!channel.accept(fragment(1, 0, 1, 1), output, now), "Completed id repeated");
-    require(channel.accept(fragment(2, 0, 0, 0), output, now) == 0, "Empty datagram lost");
-    require(!channel.accept(fragment(3, 0, 1224, 2000), output, now), "Missing tail accepted");
-    require(!channel.accept(fragment(3, 1224, 776, 2000), output, now + 3s), "Expired fragment retained");
-    require(!channel.accept(fragment(4, 3999, 2), output, now + 3s), "Overflow accepted");
 }
 
 void test_protocol_selection()
@@ -574,7 +544,7 @@ int main()
         test_message_size_estimate();
         test_udp_session_header();
         test_mtu_schedule();
-        test_udp_fragments();
+        test_udp_limits();
         test_protocol_selection();
         std::cout << "[PASS] relay framing, UDP session header, and validation\n";
         return 0;
