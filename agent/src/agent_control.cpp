@@ -79,28 +79,19 @@ asio::awaitable<void> AgentControl::discovery_loop()
             }
         }
 
-        if (!config_.forwards.empty())
+        // Producers sample only the primary. Only consumers query topology and services.
+        try
         {
-            try
-            {
-                if (!co_await routing_.refresh_probes())
-                {
-                    continue;
-                }
-            }
-            catch (const std::exception &exception)
-            {
-                PROXY_ERROR_PRINT("Routing refresh failed reason=%s", exception.what());
-            }
-            if (!running_)
-            {
-                break;
-            }
+            if (!co_await routing_.refresh_probes())
+                continue;
         }
+        catch (const std::exception &exception)
+        {
+            PROXY_ERROR_PRINT("Routing refresh failed reason=%s", exception.what());
+        }
+        if (!running_)
+            break;
 
-        // A Producer without forwards can sleep until a rejection needs a retry.
-        if (config_.forwards.empty())
-            next_poll = registrations_.empty() ? Clock::time_point::max() : Clock::now() + interval;
         discovery_timer_.expires_at(next_poll);
         const auto [error] = co_await discovery_timer_.async_wait(use_nothrow_awaitable);
         if (error && error != asio::error::operation_aborted)
@@ -187,8 +178,6 @@ void AgentControl::registration_reply(CtrlCommand command, const njson &params)
     if (code == "global_limit" || (code == "name_conflict" && now < registration.conflict_deadline))
     {
         registration.request = 0;
-        if (discovery_timer_.expiry() == Clock::time_point::max())
-            discovery_timer_.cancel();
         PROXY_DEBUG_PRINT("Service registration deferred service=%s/%s reason=%s", service.service.c_str(),
                           protocol.data(), reason.c_str());
         return;
@@ -206,9 +195,9 @@ void AgentControl::connection_ready()
         register_service(key, registrations_[key]);
     }
 
+    update_probe_targets();
     if (!config_.forwards.empty())
     {
-        update_probe_targets();
         query_services();
         query_topology();
     }
@@ -218,12 +207,8 @@ void AgentControl::connection_closed()
 {
     registrations_.clear();
     asio::post(transfer_executor_, [&forwarder = forwarder_] { forwarder.control_disconnected(); });
-    if (config_.forwards.empty())
-    {
-        return;
-    }
-
     routing_.invalidate_snapshot();
+    discovery_timer_.cancel();
     for (auto &[service, location] : service_locations_)
     {
         location = ServiceLocation{};

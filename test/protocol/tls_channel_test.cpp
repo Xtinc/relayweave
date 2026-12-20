@@ -1,3 +1,4 @@
+#include "icmp.h"
 #include "test_data.h"
 #include "tls_channel.h"
 
@@ -179,17 +180,29 @@ void test_success_and_start_contract(const DataFiles &files)
     configure_client(client_context, files, true);
 
     asio::io_context io;
+    IoRunner runner(io);
+    std::uint16_t ceiling = PathMTU::maximum;
+    for (const auto expected : {PathMTU::fallback, PathMTU::minimum})
+    {
+        auto idle = make_socket_pair(io);
+        auto config = channel_config();
+        config.handshake_timeout = 50ms;
+        auto attempt = std::make_shared<TLSChannel>(std::move(idle.client), client_context, TLSChannelRole::C, config);
+        auto result = asio::co_spawn(io, attempt->start_control(ceiling, "localhost"), asio::use_future);
+        require(failed(result) && ceiling == expected, "Handshake timeout did not lower the next control MTU");
+    }
+
     auto sockets = make_socket_pair(io);
     auto client =
         std::make_shared<TLSChannel>(std::move(sockets.client), client_context, TLSChannelRole::C, channel_config());
     auto server =
         std::make_shared<TLSChannel>(std::move(sockets.server), server_context, TLSChannelRole::S, channel_config());
 
-    auto client_start = asio::co_spawn(io, client->start("localhost"), asio::use_future);
+    auto client_start = asio::co_spawn(io, client->start_control(ceiling, "localhost"), asio::use_future);
     auto server_start = asio::co_spawn(io, server->start({}), asio::use_future);
-    IoRunner runner(io);
     client_start.get();
     server_start.get();
+    require(ceiling == PathMTU::maximum, "Successful control handshake did not reset the MTU ceiling");
 
     auto closed = asio::co_spawn(io, client->async_wait_closed(), asio::use_future);
     require(closed.wait_for(50ms) == std::future_status::timeout,

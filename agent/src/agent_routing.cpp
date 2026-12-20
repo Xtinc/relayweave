@@ -235,21 +235,18 @@ std::optional<RouteGraph::Path> AgentRouting::best_path(const std::string &desti
         return std::nullopt;
 
     // Charge each departing Node on its outgoing edges. The destination is common to all candidates.
-    RouteGraph graph;
-    if (max_nodes_ > 1 && elapsed < SNAPSHOT_EXPIRY)
-    {
-        for (const auto &[source, node] : snapshot_.nodes)
+    const auto outgoing = [&](const std::string &source, auto visit) {
+        const auto it = snapshot_.nodes.find(source);
+        if (it == snapshot_.nodes.end() || !it->second.fresh(elapsed))
+            return;
+        const auto &node = it->second;
+        for (const auto &[target, link] : node.outgoing)
         {
-            if (!node.fresh(elapsed))
-                continue;
-            for (const auto &[target, link] : node.outgoing)
-            {
-                if (const auto cost = routing_cost(link.quality, link.current_age(elapsed)))
-                    graph.add_link(source, target, *cost + node.bandwidth_penalty);
-            }
+            if (const auto cost = routing_cost(link.quality, link.current_age(elapsed)))
+                visit(target, *cost + node.bandwidth_penalty);
         }
-    }
-    auto route = graph.shortest_path(entries, destination, max_nodes_);
+    };
+    auto route = RouteGraph::shortest_path(entries, destination, max_nodes_, outgoing);
     if (route)
     {
         const auto terminal = snapshot_.nodes.find(destination);

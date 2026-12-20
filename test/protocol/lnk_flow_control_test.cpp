@@ -2,7 +2,7 @@
 #include "platform.h"
 #include "flow_test_io.h"
 #include "tls_channel.h"
-#include "udp_limits.h"
+#include "udp_channel.h"
 #include "flow_test_state.h"
 #include <future>
 #include <iostream>

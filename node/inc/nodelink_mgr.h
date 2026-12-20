@@ -5,7 +5,7 @@
 #include "cluster_mgr.h"
 #include "flow_protocol.h"
 #include "topology.h"
-#include "udp_limits.h"
+#include "udp_channel.h"
 #include <map>
 #include <tuple>
 
@@ -101,12 +101,14 @@ class NodeLinkMgr
      * @brief Observe local Flow invalidation on every Node, including the master; never initiates closure.
      * @param epoch Cluster membership epoch that authorizes this Flow.
      * @param id Flow ID to watch within the supplied epoch.
+     * @param timeout Bound only this wait. Zero waits indefinitely.
      * @return Local closure reason, or "flow closed" if no local Flow matches the epoch and ID.
      * @pre Called on control_io; cancelling this wait does not close a healthy Flow.
      * @details Does not wait for path release or join business I/O. NodeSession drains its transfer task
      * separately; close_flow() waits for path release on the master.
      */
-    asio::awaitable<std::string> wait_flow_closed(std::uint64_t epoch, std::uint64_t id);
+    asio::awaitable<std::string> wait_flow_closed(std::uint64_t epoch, std::uint64_t id,
+                                                   std::chrono::steady_clock::duration timeout = {});
     /**
      * @brief Stop transactions and protocol work; every normal return guarantees all tasks drained.
      * @return True after successful shutdown; false for handled errors. Every normal return guarantees
@@ -142,6 +144,7 @@ class NodeLinkMgr
         // Freeze membership for selection and invalidation; selected addresses are derived from it.
         NodeAddress left_member;
         NodeAddress right_member;
+        asio::ip::address udp_peer{}; // Local endpoint only, never sent to the master.
     };
     /** @brief Retain validated path parameters without a JSON runtime mirror. */
     struct FlowParams

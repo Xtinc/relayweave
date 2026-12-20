@@ -191,6 +191,17 @@ def exercise(net, tmp):
     if "Route forced=true service=udp/udp" not in (tmp / "x.log").read_text():
         raise AssertionError("UDP did not use the configured route")
 
+    # Observe the Producer's own requests after startup, excluding the initial batch.
+    with net.enter("c"):
+        run("nft", "-f", "-", input="""
+table netdev producer_probes {
+    chain received {
+        type filter hook ingress device "cy" priority -500;
+        icmp type echo-request ip length 40 counter
+        icmp type echo-request ip length 1500 counter
+    }
+}
+""")
     # Keep the original association alive through a full periodic PMTU refresh.
     net.set_mtu("ab", 1500)
     net.set_mtu("bc", 1500)
@@ -199,6 +210,11 @@ def exercise(net, tmp):
         if datagram(client, target, seq) != peer:
             raise AssertionError("Original UDP association was replaced")
     exchange(pair)
+    with net.enter("c"):
+        report = run("nft", "list", "table", "netdev", "producer_probes")
+        rtt, mtu = map(int, re.findall(r"counter packets (\d+)", report))
+        if rtt < 60 or not mtu:
+            raise AssertionError(f"Producer did not refresh its access path: {report}")
     if check_budget(client, 15, 1300) != peer:
         raise AssertionError("Original UDP association was replaced after refresh")
     check_budget(net.endpoint("x", socket.SOCK_DGRAM, 0), 16, 1500)

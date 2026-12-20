@@ -142,7 +142,6 @@ class Forwarder
 
     asio::awaitable<void> accept_stream(StreamForward &forward);
     asio::awaitable<void> receive_local_datagrams(DatagramForwardId forward_id);
-    asio::awaitable<void> send_datagram(AgentSession &relay, std::span<const std::uint8_t> payload);
     asio::awaitable<void> expire_datagrams();
     bool can_start_relay() const noexcept { return relays_.size() < relay_capacity; }
     void start_relay(std::shared_ptr<AgentSession> relay, std::vector<std::string> path = {});

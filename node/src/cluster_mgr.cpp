@@ -1,4 +1,5 @@
-#include "path_mtu.h"
+#include "icmp.h"
+#include "xfr_channel.h"
 #include "cluster_mgr.h"
 #include "relay_node.h"
 #include <algorithm>
@@ -497,7 +498,7 @@ asio::awaitable<void> ClusterMgr::accept_loop()
 
 asio::awaitable<void> ClusterMgr::slave_loop()
 {
-    auto ceiling = pmtu::maximum;
+    auto ceiling = PathMTU::maximum;
     constexpr auto retry_interval = std::chrono::seconds(5);
     while (running_)
     {
@@ -515,7 +516,7 @@ asio::awaitable<void> ClusterMgr::slave_loop()
                     break;
                 }
 
-                co_await pmtu::connect(connect_socket_, endpoints, std::chrono::seconds(5), ceiling);
+                co_await connect_relay(connect_socket_, endpoints, std::chrono::seconds(5), ceiling);
                 if (!running_)
                 {
                     break;
@@ -524,7 +525,7 @@ asio::awaitable<void> ClusterMgr::slave_loop()
                 channel = std::make_shared<TLSChannel>(std::move(connect_socket_), context_, TLSChannelRole::C,
                                                        channel_config_);
                 master_channel_ = channel;
-                co_await pmtu::start_control(*channel, ceiling, config_.address);
+                co_await channel->start_control(ceiling, config_.address);
                 auto member = config_.network_ports.to_params();
                 member["node_id"] = config_.node_id;
                 channel->send(CtrlMessage{CtrlCommand::ClusterJoin, std::move(member)});

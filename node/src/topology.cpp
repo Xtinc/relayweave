@@ -63,7 +63,7 @@ ProbeSet::Metric parse_link(const njson &entry, std::string_view location)
     if (entry.contains("mtu") && !entry.at("mtu").is_null())
     {
         const auto mtu = config::require_unsigned(entry, "mtu");
-        if (mtu < pmtu::minimum || mtu > pmtu::maximum)
+        if (mtu < PathMTU::minimum || mtu > PathMTU::maximum)
         {
             throw std::invalid_argument("invalid link MTU");
         }
@@ -144,7 +144,7 @@ void Topology::validate_snapshot(const njson &params, std::string_view location)
 }
 
 Topology::Topology(asio::io_context &io_context, std::string node_id, bool master, ClusterMgr &cluster_mgr,
-                   const NodeMetrics &metrics, NodeJournal *journal)
+                   const NodeMetrics &metrics, NodeJournal &journal)
     : io_context_(io_context), node_id_(std::move(node_id)), master_(master), cluster_mgr_(cluster_mgr),
       metrics_(metrics), journal_(journal), wake_timer_(io_context), finished_(io_context.get_executor()), probes_(io_context)
 {
@@ -250,18 +250,15 @@ bool Topology::update_members(const njson &params)
         throw std::invalid_argument("topology.members does not contain this node and master");
     }
 
-    if (journal_)
-    {
-        for (const auto &[id, address] : members_)
-            if (!members.contains(id))
-            {
-                link_levels_.erase(id);
-                journal_->record(NodeJournal::Level::Warn, "cluster.member_left", {id});
-            }
-        for (const auto &[id, address] : members)
-            if (id != node_id_ && !members_.contains(id))
-                journal_->record(NodeJournal::Level::Info, "cluster.member_joined", {id});
-    }
+    for (const auto &[id, address] : members_)
+        if (!members.contains(id))
+        {
+            link_levels_.erase(id);
+            journal_.record(NodeJournal::Level::Warn, "cluster.member_left", {id});
+        }
+    for (const auto &[id, address] : members)
+        if (id != node_id_ && !members_.contains(id))
+            journal_.record(NodeJournal::Level::Info, "cluster.member_joined", {id});
     epoch_ = epoch;
     members_version_ = version;
     master_id_ = master;
@@ -362,8 +359,7 @@ asio::awaitable<void> Topology::run()
     }
     catch (...)
     {
-        if (journal_)
-            journal_->record(NodeJournal::Level::Error, "topology.failed", {"Topology reporting stopped"});
+        journal_.record(NodeJournal::Level::Error, "topology.failed", {"Topology reporting stopped"});
         PROXY_ERROR_PRINT("Topology failed reason=%s", exception_description(std::current_exception()).c_str());
     }
 
@@ -381,7 +377,7 @@ void Topology::record_health(double available, const std::array<std::uint32_t, 3
     if (bandwidth != bandwidth_level_)
     {
         bandwidth_level_ = bandwidth;
-        journal_->record(bandwidth, bandwidth == Level::Info ? "bandwidth.recovered" : "bandwidth.low",
+        journal_.record(bandwidth, bandwidth == Level::Info ? "bandwidth.recovered" : "bandwidth.low",
                          {"Remaining capacity ", std::to_string(static_cast<int>(available * 100)), "%"});
     }
     constexpr std::array names{"Control", "TCP", "UDP"};
@@ -393,7 +389,7 @@ void Topology::record_health(double available, const std::array<std::uint32_t, 3
         if (level != queue_levels_[i])
         {
             queue_levels_[i] = level;
-            journal_->record(level, level == Level::Info ? "queue.recovered" : "queue.delay",
+            journal_.record(level, level == Level::Info ? "queue.recovered" : "queue.delay",
                              {names[i], " queue ", std::to_string(queues[i]), " µs"});
         }
     }
@@ -411,15 +407,15 @@ void Topology::record_health(double available, const std::array<std::uint32_t, 3
         {
             previous = level;
             if (level == Level::Info)
-                journal_->record(level, "link.recovered", {sample.node_id});
+                journal_.record(level, "link.recovered", {sample.node_id});
             else if (lost)
-                journal_->record(level, "link.degraded", {"No recent reply · ", sample.node_id});
+                journal_.record(level, "link.degraded", {"No recent reply · ", sample.node_id});
             else
             {
                 char measurement[96];
                 std::snprintf(measurement, sizeof(measurement), "%sRTT %.1f ms, jitter %.1f ms, loss %.1f%%",
                               a.quality.usable ? "" : "Unusable · ", rtt->mean_ms, rtt->jitter_ms, a.metrics.loss_rate * 100);
-                journal_->record(level, "link.degraded", {measurement, " · ", sample.node_id});
+                journal_.record(level, "link.degraded", {measurement, " · ", sample.node_id});
             }
         }
     }
@@ -431,16 +427,16 @@ void Topology::publish_report()
         return;
 
     const auto delays = metrics_.queue_delays();
+    const auto available = metrics_.available();
     auto samples = probes_.metrics();
-    if (journal_)
-        record_health(metrics_.available(), {delays.control_queue_delay_us, delays.transfer_tcp_queue_delay_us,
-                                             delays.transfer_udp_queue_delay_us}, samples);
+    record_health(available, {delays.control_queue_delay_us, delays.transfer_tcp_queue_delay_us,
+                              delays.transfer_udp_queue_delay_us}, samples);
     ++report_sequence_;
     if (master_)
     {
         reports_.insert_or_assign(node_id_, Report{report_sequence_, Clock::now(), delays.control_queue_delay_us,
                                                    delays.transfer_tcp_queue_delay_us, delays.transfer_udp_queue_delay_us,
-                                                   metrics_.available(), std::move(samples)});
+                                                   available, std::move(samples)});
         snapshot_.reset();
         return;
     }
@@ -455,7 +451,7 @@ void Topology::publish_report()
                                                     {"control_queue_delay_us", delays.control_queue_delay_us},
                                                     {"transfer_tcp_queue_delay_us", delays.transfer_tcp_queue_delay_us},
                                                     {"transfer_udp_queue_delay_us", delays.transfer_udp_queue_delay_us},
-                                                    {"available", metrics_.available()},
+                                                    {"available", available},
                                                     {"links", std::move(links)}}});
 }
 

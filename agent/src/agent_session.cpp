@@ -1,4 +1,5 @@
-#include "path_mtu.h"
+#include "icmp.h"
+#include "platform.h"
 #include "agent_session.h"
 #include "forwarder.h"
 #include "xfr_channel.h"
@@ -323,8 +324,18 @@ asio::awaitable<void> AgentSession::attach()
         auto message = RelayAttach::to_msg(attachment);
         if (address.address().is_v4())
         {
-            const auto mtu = co_await asio::co_spawn(probes, pmtu::estimate(address.address().to_v4()),
-                                                      asio::use_awaitable);
+            auto mtu = co_await asio::co_spawn(probes, ICMP::estimate(address.address().to_v4(), deadline),
+                                                asio::use_awaitable);
+            if (!reason.empty())
+                throw asio::system_error(asio::error::operation_aborted);
+#if RELAYWEAVE_PLATFORM_LINUX
+            // A connected socket can already know a smaller route MTU even when ICMP is unavailable.
+            int route_mtu = 0;
+            socklen_t length = sizeof(route_mtu);
+            if (::getsockopt(sockets.transfer.native_handle(), IPPROTO_IP, IP_MTU, &route_mtu, &length) == 0 &&
+                route_mtu >= PathMTU::minimum && route_mtu < mtu)
+                mtu = static_cast<std::uint16_t>(route_mtu);
+#endif
             const auto access = UdpLimits::budget(mtu, false);
             UdpLimits{access, access}.write(*message.params);
         }
@@ -341,8 +352,8 @@ asio::awaitable<void> AgentSession::attach()
         auto endpoints = co_await sockets.resolver.async_resolve(
             asio::ip::tcp::v4(), host, std::to_string(port),
             asio::cancel_after(remaining(options.connect_timeout), asio::use_awaitable));
-        co_await pmtu::connect(sockets.transfer, endpoints, remaining(options.connect_timeout),
-                               pmtu::maximum, probes);
+        co_await connect_relay(sockets.transfer, endpoints, remaining(options.connect_timeout),
+                               PathMTU::maximum, probes);
         attachment.connection_id.emplace();
         co_await asio::async_read(sockets.transfer, asio::buffer(*attachment.connection_id),
                                   asio::cancel_at(deadline, asio::use_awaitable));

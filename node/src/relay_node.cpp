@@ -12,7 +12,7 @@ RelayNode::RelayNode(asio::io_context &control_io, asio::io_context &transfer_tc
       config_(std::move(config)), ssl_context_(ssl_context), control_acceptor_(control_executor_),
       control_sessions_done_(control_executor_), relays_done_(control_executor_),
       registry_(config_.control.max_connections, config_.control.max_services,
-                config_.control.max_services_per_session, &journal_),
+                config_.control.max_services_per_session, journal_),
       relay_id_allocator_(std::make_shared<RelayIdAllocator>()),
       tcp_pipeline_(std::make_shared<StreamPipeline>(
           transfer_tcp_executor_, relay_id_allocator_, config_.tcp.address, config_.tcp.port,
@@ -47,7 +47,7 @@ RelayNode::RelayNode(asio::io_context &control_io, asio::io_context &transfer_tc
                                              registry_, config_.bandwidth_mbps);
     topology_ =
         std::make_unique<Topology>(control_io, config_.cluster.node_id,
-                                   config_.cluster.role == ClusterConfig::Role::Master, *cluster_mgr_, *metrics_, &journal_);
+                                   config_.cluster.role == ClusterConfig::Role::Master, *cluster_mgr_, *metrics_, journal_);
     nodelink_mgr_ =
         std::make_unique<NodeLinkMgr>(control_executor_, cluster_data_executor_, config_.cluster, config_.tcp.address,
                                       config_.datagram.address, *cluster_mgr_, *topology_);

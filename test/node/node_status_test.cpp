@@ -23,7 +23,7 @@ void verify_service_ownership()
     auto first = std::make_shared<TLSChannel>(asio::ip::tcp::socket(io), ssl, TLSChannelRole::S);
     auto second = std::make_shared<TLSChannel>(asio::ip::tcp::socket(io), ssl, TLSChannelRole::S);
     NodeJournal journal;
-    RegistryMgr registry(2, 3, 2, &journal);
+    RegistryMgr registry(2, 3, 2, journal);
     const auto a = registry.add(first);
     const auto b = registry.add(second);
     require(a && b && a != b && registry.full() && registry.find_session(a) == first &&
@@ -39,7 +39,8 @@ void verify_service_ownership()
     require(original && add(a, "a") == Result::Registered &&
                 registry.find_service("a")->traffic == original->traffic &&
                 registry.register_service(a, "a", RelayProtocol::Udp) == Result::NameConflict &&
-                add(b, "a") == Result::NameConflict && add(b, "extra") == Result::GlobalLimitReached,
+                add(b, "a") == Result::NameConflict && add(b, "extra") == Result::GlobalLimitReached &&
+                add(a, "extra") == Result::SessionLimitReached,
             "Full registry lost registration identity or limits");
     require(registry.service_names() == std::vector<std::string>{"a", "m", "z"} &&
                 registry.traffic_report().at(1).at("service") == "m", "Registry output is not ordered");

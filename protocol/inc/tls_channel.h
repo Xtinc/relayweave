@@ -164,6 +164,9 @@ class TLSChannel : public std::enable_shared_from_this<TLSChannel>
     ~TLSChannel();
 
     asio::awaitable<void> start(std::string verify_host, std::optional<std::string> sni_name = std::nullopt);
+    // On a control handshake timeout, tighten the MTU ceiling for the next TCP connection.
+    asio::awaitable<void> start_control(std::uint16_t &ceiling, std::string host,
+                                        std::optional<std::string> sni = std::nullopt);
     // Request closure without starting a waiter; the connection owner drains it.
     void disconnect();
     asio::awaitable<void> async_disconnect();

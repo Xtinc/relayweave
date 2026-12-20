@@ -1,3 +1,4 @@
+#include "icmp.h"
 #include "udp_channel.h"
 #include "platform.h"
 #include "xfr_channel.h"
@@ -8,6 +9,7 @@
 #include <stdexcept>
 
 #if RELAYWEAVE_PLATFORM_LINUX
+#include <netinet/tcp.h>
 #include <pthread.h>
 #endif
 
@@ -21,6 +23,73 @@ void set_current_thread_name(const char *name)
 #else
     (void)name;
 #endif
+}
+
+asio::awaitable<asio::error_code> connect_relay_endpoint(tcp::socket &socket, tcp::endpoint peer,
+                                                        std::chrono::steady_clock::time_point deadline,
+                                                        std::uint16_t ceiling, asio::any_io_executor probes)
+{
+    asio::error_code error;
+    socket.close(error);
+    socket.open(peer.protocol(), error);
+    if (error)
+    {
+        co_return error;
+    }
+    if (peer.address().is_v4())
+    {
+        const auto address = peer.address().to_v4();
+        const auto initial = co_await (probes ? asio::co_spawn(probes, ICMP::estimate(address, deadline),
+                                                                asio::use_awaitable)
+                                               : ICMP::estimate(address, deadline));
+        if (!socket.is_open()) // Cancelled while switching executors.
+        {
+            co_return asio::error::operation_aborted;
+        }
+        const auto mtu = std::min(ceiling, initial);
+#if RELAYWEAVE_PLATFORM_LINUX
+        const int mss = mtu - 40;
+        if (::setsockopt(socket.native_handle(), IPPROTO_TCP, TCP_MAXSEG, &mss, sizeof(mss)) != 0)
+        {
+            throw std::system_error(errno, std::system_category(), "TCP_MAXSEG");
+        }
+#elif RELAYWEAVE_PLATFORM_WINDOWS && defined(IP_USER_MTU)
+        // Winsock takes the full IPv4 packet size. TCP_MAXSEG is read-only.
+        const DWORD limit = mtu;
+        if (::setsockopt(socket.native_handle(), IPPROTO_IP, IP_USER_MTU,
+                         reinterpret_cast<const char *>(&limit), sizeof(limit)) == SOCKET_ERROR)
+        {
+            PROXY_DEBUG_PRINT("IP_USER_MTU unavailable error=%d", ::WSAGetLastError());
+        }
+#endif
+    }
+    if (std::chrono::steady_clock::now() >= deadline)
+    {
+        co_return asio::error::timed_out;
+    }
+    auto [ec] = co_await socket.async_connect(peer, asio::cancel_at(deadline, use_nothrow_awaitable));
+    co_return ec;
+}
+
+asio::awaitable<tcp::endpoint> connect_relay(tcp::socket &socket, const tcp::resolver::results_type &endpoints,
+                                             std::chrono::steady_clock::duration timeout, std::uint16_t ceiling,
+                                             asio::any_io_executor probes)
+{
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    asio::error_code last = asio::error::host_not_found;
+    for (const auto &entry : endpoints)
+    {
+        last = co_await connect_relay_endpoint(socket, entry.endpoint(), deadline, ceiling, probes);
+        if (!last)
+        {
+            co_return entry.endpoint();
+        }
+        if (last == asio::error::operation_aborted || std::chrono::steady_clock::now() >= deadline)
+        {
+            break;
+        }
+    }
+    throw asio::system_error(last, "connect relay peer");
 }
 
 void TrafficCounter::add(std::size_t bytes) noexcept

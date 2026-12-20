@@ -1,7 +1,7 @@
 #ifndef RELAYWEAVE_NODE_COMMON_H
 #define RELAYWEAVE_NODE_COMMON_H
 
-#include "udp_limits.h"
+#include "udp_channel.h"
 #include "async_event.h"
 #include "tls_channel.h"
 #include "xfr_channel.h"

@@ -451,30 +451,56 @@ void test_udp_session_header()
             "UDP payload limit does not reserve room for the session header");
 }
 
-void test_mtu_and_fragments()
+void test_mtu_schedule()
 {
-    for (unsigned mtu = 576; mtu <= 1500; ++mtu)
+    using namespace std::chrono_literals;
+    const auto now = PathMTU::Clock::now();
+    PathMTU path;
+    auto tick = [&](bool ok) {
+        path.sent();
+        return path.next(ok, now);
+    };
+    require(tick(false).empty(), "A failed ordinary echo launched size probes");
+    const auto initial = tick(true);
+    require(initial.size() == 7, "The first reply did not launch a cold batch");
+    require(tick(true).empty(), "A second RTT started a duplicate batch");
+    for (auto it = initial.rbegin(); it != initial.rend(); ++it)
+        path.record(*it, *it <= 1300, *it > 1300 ? 1300 : 0, now);
+    require(!path.pending() && path.measured(now) == 1300, "Reordered replies lost the largest confirmed size");
+    for (unsigned sent = 4; sent < 60; ++sent)
+        require(tick(true).empty(), "PMTU refresh was triggered before 60 ordinary echoes");
+
+    const auto refresh = tick(true);
+    require(refresh.size() == 1 && refresh.front() == 1500, "Missing single-size refresh on the 60th echo");
+    path.record(1500, false, 1372, now);
+    require(path.measured(now) == 1300, "An unconfirmed hint replaced the cached value");
+    const auto hinted = tick(true);
+    require(hinted.size() == 1 && hinted.front() == 1372, "A router hint did not advance on the next tick");
+    path.record(1372, true, 0, now);
+    require(path.measured(now) == 1372 && tick(true).empty(), "A confirmed router hint did not finish the refresh");
+    require(!path.measured(now + 121s), "An expired measurement remained usable");
+
+    // Exercise the real batch and subsequent RTT ticks for every IPv4 boundary, including total loss.
+    for (unsigned mtu = PathMTU::minimum - 1; mtu <= PathMTU::maximum; ++mtu)
     {
-        pmtu::Search search;
-        unsigned count = 0;
-        while (const auto size = search.next())
+        PathMTU silent;
+        for (unsigned round = 0;; ++round)
         {
-            require(++count <= 16, "PMTU search failed to converge");
-            search.record(size <= mtu);
+            silent.sent();
+            const auto sizes = silent.next(true, now);
+            if (sizes.empty())
+                break;
+            require(round < 16 && (round == 0 || sizes.size() == 1), "Invalid incremental MTU search");
+            for (auto size : sizes)
+                silent.record(size, size <= mtu, 0, now);
         }
-        require(search.confirmed() == mtu, "PMTU search lost a non-standard boundary");
+        require(!silent.pending() && silent.measured(now) == (mtu < PathMTU::minimum ? 0 : mtu),
+                "Silent loss produced an incorrect path MTU");
     }
-    pmtu::Search hint;
-    hint.record(false, 1300);
-    require(hint.next() == 1300 && !hint.confirmed(), "Router hint used without confirmation");
-    hint.record(true);
-    require(!hint.next() && hint.confirmed() == 1300, "Confirmed router hint lost");
-    pmtu::Search blocked;
-    while (blocked.next())
-    {
-        blocked.record(false);
-    }
-    require(!blocked.confirmed(), "Silent ICMP was reported as a measured MTU");
+}
+
+void test_udp_fragments()
+{
     require(UdpLimits::budget(1300, false) == 1256 && UdpLimits::budget(1300, true) == 1224,
             "UDP headers were counted incorrectly");
     njson params = njson::object();
@@ -547,7 +573,8 @@ int main()
         test_message_fragmentation();
         test_message_size_estimate();
         test_udp_session_header();
-        test_mtu_and_fragments();
+        test_mtu_schedule();
+        test_udp_fragments();
         test_protocol_selection();
         std::cout << "[PASS] relay framing, UDP session header, and validation\n";
         return 0;

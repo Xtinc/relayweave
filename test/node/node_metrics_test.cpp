@@ -1,4 +1,5 @@
 #include "node_control.h"
+#include "node_journal.h"
 #include "registry_mgr.h"
 #include "flow_protocol.h"
 #include "member_access.h"
@@ -22,7 +23,8 @@ static void verify_bandwidth(bool transit)
     asio::io_context tcp(1);
     asio::io_context udp(1);
     asio::io_context data(1);
-    RegistryMgr registry(8, 8, 8);
+    NodeJournal journal;
+    RegistryMgr registry(8, 8, 8, journal);
     asio::ssl::context ssl(asio::ssl::context::tls);
     auto session = std::make_shared<TLSChannel>(asio::ip::tcp::socket(control), ssl, TLSChannelRole::S);
     const auto id = registry.add(session);

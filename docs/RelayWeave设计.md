@@ -449,7 +449,7 @@ AgentControl 在 control_io 上为每个待确认或待重试的服务保存一�
 | global_limit | 在每个发现周期重试，直至成功或连接关闭 |
 | session_limit、registry_stopped 或未知错误 | 记录错误，当前连接不再重试 |
 
-注册重试与服务发现共用 5 秒周期和 `discovery_timer_`。已发出请求的服务等待回复，只有明确可重试的失败才重新提交。纯 Producer 不轮询拓扑或探测，没有待处理注册时休眠。断线和停止清空注册记录，主控重新就绪后按配置顺序重新注册。缺少 `code` 时记录错误，不解析诊断文本。
+注册重试与服务发现共用 5 秒周期和 `discovery_timer_`。已发出请求的服务等待回复，只有明确可重试的失败才重新提交。纯 Producer 只探测主节点，在主控连接断开时移除目标，不轮询拓扑或服务位置。断线和停止清空注册记录，主控重新就绪后按配置顺序重新注册。缺少 `code` 时记录错误，不解析诊断文本。
 
 #### 3.2.2 节点地址发布与 Agent 服务发现全流程
 
@@ -664,7 +664,7 @@ flowchart TD
 
 ### 4.1 主动探测与指标采集 (ProbeSet & ICMP)
 
-链路测量由 `route/src/probe_set.cpp` 和 `route/src/icmp.cpp` 协同完成：
+链路测量由 `route/src/probe_set.cpp` 和 `protocol/src/icmp.cpp` 协同完成：
 1. **ICMP 质量探测与 NodeLink 保活**：
    - Linux 环境下通过原始套接字（Raw Socket）周期发送 ICMP Echo Request 报文，测量往返时延（RTT），探测周期 1 秒、超时 800ms。
    - 跨节点物理链路通过在既有 NodeLink 上发送轻量级定长 `Ping` 二进制帧进行保活，独立于 ICMP 链路质量统计。
@@ -674,15 +674,16 @@ flowchart TD
 
 #### 4.1.1 IPv4 路径 MTU
 
-探测目标是每段中继的实际 IPv4 对端。结果反映这一段底层路由能通过的报文大小，无法定位运营商内部的具体路由器。每个串行控制 `io_context` 只打开一个原始 ICMP 套接字，接收循环按标识和序号匹配请求。质量采样、TCP 和 UDP 按 IPv4 地址共用同一份 PMTU 记录。重建探测组时只复制质量统计和发送计数，PMTU 记录仍由控制线程的地址缓存持有。
+探测目标是每段中继的实际 IPv4 对端。结果反映这一段底层路由能通过的报文大小，无法定位运营商内部的具体路由器。每个串行控制 `io_context` 共用一个原始 ICMP 套接字、一个接收循环和一个请求超时定时器。接收循环逐包按标识和序号匹配请求，在最后一组采样结束且待处理请求清空后退出。质量采样、TCP 和 UDP 按 IPv4 地址共用同一份 PMTU 记录。重建探测组时只复制质量统计和发送计数，PMTU 记录仍由控制线程的地址缓存持有。
 
-- **建连时**，按对端地址查缓存。没有有效值时直接使用 1200 字节，后台快速探测最多用 300 ms，建连不等回包。同一地址同时只进行一次尺寸搜索。主动 TCP 连接和 Agent 的 UDP 接入段通过 `pmtu::estimate` 取值，UDP 中继段在建立 Flow 时读取相邻节点的测量值。后续测量仅供新连接使用。
-- **周期采样时**，`ICMP::schedule` 每秒发送小包，同时检查同一地址的 MTU 是否需要刷新。只有小包参与链路质量统计。成功测量后 60 秒开始刷新，刷新期间可继续使用上次结果，满 120 秒失效。整轮失败后至少等待 5 秒再试。未列入质量采样的地址只在建连时按需触发后台刷新。
+- **首次建连**先查实际 IPv4 对端的缓存。未命中时，`ICMP::estimate` 先发一个 IPv4 总长 40 字节的普通 Echo，收到应答后才依次发出常用尺寸的探测包，各尺寸独立等待回包。同一对端的并发建连共享探测，每个调用者最多等待剩余建连时间的三分之一，且不超过 500 ms。首个尺寸应答小于 1500 时，在预算内再留最多 10 ms 接收乱序应答。没有确认值时回退到 1200 字节，单个等待者超时不影响其他调用者。
+- **周期采样**由 `ICMP::schedule` 每秒触发。每组只启动一个调度协程，在周期的前 200 ms（周期减去超时）内依次向各目标发送普通 Echo。发送下一个目标无需等待上一个目标的回复。每个 IPv4 地址独立累计普通 Echo 发送次数，只有普通包参与链路质量统计。每发 60 个普通包启动一轮刷新，若本次未收到普通应答，则等下一次成功时启动。先试 1500，后续每次普通探测成功时最多追加一个候选尺寸。首次探测后仍需缩小的区间也按此方式推进。没有普通应答时不发起尺寸探测。确认值保留 120 秒。
+- **应用测量值**时，主动 TCP 连接和 Agent UDP 接入段按实际地址取值。Linux 上已连接的 UDP 套接字还用内核报告的 `IP_MTU` 限制上限。UDP NodeLink 准备时按解析出的实际地址预热缓存。建立 Flow 时直接读取测量值，未命中时复用或发起探测，本次立即使用回退值。后续测量只供新连接和新会话使用。
 - **TCP 分段**由内核执行。主控、集群控制、Agent 数据连接和 TCP NodeLink 都只在主动建连前设置一次上限，取对端估计值和重试上限中的较小值。主控及集群握手超时后，重连依次收紧到 1200、576 字节。应用不会再修改已建立连接的上限。
   - Linux 在握手前通过 `TCP_MAXSEG = MTU - 40` 限制发送分段并向对端通告 MSS。
   - Windows 通过 `IP_USER_MTU` 设置主动端发送的 IPv4 包长上限。被动端的发送分段由系统管理。系统不支持该选项时保留默认行为。
 
-Linux 和 Windows 发送带 DF 的 Echo，IPv4 总长限定为 576～1500 字节。先尝试 1500，再按下一跳提示或常用尺寸缩小区间，最终二分查找。收到 ICMP Type 3 Code 4 时核对引用报文的目的地址和请求头。只有匹配的完整 Echo Reply 才提高已确认下界。周期搜索使用本次质量采样的截止时间，同一尺寸连续 3 次无响应才缩小上界，未完成的搜索在下一次采样时继续。
+Linux 和 Windows 发送带 DF 的 Echo，IPv4 总长限定为 576～1500 字节。首次依次发送 1500、1400、1300、1200、1100、1024、576 字节。尺寸探测和普通 Echo 使用相同的收发逻辑，依据标识符和序列号匹配请求。收到 ICMP Type 3 Code 4 时核对引用报文的目的地址和请求头，将下一跳提示作为候选值。只有匹配的完整 Echo Reply 才提高已确认下界。首次批量探测和后续单次探测的超时均为 800 ms。
 
 拓扑快照的有向边字段 `mtu` 以字节为单位，未知为 `null`，不改变路由成本。Dashboard 链路矩阵可切换到 PMTU。ICMP 与业务可能走不同路径，回程也会影响 Echo 结果，因此测量值是路径估计。
 
@@ -690,7 +691,7 @@ Linux 和 Windows 发送带 DF 的 Echo，IPv4 总长限定为 576～1500 字节
 
 ### 4.2 链路质量评估模型 (LinkQuality)
 
-`route/src/link_quality.cpp` 实现了基于**指数加权衰减（EMA）与对数正态综合成本打分**的质量评估器。模型同时维护成功 RTT 的诊断统计与包含失败惩罚的评分统计，输出链路成本、置信度与可用状态，为路径选择提供统一的毫秒级成本尺度。
+`protocol/src/link_quality.cpp` 实现了基于**指数加权衰减（EMA）与对数正态综合成本打分**的质量评估器。模型同时维护成功 RTT 的诊断统计与包含失败惩罚的评分统计，输出链路成本、置信度与可用状态，为路径选择提供统一的毫秒级成本尺度。
 
 #### 4.2.1 指数加权移动平均（EMA）与半衰期设计
 
@@ -862,7 +863,7 @@ $$
 
 ### 4.3 动态图模型与最短路径算法 (RouteGraph)
 
-`route/src/route_graph.cpp` 提供了拓扑图模型与带约束的最短路径求解器。
+`route/inc/route_graph.h` 提供有界最短路径搜索。Agent 直接遍历拓扑快照中当前扩展节点的出边，按查询时刻计算边权，省去临时邻接表。
 
 #### 4.3.1 拓扑快照聚合与发布
 
@@ -2196,10 +2197,13 @@ Commit、Close 和以上回复均不携带 path、addresses、links、transport�
 | **`protocol/inc/flow_protocol.h`**<br>`protocol/src/flow_protocol.cpp` | `FlowProtocol`<br>`FlowState`<br>`FlowStream`<br>`FlowDatagram` | `cluster_data_io` | 逻辑流状态机、端点接口抽象、逐跳信用发布与背压、帧分发管理。 |
 | **`protocol/inc/lnk_channel.h`**<br>`protocol/src/lnk_channel.cpp` | `LnkChannel`<br>`NodeLink`<br>`PooledBuffer`<br>`LnkFrame` | `cluster_data_io` | 物理相邻节点 Socket（TCP/UDP）长连接维护、PMR 缓冲池管理、帧定界。 |
 | **`protocol/inc/fair_queue.h`** | `FairQueue<Tag, T>` | `cluster_data_io` | 物理 TCP NodeLink 上的流标签交错插入近似公平调度器。 |
-| **`protocol/inc/tls_channel.h`**<br>`protocol/src/tls_channel.cpp` | `TLSChannel`<br>`PeerBlacklist` | 连接或监听入口所属执行域 | mTLS 控制通道与帧读取、业务 RPK 认证配置，以及各 TCP 入口独立的 IPv4 违规计数与临时封禁。 |
+| **`protocol/inc/tls_channel.h`**<br>`protocol/src/tls_channel.cpp` | `TLSChannel`<br>`PeerBlacklist` | 连接或监听入口所属执行域 | mTLS 控制通道、握手超时后的重试上限、帧读取、业务 RPK 认证配置，以及各 TCP 入口独立的 IPv4 违规计数与临时封禁。 |
 | **`protocol/inc/dualindex_map.h`** | `DualIndexMap` | 调用方串行访问 | 唯一主键查询、按副键限制容量和整组删除、按主键有序遍历。 |
-| **`route/inc/link_quality.h`**<br>`route/src/link_quality.cpp` | `LinkQuality` | `control_io` | 基于 EMA 与打分截断的单尺度网络链路质量评估器。 |
-| **`route/inc/route_graph.h`**<br>`route/src/route_graph.cpp` | `RouteGraph` | `control_io` | 有向加权图模型，执行带 `relay_penalty` 的多源分层最短路径搜索。 |
+| **`protocol/inc/icmp.h`**<br>`protocol/src/icmp.cpp` | `ICMP` | `control_io` | 共享 Echo 收发、周期采样、MTU 搜索和按地址缓存。 |
+| **`protocol/inc/xfr_channel.h`**<br>`protocol/src/xfr_channel.cpp` | `connect_relay`、`connect_relay_endpoint` | 连接所属执行器 | 主动 TCP 建连、MSS 上限和双向流转发。 |
+| **`protocol/inc/udp_channel.h`**<br>`protocol/src/udp_channel.cpp` | `UdpLimits`、`UdpChannel` | 控制与 UDP 传输执行器 | 交换方向载荷上限，按会话处理数据报。 |
+| **`protocol/inc/link_quality.h`**<br>`protocol/src/link_quality.cpp` | `LinkQuality` | `control_io` | 基于 EMA 与打分截断的单尺度网络链路质量评估器。 |
+| **`route/inc/route_graph.h`** | `RouteGraph` | `control_io` | 有向加权图模型，执行带 `relay_penalty` 的多源分层最短路径搜索。 |
 | **`node/inc/relay_node.h`**<br>`node/src/relay_node.cpp` | `RelayNode` | 组合根 (协调四执行域) | Node 进程组合根。管理四执行域生命周期、监听器启动与停机排空。 |
 | **`node/inc/node_session.h`**<br>`node/src/node_session.cpp` | `NodeSession` / `SingleSession` / `MultiSession` / `SessionTransfer` | `control_io` / 对应传输执行域 | 控制会话与其单次启动的传输任务；同一模块维护建立、确认、转发及收尾。 |
 | **`node/inc/node_common.h`** | `RelayTransport` | 对应传输执行域 | StreamPipeline / DatagramMgr 的纯虚会话资源接口；使用者借用，不拥有管理器。 |

@@ -39,7 +39,7 @@ void UdpChannel::configure(DatagramHeader::Buffer header, std::size_t limit)
 
 void UdpChannel::activate(Socket &socket, const UdpLimits &limits, bool producer)
 {
-    const auto ceiling = UdpLimits::budget(pmtu::maximum, limit_ == LnkFrameHeader::maximum_payload);
+    const auto ceiling = UdpLimits::budget(PathMTU::maximum, limit_ == LnkFrameHeader::maximum_payload);
     budget_ = std::min(producer ? limits.reverse : limits.forward, ceiling);
     if (!budget_)
     {

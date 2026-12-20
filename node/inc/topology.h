@@ -30,18 +30,11 @@ class Topology
      * @param master True when this Node aggregates member reports as cluster master.
      * @param cluster_mgr Node-owned cluster manager borrowed for membership and report exchange.
      * @param metrics Node-owned metrics provider borrowed for control-side snapshots.
-     * @param journal Optional control-side sink for membership and health transitions.
+     * @param journal Node-owned journal of membership and health transitions.
      */
     Topology(asio::io_context &io_context, std::string node_id, bool master, ClusterMgr &cluster_mgr,
-             const NodeMetrics &metrics, NodeJournal *journal = nullptr);
+             const NodeMetrics &metrics, NodeJournal &journal);
 
-    /** @brief Query a local outgoing interface measurement during Flow installation on control_io.
-     * @param peer Selected adjacent Node ID. @return Confirmed IPv4 PMTU in bytes or zero if unknown. */
-    std::uint16_t mtu(const std::string &peer) const
-    {
-        const auto sample = probes_.metric(peer);
-        return sample ? sample->mtu : 0;
-    }
     /** @brief Start the reporting task once during bootstrap or on control_io. */
     void start();
     /** @brief Stop and drain probes and reporting. Propagate any drain failure to every waiter. */
@@ -147,7 +140,7 @@ class Topology
     bool master_;
     ClusterMgr &cluster_mgr_;
     const NodeMetrics &metrics_;
-    NodeJournal *journal_;
+    NodeJournal &journal_;
     NodeJournal::Level bandwidth_level_ = NodeJournal::Level::Info;
     std::array<NodeJournal::Level, 3> queue_levels_{};
     std::map<std::string, NodeJournal::Level> link_levels_;

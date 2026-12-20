@@ -71,16 +71,16 @@ build/test/tools/test_tls_channel_peer client localhost 18443
 
 ## Linux 路径 MTU 验证
 
-需要启用用户和网络命名空间，并安装 `unshare`、`ip`、`ethtool` 和 `nft`。在项目根目录执行以下命令。
+需要启用用户和网络命名空间，并安装 `unshare`、`ip`、`ethtool`、`nft` 和支持 netem 的 `tc`。在项目根目录执行以下命令。
 
 ```console
-cmake --build build --target test_icmp test_udp_relay_integration test_relay_paths
+cmake --build build --target test_icmp test_probe_integration test_udp_relay_integration test_relay_paths
 test/integration/path_mtu_linux.sh build
 ```
 
 脚本仅修改临时网络命名空间。先将回环 MTU 降到 1300，断言 ICMP 探测值并运行单跳和多跳中继，覆盖新旧协议与双向最大数据报。然后恢复到 1500、关闭分段与聚合卸载，静默丢弃超过 1300 字节的 ICMP、TCP 和指定中继地址的 UDP 包。再次运行中继测试，检查 ICMP 超限计数大于零，TCP 和中继 UDP 超限计数均为零。
 
-大包超时期间，脚本还检查连续 4 次小包质量采样均能成功，PMTU 仍显示未知。最后丢弃全部 ICMP，重新启动测试进程，验证冷缓存和 1200 字节保守上限下的 TLS 控制连接及 UDP 中继。`probe_integration` 检查共享套接字数量、冷启动保守值、并发查缓存、重建探测组时的测量复用与取消排空。Linux 还会读取两条 TCP 连接两端的实际 MSS，验证缓存命中后新连接提高 MSS，原连接维持初始值。
+大包超时期间，脚本检查连续 4 次小包质量采样均能成功，并确认 PMTU 为 1300。随后在约 100 ms RTT、超过 1100 字节的 ICMP 静默丢包条件下，连续发起 100 次即时查询及三次带时限查询。短时限调用者应提前回退，另外两个应获得 1100，计数器应只观察到一次 40 字节请求和一次 1500 字节请求。最后丢弃全部 ICMP，验证短时限探测独立超时、沉默目标不影响后续发送、关闭时取消的探测不计丢包。重新启动测试进程，验证冷缓存和 1200 字节保守上限下的 TLS 控制连接及 UDP 中继，并确认普通 Echo 无应答时不再发送尺寸探测包。`probe_integration` 还检查共享套接字、建连时的 MSS、重试上限、重建探测组时的测量复用与取消排空。
 
 ### 异构多跳与建连时的固定分片大小
 
@@ -91,7 +91,7 @@ cmake --build build --target relayweave_agent relayweave_node
 python3 test/integration/path_mtu_chain.py build
 ```
 
-四段 veth 链路的初始 MTU 依次为 1500、1400、1300、1500。脚本检查两个中继段双向报文的实际 IPv4 长度，并在重组前丢弃 IP 分片。将两段 NodeLink 都调至 1500 后，保持原 UDP 会话活跃，跨过一次周期刷新，验证原会话仍发 1300 字节的包，新会话采用 1500 字节。随后将第二段降至 1100，刷新后再次建立 UDP 会话并验证报文大小。全程保留原 TLS 连接并检查双向数据完整性。
+四段 veth 链路的初始 MTU 依次为 1500、1400、1300、1500。脚本检查两个中继段双向报文的实际 IPv4 长度，并在重组前丢弃 IP 分片。将两段 NodeLink 都调至 1500 后，保持原 UDP 会话活跃，跨过一次周期刷新，检查纯 Producer 向主节点发出的普通 Echo 和 1500 字节刷新包，验证原会话仍发 1300 字节的包，新会话采用 1500 字节。随后将第二段降至 1100，刷新后再次建立 UDP 会话并验证报文大小。全程保留原 TLS 连接并检查双向数据完整性。
 
 ## 回归边界与整理原则
 

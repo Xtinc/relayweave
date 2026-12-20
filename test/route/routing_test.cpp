@@ -30,13 +30,20 @@ struct Link
     double cost;
 };
 
-RouteGraph make_graph(const std::vector<Link> &links)
+struct TestGraph
 {
-    RouteGraph graph;
-    for (const auto &edge : links)
-        graph.add_link(edge.from, edge.to, edge.cost);
-    return graph;
-}
+    std::span<const Link> links;
+
+    auto shortest_path(std::span<const RouteGraph::Entry> entries, std::string_view destination,
+                       std::size_t max_nodes) const
+    {
+        return RouteGraph::shortest_path(entries, destination, max_nodes, [&](const std::string &source, auto visit) {
+            for (const auto &edge : links)
+                if (edge.from == source)
+                    visit(edge.to, edge.cost);
+        });
+    }
+};
 
 struct GraphCase
 {
@@ -181,7 +188,7 @@ std::vector<GraphCase> graph_cases()
     };
 }
 
-std::optional<RouteGraph::Path> path_to(const RouteGraph &graph, std::string_view source,
+std::optional<RouteGraph::Path> path_to(const TestGraph &graph, std::string_view source,
                                        std::string_view destination, std::size_t max_nodes)
 {
     const RouteGraph::Entry entry{std::string(source), 0.0};
@@ -190,7 +197,7 @@ std::optional<RouteGraph::Path> path_to(const RouteGraph &graph, std::string_vie
 
 void run_case(GraphCase &test)
 {
-    const auto graph = make_graph(test.links);
+    const TestGraph graph{test.links};
     const auto result = path_to(graph, test.source, test.destination, test.max_nodes);
     require(result.has_value(), test.id + ": no route found");
     require(result->nodes == test.expected_nodes, test.id + ": wrong path");
@@ -204,7 +211,7 @@ void test_directed_edges()
         link("A", "B", 1.0),
         link("B", "A", 20.0),
     };
-    const auto graph = make_graph(links);
+    const TestGraph graph{links};
     const auto forward = path_to(graph, "A", "B", 2);
     const auto reverse = path_to(graph, "B", "A", 2);
     require(forward && reverse, "directed edges were not both reachable");
@@ -215,7 +222,7 @@ void test_directed_edges()
 void test_multiple_entries()
 {
     const std::vector links{link("A", "D", 5.0), link("B", "D", 5.0), link("D", "E", 1.0)};
-    const auto graph = make_graph(links);
+    const TestGraph graph{links};
     const std::vector<RouteGraph::Entry> entries{{"A", 3.0}, {"B", 3.0}, {"D", 50.0}, {"isolated", 7.0}};
     const auto path = graph.shortest_path(entries, "D", 3);
     require(path && path->nodes == std::vector<std::string>({"A", "D"}), "entry tie was not deterministic");
@@ -223,7 +230,7 @@ void test_multiple_entries()
     require_near(graph.shortest_path(entries, "E", 3).value().cost, 13.0, "second relay penalty was wrong");
     require_near(graph.shortest_path(entries, "D", 1).value().cost, 50.0, "real-node budget did not limit expansions");
     require(!graph.shortest_path(entries, "E", 1), "one-node budget invented a multi-hop path");
-    require_near(RouteGraph{}.shortest_path(entries, "isolated", 1).value().cost, 7.0, "direct access needs topology");
+    require_near(TestGraph{}.shortest_path(entries, "isolated", 1).value().cost, 7.0, "direct access needs topology");
 }
 
 void test_caller_defined_node_limit()
@@ -234,7 +241,7 @@ void test_caller_defined_node_limit()
         link("C", "D", 1.0),
         link("D", "E", 1.0),
     };
-    const auto graph = make_graph(links);
+    const TestGraph graph{links};
     require(!path_to(graph, "A", "E", 4), "four-node query exceeded its limit");
     const auto result = path_to(graph, "A", "E", 5);
     require(result.has_value(), "five-node query did not reach its destination");
@@ -313,7 +320,7 @@ void test_against_exhaustive_search()
         enumerate_paths(links, nodes[destination_index], max_nodes,
                         RouteGraph::Path{{nodes[source_index]}, 0.0}, expected);
 
-        const auto graph = make_graph(links);
+        const TestGraph graph{links};
         const auto actual = path_to(graph, nodes[source_index], nodes[destination_index], max_nodes);
         const auto context = "exhaustive case " + std::to_string(case_index);
         require(actual.has_value() == expected.has_value(), context + ": reachability differs");

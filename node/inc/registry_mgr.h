@@ -55,10 +55,10 @@ class RegistryMgr
      * @param max_sessions Maximum simultaneously registered Agent control sessions.
      * @param max_services Maximum registered service names across this Node.
      * @param max_services_per_session Maximum services owned by one control session.
-     * @param journal Optional sink for service ownership changes. Must outlive this registry.
+     * @param journal Node-owned journal of service ownership changes. Must outlive this registry.
      */
     RegistryMgr(std::size_t max_sessions, std::size_t max_services, std::size_t max_services_per_session,
-                NodeJournal *journal = nullptr);
+                NodeJournal &journal);
 
     /**
      * @brief Return whether admission is blocked by shutdown or the session limit.
@@ -132,7 +132,7 @@ class RegistryMgr
     std::size_t max_sessions_;
     std::size_t max_services_;
     std::size_t max_services_per_session_;
-    NodeJournal *journal_;
+    NodeJournal &journal_;
     std::map<SessionId, std::weak_ptr<ControlSession>> sessions_;
     DualIndexMap<std::string, SessionId, ServiceEntry> services_;
     bool stopped_ = false;

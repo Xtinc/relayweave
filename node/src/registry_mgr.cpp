@@ -24,7 +24,7 @@ RegistryMgr::Diagnostic RegistryMgr::describe(Result result)
 }
 
 RegistryMgr::RegistryMgr(std::size_t max_sessions, std::size_t max_services, std::size_t max_services_per_session,
-                         NodeJournal *journal)
+                         NodeJournal &journal)
     : max_sessions_(max_sessions), max_services_(max_services), max_services_per_session_(max_services_per_session),
       journal_(journal)
 {
@@ -54,8 +54,7 @@ RegistryMgr::SessionId RegistryMgr::add(const ControlSessionPtr &session)
 void RegistryMgr::remove(SessionId id) noexcept
 {
     services_.erase_secondary(id, [this](const auto &name, const ServiceEntry &entry) noexcept {
-        if (journal_)
-            journal_->record(NodeJournal::Level::Info, "service.removed", {name, "/", relay_protocol_name(entry.protocol)});
+        journal_.record(NodeJournal::Level::Info, "service.removed", {name, "/", relay_protocol_name(entry.protocol)});
     });
     sessions_.erase(id);
 }
@@ -76,9 +75,14 @@ RegistryMgr::Result RegistryMgr::register_service(SessionId id, const std::strin
     const bool full = before >= max_services_;
     const auto *entry = services_.try_emplace(service, id, full ? 0 : max_services_per_session_, protocol);
     if (!entry)
-        return full ? Result::GlobalLimitReached : Result::SessionLimitReached;
-    if (journal_ && services_.size() != before)
-        journal_->record(NodeJournal::Level::Info, "service.registered", {service, "/", relay_protocol_name(protocol)});
+    {
+        // Only global capacity can recover while the same session remains registered.
+        if (full && services_.group_size(id) < max_services_per_session_)
+            return Result::GlobalLimitReached;
+        return Result::SessionLimitReached;
+    }
+    if (services_.size() != before)
+        journal_.record(NodeJournal::Level::Info, "service.registered", {service, "/", relay_protocol_name(protocol)});
     return entry->secondary == id && entry->value.protocol == protocol ? Result::Registered : Result::NameConflict;
 }
 

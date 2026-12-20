@@ -1,4 +1,5 @@
 #include "nodelink_mgr.h"
+#include "icmp.h"
 #include "node_common.h"
 #include <algorithm>
 #include <iterator>
@@ -171,6 +172,8 @@ asio::awaitable<void> NodeLinkMgr::receive_events()
                 {
                     continue;
                 }
+                if (event.command == CtrlCommand::LinkPrepared)
+                    endpoint->second.udp_peer = event.udp_peer;
                 auto params = endpoint->second.to_params(config_.node_id);
                 params["stage"] = std::move(event.stage);
                 params["reason"] = std::move(event.reason);
@@ -700,8 +703,7 @@ asio::awaitable<FlowResult> NodeLinkMgr::open_flow(std::vector<std::string> path
             co_return FlowResult{epoch, id, "open", "cluster control submission failed"};
         }
         submitted = true;
-        if (!co_await asio::co_spawn(control_, request.completed.wait(),
-                                     asio::cancel_after(remote_open_timeout, asio::use_awaitable)))
+        if (!co_await request.completed.wait(remote_open_timeout))
         {
             throw asio::system_error(asio::error::operation_aborted);
         }
@@ -999,10 +1001,15 @@ void NodeLinkMgr::handle_flow_command(CtrlCommand type, const njson &p, std::uin
         auto [local, inserted] = local_flows_.try_emplace(id, LocalFlow{std::move(params)});
         if (inserted && spec.transport == RelayProtocol::Udp)
         {
-            const auto outgoing = [&](const std::string &peer) {
-                return peer.empty() ? UdpLimits::largest : UdpLimits::budget(topology_.mtu(peer), true);
+            const auto outgoing = [&](std::uint64_t link) {
+                if (!link)
+                    return UdpLimits::largest;
+                const auto it = local_links_.find(link);
+                if (it == local_links_.end() || !it->second.udp_peer.is_v4())
+                    return UdpLimits::budget(0, true);
+                return UdpLimits::budget(ICMP::estimate_now(control_, it->second.udp_peer.to_v4()), true);
             };
-            local->second.limits = {outgoing(spec.next_peer), outgoing(spec.previous_peer)};
+            local->second.limits = {outgoing(spec.next), outgoing(spec.previous)};
         }
         asio::post(protocol_->executor(), [data = protocol_, spec = std::move(spec)]() mutable {
             try
@@ -1131,8 +1138,7 @@ asio::awaitable<void> NodeLinkMgr::close_flow(std::uint64_t epoch, std::uint64_t
             throw std::runtime_error("flow close request submission failed (cluster send status=" +
                                      std::to_string(static_cast<int>(submitted)) + ")");
         }
-        co_await asio::co_spawn(control_, wait_flow_closed(epoch, id),
-                                asio::cancel_after(flow_close_timeout, asio::use_awaitable));
+        co_await wait_flow_closed(epoch, id, flow_close_timeout);
         co_return;
     }
 
@@ -1153,7 +1159,8 @@ asio::awaitable<void> NodeLinkMgr::close_flow(std::uint64_t epoch, std::uint64_t
     }
 }
 
-asio::awaitable<std::string> NodeLinkMgr::wait_flow_closed(std::uint64_t epoch, std::uint64_t id)
+asio::awaitable<std::string> NodeLinkMgr::wait_flow_closed(std::uint64_t epoch, std::uint64_t id,
+                                                            Clock::duration timeout)
 {
     const auto endpoint = local_flows_.find(id);
     if (endpoint == local_flows_.end() || endpoint->second.params.epoch != epoch)
@@ -1166,7 +1173,7 @@ asio::awaitable<std::string> NodeLinkMgr::wait_flow_closed(std::uint64_t epoch, 
         watch = std::make_shared<CloseNotice>(control_);
         endpoint->second.closure = watch;
     }
-    if (!co_await watch->closed.wait())
+    if (!co_await watch->closed.wait(timeout))
     {
         throw asio::system_error(asio::error::operation_aborted);
     }

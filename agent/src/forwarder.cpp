@@ -291,7 +291,8 @@ asio::awaitable<void> Forwarder::receive_local_datagrams(DatagramForwardId forwa
         }
         try
         {
-            co_await send_datagram(*relay, std::span(payload.data(), size));
+            if (co_await sockets.channel.send(sockets.transfer, std::span(payload.data(), size)))
+                sockets.last_activity = Clock::now();
         }
         catch (const std::exception &error)
         {
@@ -573,21 +574,12 @@ void Forwarder::relay_finished(AgentSession &relay)
     relays_.erase(relay.request);
 }
 
-asio::awaitable<void> Forwarder::send_datagram(AgentSession &relay, std::span<const std::uint8_t> payload)
-{
-    auto &sockets = std::get<AgentSession::DatagramData>(relay.data);
-    if (co_await sockets.channel.send(sockets.transfer, payload))
-    {
-        sockets.last_activity = Clock::now();
-    }
-}
-
 asio::awaitable<void> Forwarder::relay_datagrams(AgentSession &relay)
 {
     auto &sockets = std::get<AgentSession::DatagramData>(relay.data);
-    sockets.last_activity = Clock::now();
-    co_await send_datagram(relay, *sockets.first_packet);
+    co_await sockets.channel.send(sockets.transfer, *sockets.first_packet);
     sockets.first_packet.reset();
+    sockets.last_activity = Clock::now();
 
     auto &listener = datagram_forwards_[*relay.forward];
     std::array<std::uint8_t, DatagramHeader::maximum_user_payload> buffer;

@@ -1,4 +1,5 @@
 #include "tls_channel.h"
+#include "icmp.h"
 #include "xfr_channel.h"
 #include "asio/experimental/parallel_group.hpp"
 
@@ -113,6 +114,24 @@ asio::awaitable<void> TLSChannel::start(std::string verify_host, std::optional<s
     {
         self->finalize_close();
         // The caller reports the handshake failure with its connection context.
+        throw;
+    }
+}
+
+asio::awaitable<void> TLSChannel::start_control(std::uint16_t &ceiling, std::string host,
+                                               std::optional<std::string> sni)
+{
+    try
+    {
+        co_await start(std::move(host), std::move(sni));
+        ceiling = PathMTU::maximum;
+    }
+    catch (const asio::system_error &error)
+    {
+        if (error.code() == asio::error::operation_aborted || error.code() == asio::error::timed_out)
+        {
+            ceiling = ceiling == PathMTU::maximum ? PathMTU::fallback : PathMTU::minimum;
+        }
         throw;
     }
 }

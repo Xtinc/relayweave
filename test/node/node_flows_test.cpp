@@ -346,7 +346,8 @@ static void verify_flow_transactions()
                      observed_reason == "test local invalidation" && timed->result.reason == "test close timeout",
                  "close timeout lost its cleanup error or closure cause");
 
-    Topology requester_topology(control, names[1], false, cluster, test_node::metrics(node));
+    NodeJournal requester_journal;
+    Topology requester_topology(control, names[1], false, cluster, test_node::metrics(node), requester_journal);
     requester_topology.update_members({{"source", names.front()}, {"master", names.front()},
                                       {"epoch", topology.epoch()}, {"version", 1U}, {"members", members}});
     auto requester_config = config.cluster;

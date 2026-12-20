@@ -163,6 +163,8 @@ class FlowProtocol : public std::enable_shared_from_this<FlowProtocol>
         std::uint64_t id;
         std::string stage;
         std::string reason;
+        // Local only. The UDP resolver may select a different address than the quality sampler.
+        asio::ip::address udp_peer{};
     };
 
     FlowProtocol(asio::any_io_executor executor, asio::any_io_executor event_executor, std::string node_id,

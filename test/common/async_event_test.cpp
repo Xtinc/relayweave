@@ -94,6 +94,21 @@ void individual_cancellation()
     require(second.get(), "notification lost another waiter during cancellation");
 }
 
+void individual_timeout()
+{
+    using namespace std::chrono_literals;
+    asio::io_context io;
+    AsyncEvent event(io.get_executor());
+    auto timed = asio::co_spawn(io, event.wait(5ms), asio::use_future);
+    auto other = asio::co_spawn(io, event.wait(1s), asio::use_future);
+    io.run_for(30ms);
+    require(timed.wait_for(0s) == std::future_status::ready && !timed.get(), "Timeout did not release its waiter");
+    require(other.wait_for(0s) != std::future_status::ready, "Timeout released another waiter");
+    event.notify_all();
+    io.run();
+    require(other.get(), "Timeout prevented later notification");
+}
+
 void separate_completion_and_release()
 {
     asio::io_context io;
@@ -119,6 +134,7 @@ int main()
     {
         broadcast_and_late_waiters();
         individual_cancellation();
+        individual_timeout();
         separate_completion_and_release();
         std::cout << "[PASS] AsyncEvent broadcast, cancellation and separate flow stages\n";
         return 0;

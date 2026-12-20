@@ -22,23 +22,36 @@ table ip path_test {
     }
 }
 RULES
-# The 1500-byte PMTU search is still timing out when the fourth quality sample arrives.
+# Large probes time out independently of both the small quality echo and the confirmed lower bound.
 quality=$(timeout 6 "$build/test/tools/test_icmp" 127.0.0.1 4)
 printf '%s\n' "$quality"
 grep -Fq '4 packets transmitted, 4 received, 0.0% packet loss' <<<"$quality"
-grep -Fxq 'PMTU = unknown' <<<"$quality"
+grep -Fxq 'PMTU = 1300' <<<"$quality"
 before=$(nft list table ip path_test | awk '/ip protocol icmp/ {print $(NF-3)}')
 ctest --test-dir "$build" -R '^udp_relay_integration$' --output-on-failure
 report=$(nft list table ip path_test)
 printf '%s\n' "$report"
 after=$(awk '/ip protocol icmp/ {print $(NF-3)}' <<<"$report")
 [[ "$before" -gt 0 && "$after" -gt "$before" ]]
+# A single cold batch serves three waiters. Count its maximum-size request before the drop.
+nft insert rule ip path_test input ip protocol icmp ip length \> 1100 counter drop
+nft insert rule ip path_test input icmp type echo-request ip length 1500 counter
+nft insert rule ip path_test input icmp type echo-request ip length 40 counter
+tc qdisc add dev lo root netem delay 50ms
+"$build/test/route/test_probe_integration" --cold-path
+tc qdisc del dev lo root
+report=$(nft list table ip path_test)
+grep -Eq 'ip length 40 counter packets 1 bytes' <<<"$report"
+grep -Eq 'ip length 1500 counter packets 1 bytes' <<<"$report"
 # Start new processes with cold caches and suppress every echo, including the small quality probes.
 nft add rule ip path_test input ip protocol icmp counter drop
+"$build/test/route/test_probe_integration" --silent-path
 ctest --test-dir "$build" -R '^udp_relay_integration$' --output-on-failure
 report=$(nft list table ip path_test)
 printf '%s\n' "$report"
 grep -Eq 'ip protocol icmp counter packets [1-9]' <<<"$report"
+# Blocking all small echoes must prevent any additional large requests.
+grep -Eq 'ip length 1500 counter packets 1 bytes' <<<"$report"
 if grep -Eq 'ip protocol (tcp|udp) .*counter packets [1-9]' <<<"$report"; then
     echo "oversize relay traffic" >&2
     exit 1

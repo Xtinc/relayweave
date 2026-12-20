@@ -10,7 +10,7 @@
 
 // Owns address resolution and probe reconstruction for a single control io_context.
 // An empty ID is allowed for the configured Agent ingress before server.identify completes.
-// set_targets and metrics are executor-confined; close drains refresh before destroying ICMP.
+// Call all methods on that executor. close drains refresh before destroying ICMP.
 class ProbeSet
 {
   public:
@@ -35,9 +35,6 @@ class ProbeSet
 
   private:
     enum class State { Open, Stopping, Closing, Closed };
-    asio::awaitable<bool> refresh_on_executor();
-    asio::awaitable<void> close_on_executor();
-    asio::awaitable<bool> refresh_targets();
     void notify_finished() noexcept;
 
     asio::io_context &io_;

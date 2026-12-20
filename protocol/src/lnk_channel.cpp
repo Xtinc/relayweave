@@ -1,7 +1,8 @@
-#include "path_mtu.h"
+#include "icmp.h"
+#include "xfr_channel.h"
 #include "flow_protocol.h"
 #include "tls_channel.h"
-#include "udp_limits.h"
+#include "udp_channel.h"
 #include <asio/experimental/parallel_group.hpp>
 #include <cassert>
 #include <chrono>
@@ -100,7 +101,7 @@ void LnkChannel::rollback() noexcept
 void LnkChannel::notify(const NodeLink &link, CtrlCommand command, std::string reason, std::string_view stage)
 {
     protocol_.emit({command, link.spec.epoch, link.spec.id, std::string(stage.empty() ? link_stage(link.phase) : stage),
-                    std::move(reason)});
+                    std::move(reason), link.endpoint.address()});
 }
 
 void LnkChannel::fail(NodeLink &link, std::string reason, std::string_view stage)
@@ -189,7 +190,15 @@ asio::awaitable<void> LnkChannel::prepare_udp(std::shared_ptr<NodeLink> link)
             fail(*link, "resolver returned no endpoints");
             co_return;
         }
-        link->endpoint = {endpoints.begin()->endpoint().address(), link->spec.udp_port};
+        const auto address = endpoints.begin()->endpoint().address();
+        link->endpoint = {address, link->spec.udp_port};
+        if (address.is_v4())
+        {
+            co_await asio::co_spawn(protocol_.events_.get_executor(), ICMP::estimate(address.to_v4(), link->deadline),
+                                    asio::use_awaitable);
+            if (link->phase == LinkPhase::Closed)
+                co_return;
+        }
         link->phase = LinkPhase::Prepared;
         notify(*link, CtrlCommand::LinkPrepared);
     }
@@ -305,8 +314,8 @@ asio::awaitable<void> LnkChannel::establish(std::shared_ptr<NodeLink> link)
         }
         auto endpoint = endpoints.begin()->endpoint();
         link->phase = LinkPhase::Connecting;
-        if (auto error = co_await pmtu::connect_one(*link->socket, endpoint, link->deadline,
-                                                    protocol_.events_.get_executor()))
+        if (auto error = co_await connect_relay_endpoint(*link->socket, endpoint, link->deadline, PathMTU::maximum,
+                                                         protocol_.events_.get_executor()))
         {
             throw asio::system_error(error);
         }

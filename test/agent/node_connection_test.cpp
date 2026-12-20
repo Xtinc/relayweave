@@ -12,6 +12,8 @@
 TEST_MEMBER(NodeConnection, channel_)
 TEST_MEMBER(RelayAgent, connection_)
 TEST_MEMBER(RelayAgent, control_)
+TEST_MEMBER(RelayAgent, routing_)
+TEST_MEMBER(AgentRouting, required_targets_)
 TEST_MEMBER(AgentControl, registrations_)
 TEST_MEMBER(AgentControl, service_locations_)
 TEST_MEMBER(AgentControl, next_request_id_)
@@ -164,6 +166,9 @@ asio::awaitable<void> exercise(NodeConnection &connection, Peer &primary, Peer &
     primary.identify_node();
     co_await wait_for([&] { return connection.ready(); });
     auto &control = test_access::RelayAgent_control_(*agent);
+    const auto &targets = test_access::AgentRouting_required_targets_(test_access::RelayAgent_routing_(*agent));
+    require(targets.size() == 1 && targets.at(primary.node) == "127.0.0.1",
+            "Producer did not select its primary as its only probe target");
     co_await verify_registration(primary, control);
     const ServiceKey service{"ready-entry", RelayProtocol::Tcp};
     const auto request = test_access::AgentControl_next_request_id_(control);
@@ -206,6 +211,7 @@ asio::awaitable<void> exercise(NodeConnection &connection, Peer &primary, Peer &
     co_await wait_for([&] { return primary.identified == 3; });
     require(!connection.ready(), "Primary retry skipped identification");
     require(registrations.empty(), "Pending registration survived control disconnect");
+    require(targets.empty(), "A disconnected Producer retained its probe target");
     const auto channel = test_access::NodeConnection_channel_(connection);
     co_await test_agent::stop_from_owner(agent);
     require(!connection.ready() && channel.expired(), "Stop did not drain the sole primary control");
