@@ -199,7 +199,8 @@ class NodeLinkMgr
      */
     std::shared_ptr<SharedLink> start_link(std::string left, std::string right, RelayProtocol transport);
     bool send_both(const SharedLink &request, CtrlCommand command);
-    void finish_link(std::shared_ptr<SharedLink> request, std::string stage, std::string reason);
+    void finish_link(std::shared_ptr<SharedLink> request, std::string stage, std::string reason,
+                     std::string_view closed_by = {});
     using LinkKey = std::tuple<std::string, std::string, RelayProtocol>;
     enum class PathPhase
     {
@@ -260,7 +261,9 @@ class NodeLinkMgr
     void fail_waiters(const std::string &reason);
     void arm_path_timeout(const std::shared_ptr<MasterPath> &request);
     bool send_all(const MasterPath &request, CtrlCommand command);
+    void notify_path_close(const std::shared_ptr<MasterPath> &request, std::string stage, std::string reason);
     void close_path(std::shared_ptr<MasterPath> request, std::string stage, std::string reason);
+    void abort_paths(const std::string &stage, const std::string &reason);
     void release_path(std::shared_ptr<MasterPath> request, std::string error = {});
     bool valid_flow(const FlowParams &params) const;
     void handle_link(CtrlCommand command, CtrlMessage message);

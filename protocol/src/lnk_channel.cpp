@@ -111,7 +111,7 @@ void LnkChannel::fail(NodeLink &link, std::string reason, std::string_view stage
         return;
     }
     notify(link, CtrlCommand::LinkError, std::move(reason), stage);
-    close(link.spec.id);
+    release_link(link);
 }
 
 void LnkChannel::close(std::uint64_t id)
@@ -122,27 +122,34 @@ void LnkChannel::close(std::uint64_t id)
         return;
     }
     auto link = found->second;
-    const auto state = std::exchange(link->phase, LinkPhase::Closed);
+    const auto stage = link_stage(link->phase);
+    release_link(*link);
+    notify(*link, CtrlCommand::LinkClosed, {}, stage);
+}
+
+void LnkChannel::release_link(NodeLink &link)
+{
+    const auto id = link.spec.id;
+    const auto state = std::exchange(link.phase, LinkPhase::Closed);
     if (state == LinkPhase::Ready)
     {
         PROXY_INFO_PRINT("Node link [x] id=%llu transport=%s peer=%s", static_cast<unsigned long long>(id),
-                         relay_protocol_name(link->spec.transport).data(), link->spec.peer.c_str());
+                         relay_protocol_name(link.spec.transport).data(), link.spec.peer.c_str());
     }
-    link->resolver.cancel();
+    link.resolver.cancel();
     asio::error_code ignored;
-    if (link->socket)
+    if (link.socket)
     {
-        link->socket->close(ignored);
-        link->writable.cancel();
-        link->writable.close();
+        link.socket->close(ignored);
+        link.writable.cancel();
+        link.writable.close();
     }
     // Drain this Link once; Flow closure only needs to discard from surviving Links.
-    connections_.erase(found);
-    link->writes.clear();
-    link->controls.clear();
-    link->credits.clear();
+    link.writes.clear();
+    link.controls.clear();
+    link.credits.clear();
+    connections_.erase(id);
     protocol_.link_flows_closed(id);
-    notify(*link, CtrlCommand::LinkClosed, {}, link_stage(state));
 }
 
 void LnkChannel::prepare(LinkSpec spec)

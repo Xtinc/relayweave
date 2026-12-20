@@ -2,6 +2,8 @@
 #include "node_fixture.h"
 TEST_MEMBER(NodeMetrics, bandwidth_at_)
 TEST_MEMBER(RelayNode, topology_)
+TEST_MEMBER(RelayNode, control_)
+TEST_MEMBER(NodeControl, broadcast_client_query)
 TEST_MEMBER(NodeLinkMgr, create_path)
 TEST_MEMBER(NodeLinkMgr, send_all)
 TEST_MEMBER(NodeLinkMgr, close_path)
@@ -81,6 +83,18 @@ static void verify_flow_transactions()
         }
         return messages;
     };
+    const auto query = [&] {
+        auto &control = *test_access::RelayNode_control_(*node);
+        for (const auto command : {CtrlCommand::ServiceLookup, CtrlCommand::ServerStatusQuery})
+            test_access::NodeControl_broadcast_client_query(control, 1, CtrlMessage{command, njson::object()});
+        return take();
+    };
+    require_flow(query().size() == 2, "multi-node discovery lost its broadcasts");
+    topology.update_members({{"source", names.front()}, {"master", names.front()}, {"epoch", topology.epoch()},
+                             {"version", 2U}, {"members", njson::array({members.front()})}});
+    require_flow(query().empty(), "single-node queries consumed master queue slots");
+    topology.update_members({{"source", names.front()}, {"master", names.front()}, {"epoch", topology.epoch()},
+                             {"version", 3U}, {"members", members}});
     const auto compact = [&](const CtrlMessage &message) {
         const auto &p = *message.params;
         for (const auto &[key, value] : p.items())
@@ -300,6 +314,7 @@ static void verify_flow_transactions()
     }
     // Local invalidation must wake observers before remote close acknowledgements arrive.
     auto timed = test_access::NodeLinkMgr_create_path(manager, std::vector<std::string>{names[0], names[1]}, RelayProtocol::Tcp, 0);
+    timed->phase = decltype(timed->phase)::Active;
     auto absent = asio::co_spawn(control, manager.wait_flow_closed(timed->params.epoch, timed->params.id), asio::use_future);
     poll();
     require_flow(absent.wait_for(0s) == std::future_status::ready && absent.get() == "flow closed",
@@ -635,14 +650,11 @@ static void verify_path_progression()
                  "concurrent paths did not reuse in-flight Links");
     remote(CtrlCommand::FlowCloseRequest, 102, path);
     auto messages = take();
-    require_flow(messages.size() == path.size() + 1 && count(messages, CtrlCommand::FlowClose) == path.size() &&
-                     count(messages, CtrlCommand::FlowOpened) == 1,
-                 "cancelled remote path did not publish one immediate failure");
-    const auto cancelled = std::ranges::find_if(messages, [](const auto &message) {
-        return message.type() == CtrlCommand::FlowOpened;
-    });
-    require_flow(cancelled->params->at("flow_id") == 102 && cancelled->params->at("reason") == "closed by caller",
-                 "remote cancellation lost its identity or original reason");
+    require_flow(messages.size() == 1 && messages.front().type() == CtrlCommand::FlowOpened &&
+                     messages.front().params->at("flow_id") == 102 &&
+                     messages.front().params->at("reason") == "closed by caller" &&
+                     !test_access::NodeLinkMgr_paths_(manager).contains(102),
+                 "remote Linking cancellation sent cleanup or retained its path");
     for (auto it = request->params.links.rbegin(); it != request->params.links.rend(); ++it)
     {
         const auto &params = links.at(*it);
@@ -685,40 +697,61 @@ static void verify_path_progression()
     require_flow(messages.size() == path.size() && count(messages, CtrlCommand::FlowClose) == path.size(),
                  "closing an active path sent another opening reply");
     flow_ack(101, CtrlCommand::FlowClosed);
-    flow_ack(102, CtrlCommand::FlowClosed);
+    // Reuse the ready Links and cancel before any Prepare reply. All endpoints still need cleanup.
+    remote(CtrlCommand::FlowOpen, 106, path);
+    require_flow(count(take(), CtrlCommand::FlowPrepare) == path.size(), "ready path did not start Prepare");
+    remote(CtrlCommand::FlowCloseRequest, 106, path);
+    messages = take();
+    require_flow(count(messages, CtrlCommand::FlowClose) == path.size() &&
+                     count(messages, CtrlCommand::FlowOpened) == 1,
+                 "cancelling Prepare did not roll back the entire path");
+    flow_ack(106, CtrlCommand::FlowClosed);
     require_flow(test_access::NodeLinkMgr_paths_(manager).empty(), "closed path retained transaction state");
 
     const std::vector<std::string> failing_path{names[2], names[4], names[5]};
     remote(CtrlCommand::FlowOpen, 103, failing_path);
     const auto failing_links = collect_links(take(), failing_path.size() - 1);
+    // One failed Link affects 34 paths. Sending three unnecessary Closes per path would overflow 100 slots.
+    for (std::uint64_t id = 110; id < 143; ++id)
+        remote(CtrlCommand::FlowOpen, id, failing_path);
+    require_flow(take().empty(), "paths did not reuse pending Links");
     auto broken = failing_links.begin()->second;
     broken["source"] = broken.at("left");
     broken["stage"] = "connect";
     broken["reason"] = "injected Link failure";
     manager.handle(CtrlCommand::LinkError, CtrlMessage(CtrlCommand::LinkError, broken));
     messages = take();
-    require_flow(count(messages, CtrlCommand::FlowOpened) == 1 && count(messages, CtrlCommand::FlowPrepare) == 0,
-                 "failed path waited for another pending Link or reached Prepare");
-    const auto failed = std::ranges::find_if(messages, [](const auto &message) {
-        return message.type() == CtrlCommand::FlowOpened;
-    });
-    require_flow(failed->params->at("stage") == "links" &&
-                     failed->params->at("reason") == "connect: injected Link failure",
-                 "Link failure lost its original stage or reason");
+    require_flow(messages.size() == 35 && count(messages, CtrlCommand::FlowOpened) == 34 &&
+                     count(messages, CtrlCommand::LinkClose) == 1 && test_access::NodeLinkMgr_paths_(manager).empty(),
+                 "Link failure sent redundant cleanup or retained a waiting path");
+    for (const auto &message : messages)
+    {
+        if (message.type() == CtrlCommand::LinkClose)
+            require_flow(message.params->at("target") == broken.at("right"), "LinkClose echoed to failed endpoint");
+        else
+            require_flow(message.params->at("stage") == "links" &&
+                             message.params->at("reason") == "connect: injected Link failure",
+                         "Link failure lost its original stage or reason");
+    }
     const auto &remaining = std::next(failing_links.begin())->second;
     link_ack(remaining, CtrlCommand::LinkPrepared);
     link_ack(remaining, CtrlCommand::LinkReady);
     messages = take();
     require_flow(messages.size() == 2 && count(messages, CtrlCommand::LinkConnect) == 2,
                  "late completion revived a failed path or repeated its reply");
-    flow_ack(103, CtrlCommand::FlowClosed);
+    auto closed = remaining;
+    closed["source"] = closed.at("right");
+    manager.handle(CtrlCommand::LinkClosed, CtrlMessage(CtrlCommand::LinkClosed, closed));
+    messages = take();
+    require_flow(messages.size() == 1 && messages.front().type() == CtrlCommand::LinkClose &&
+                     messages.front().params->at("target") == closed.at("left"),
+                 "LinkClosed did not close only the other endpoint");
 
     asio::cancellation_signal cancellation;
     auto pending = asio::co_spawn(control, manager.open_flow({names[5], names[6], names[7]}, RelayProtocol::Tcp),
                                   asio::bind_cancellation_slot(cancellation.slot(), asio::use_future));
     poll();
     const auto local_links = collect_links(take(), 2);
-    const auto local = test_access::NodeLinkMgr_paths_(manager).begin()->second;
     cancellation.emit(asio::cancellation_type::all);
     poll();
     require_flow(pending.wait_for(0s) == std::future_status::ready, "cancelled local open remained suspended");
@@ -732,8 +765,8 @@ static void verify_path_progression()
         aborted = error.code() == asio::error::operation_aborted;
     }
     messages = take();
-    require_flow(aborted && messages.size() == 3 && count(messages, CtrlCommand::FlowClose) == 3,
-                 "local cancellation did not close only its path");
+    require_flow(aborted && messages.empty() && test_access::NodeLinkMgr_paths_(manager).empty(),
+                 "local Linking cancellation sent cleanup or retained its path");
     for (const auto &[id, params] : local_links)
     {
         link_ack(params, CtrlCommand::LinkPrepared);
@@ -742,7 +775,6 @@ static void verify_path_progression()
     messages = take();
     require_flow(messages.size() == 4 && count(messages, CtrlCommand::LinkConnect) == 4,
                  "path cancellation closed shared Links or late LinkReady restarted the path");
-    flow_ack(local->params.id, CtrlCommand::FlowClosed);
     require_flow(test_access::NodeLinkMgr_paths_(manager).empty() && take().empty(),
                  "path cancellation retained state or produced a late reply");
     const std::vector<std::string> membership_path{names[1], names[6], names[7]};
@@ -760,23 +792,36 @@ static void verify_path_progression()
     require_flow(invalidated->params->at("stage") == "membership" &&
                      invalidated->params->at("reason") == "flow path membership changed",
                  "Link invalidation replaced the original membership close cause");
-    flow_ack(104, CtrlCommand::FlowClosed);
+    require_flow(count(messages, CtrlCommand::FlowClose) == 0 && test_access::NodeLinkMgr_paths_(manager).empty(),
+                 "membership change closed unprepared endpoints");
     link_ack(membership_links.begin()->second, CtrlCommand::LinkReady);
     require_flow(take().empty(), "late LinkReady revived a membership-invalidated path");
 
     const std::vector<std::string> control_path{names[2], names[6], names[7]};
     remote(CtrlCommand::FlowOpen, 105, control_path);
     const auto control_links = collect_links(take(), 1);
+    // Abort one Linking, one Preparing and one already Closing path together.
+    const std::vector<std::string> ready_edge{names[6], names[7]};
+    remote(CtrlCommand::FlowOpen, 107, ready_edge);
+    remote(CtrlCommand::FlowOpen, 108, ready_edge);
+    require_flow(count(take(), CtrlCommand::FlowPrepare) == 4, "ready edge did not prepare both paths");
+    remote(CtrlCommand::FlowCloseRequest, 108, ready_edge);
+    require_flow(count(take(), CtrlCommand::FlowClose) == 2, "path did not start closing");
     manager.control_failed("injected control failure");
     messages = take();
-    require_flow(count(messages, CtrlCommand::FlowOpened) == 1, "control failure repeated the open result");
-    const auto stopped = std::ranges::find_if(messages, [](const auto &message) {
-        return message.type() == CtrlCommand::FlowOpened;
-    });
-    require_flow(stopped->params->at("stage") == "control" &&
-                     stopped->params->at("reason") == "injected control failure" &&
+    require_flow(messages.size() == 6 && count(messages, CtrlCommand::FlowOpened) == 2 &&
+                     count(messages, CtrlCommand::FlowClose) == 2 && count(messages, CtrlCommand::LinkClose) == 2 &&
                      test_access::NodeLinkMgr_paths_(manager).empty(),
-                 "Link cleanup replaced the original control failure or retained the path");
+                 "control failure repeated cleanup or retained a path");
+    for (const auto &message : messages)
+    {
+        if (message.type() == CtrlCommand::FlowClose)
+            require_flow(message.params->at("flow_id") == 107, "only the Preparing path needs rollback");
+        if (message.type() == CtrlCommand::FlowOpened)
+            require_flow(message.params->at("stage") == "control" &&
+                             message.params->at("reason") == "injected control failure",
+                         "Link cleanup replaced the original control failure");
+    }
     link_ack(control_links.begin()->second, CtrlCommand::LinkReady);
     require_flow(take().empty(), "late LinkReady revived a control-invalidated path");
     data.poll();

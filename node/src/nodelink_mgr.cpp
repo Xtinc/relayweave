@@ -199,7 +199,8 @@ asio::awaitable<void> NodeLinkMgr::receive_events()
                 {
                     endpoint->second.committed = true;
                 }
-                if (event.command == CtrlCommand::FlowError || event.command == CtrlCommand::FlowClosed)
+                const bool terminal = event.command == CtrlCommand::FlowError || event.command == CtrlCommand::FlowClosed;
+                if (terminal)
                 {
                     notify_flow_closed(id, event.reason);
                 }
@@ -211,7 +212,7 @@ asio::awaitable<void> NodeLinkMgr::receive_events()
                 params["stage"] = std::move(event.stage);
                 params["reason"] = std::move(event.reason);
                 cluster_.send(std::string(topology_.master_id()), CtrlMessage(event.command, std::move(params)));
-                if (event.command == CtrlCommand::FlowError || event.command == CtrlCommand::FlowClosed)
+                if (terminal)
                 {
                     local_flows_.erase(endpoint);
                 }
@@ -238,12 +239,7 @@ asio::awaitable<void> NodeLinkMgr::shutdown()
 {
     running_ = false;
     fail_waiters("node stopping");
-    while (!paths_.empty())
-    {
-        auto path = paths_.begin()->second;
-        close_path(path, "stop", "node stopping");
-        release_path(path, "node stopping");
-    }
+    abort_paths("stop", "node stopping");
     while (!shared_links_.empty())
     {
         finish_link(shared_links_.begin()->second, "stop", "node stopping");
@@ -343,7 +339,8 @@ bool NodeLinkMgr::send_both(const SharedLink &request, CtrlCommand command)
                ClusterMgr::SendResult::Submitted;
 }
 
-void NodeLinkMgr::finish_link(std::shared_ptr<SharedLink> request, std::string stage, std::string reason)
+void NodeLinkMgr::finish_link(std::shared_ptr<SharedLink> request, std::string stage, std::string reason,
+                              std::string_view closed_by)
 {
     if (request->completed && reason.empty())
     {
@@ -355,15 +352,23 @@ void NodeLinkMgr::finish_link(std::shared_ptr<SharedLink> request, std::string s
     request->timeout.cancel();
     if (!request->reason.empty())
     {
-        send_both(*request, CtrlCommand::LinkClose);
+        if (closed_by.empty())
+            send_both(*request, CtrlCommand::LinkClose);
+        else
+        {
+            const auto &p = request->params;
+            const auto &peer = closed_by == p.left ? p.right : p.left;
+            cluster_.send(peer, CtrlMessage(CtrlCommand::LinkClose, p.to_params()));
+        }
         auto found = shared_links_.find({request->params.left, request->params.right, request->params.transport});
         if (found != shared_links_.end() && found->second == request)
         {
             shared_links_.erase(found);
         }
     }
-    for (const auto &[id, path] : paths_)
+    for (auto it = paths_.begin(); it != paths_.end();)
     {
+        auto path = (it++)->second; // A Linking path can be released immediately.
         if (path->phase != PathPhase::Linking)
         {
             continue;
@@ -521,7 +526,8 @@ void NodeLinkMgr::handle_link_reply(CtrlCommand type, const njson &p, std::uint6
     if (type == CtrlCommand::LinkError || type == CtrlCommand::LinkClosed)
     {
         auto reason = p.value("reason", "");
-        finish_link(request, p.value("stage", "remote"), reason.empty() ? "node link closed" : std::move(reason));
+        finish_link(request, p.value("stage", "remote"), reason.empty() ? "node link closed" : std::move(reason),
+                    source);
         return;
     }
     if (request->completed)
@@ -586,8 +592,9 @@ void NodeLinkMgr::members_changed()
         asio::post(protocol_->executor(), [data = protocol_, id] { data->links().close(id); });
         it = local_links_.erase(it);
     }
-    for (const auto &[id, path] : paths_)
+    for (auto it = paths_.begin(); it != paths_.end();)
     {
+        auto path = (it++)->second;
         if (!valid_flow(path->params))
         {
             close_path(path, "membership", "flow path membership changed");
@@ -867,16 +874,34 @@ bool NodeLinkMgr::send_all(const MasterPath &r, CtrlCommand command)
     return true;
 }
 
+void NodeLinkMgr::notify_path_close(const std::shared_ptr<MasterPath> &r, std::string stage, std::string reason)
+{
+    r->result.stage = std::move(stage);
+    r->result.reason = std::move(reason);
+    if (r->phase != PathPhase::Linking)
+    {
+        send_all(*r, CtrlCommand::FlowClose);
+    }
+    if (r->phase < PathPhase::Active)
+    {
+        finish_open(r);
+    }
+}
+
 void NodeLinkMgr::close_path(std::shared_ptr<MasterPath> r, std::string stage, std::string reason)
 {
     if (r->phase >= PathPhase::Closing)
     {
         return;
     }
+    notify_path_close(r, std::move(stage), std::move(reason));
+    if (r->phase == PathPhase::Linking)
+    {
+        release_path(r);
+        return;
+    }
     r->phase = PathPhase::Closing;
     r->acknowledged = 0;
-    r->result.stage = std::move(stage);
-    r->result.reason = std::move(reason);
     r->timeout.expires_after(flow_close_timeout);
     r->timeout.async_wait([this, r](asio::error_code error) {
         if (!error && r->phase == PathPhase::Closing)
@@ -884,16 +909,24 @@ void NodeLinkMgr::close_path(std::shared_ptr<MasterPath> r, std::string stage, s
             release_path(r, "flow close acknowledgements exceeded 10 seconds");
         }
     });
-    send_all(*r, CtrlCommand::FlowClose);
-    finish_open(r);
+}
+
+void NodeLinkMgr::abort_paths(const std::string &stage, const std::string &reason)
+{
+    // Shutdown and control failure cannot wait for acknowledgements.
+    while (!paths_.empty())
+    {
+        auto path = paths_.begin()->second;
+        if (path->phase != PathPhase::Closing)
+        {
+            notify_path_close(path, stage, reason);
+        }
+        release_path(path, reason);
+    }
 }
 
 void NodeLinkMgr::release_path(std::shared_ptr<MasterPath> r, std::string error)
 {
-    if (r->phase == PathPhase::Released)
-    {
-        return;
-    }
     r->phase = PathPhase::Released;
     r->close_error = std::move(error);
     r->timeout.cancel();
@@ -1186,12 +1219,7 @@ void NodeLinkMgr::control_failed(std::string reason)
     {
         return;
     }
-    while (!paths_.empty())
-    {
-        auto path = paths_.begin()->second;
-        close_path(path, "control", reason);
-        release_path(path, reason);
-    }
+    abort_paths("control", reason);
     for (auto it = shared_links_.begin(); it != shared_links_.end();)
     {
         auto request = (it++)->second;

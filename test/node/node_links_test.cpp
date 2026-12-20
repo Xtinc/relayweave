@@ -305,12 +305,17 @@ void data_failures()
             module->links().connect(2);
             co_await until_error(2);
             require(events.back().params->at("stage") == "resolve", "DNS failure phase lost");
+            require(std::ranges::none_of(events, [](const auto &m) { return m.type() == CtrlCommand::LinkClosed; }),
+                    "failed Link emitted both LinkError and LinkClosed");
 
             // Close before the independently spawned UDP resolver has started.
             auto cancelled = parameters(11, "udp", "invalid host name !");
             test_flow::prepare_link(module, cancelled);
             module->links().close(11);
             co_await pause(20ms);
+            require(std::ranges::count_if(events, [](const auto &m) {
+                        return m.type() == CtrlCommand::LinkClosed && m.params->at("id") == 11;
+                    }) == 1, "ordinary Link close lost or repeated its notification");
             require(std::ranges::none_of(events,
                                          [](const auto &m) {
                                              return m.type() == CtrlCommand::LinkError && m.params->at("id") == 11;

@@ -107,6 +107,9 @@ int main()
                                                           message.params->at("stage") == "prepare";
                                                }) == 2,
                           "short preparation deadline did not wake the heartbeat monitor");
+            check_channel(std::ranges::none_of(events, [](const auto &message) {
+                              return message.type() == CtrlCommand::FlowClosed && message.params->at("flow_id") == 201;
+                          }), "expired Flow emitted both FlowError and FlowClosed");
             a->commit_flow(201);
             b->commit_flow(201);
             check_channel(co_await test_flow::throws<std::runtime_error>(test_flow::port(a, 7, 201, false)),
@@ -155,12 +158,20 @@ int main()
             check_channel(co_await test_flow::throws<std::runtime_error>(test_flow::send_data(a, 7, 203, false, {})),
                           "DATA accepted after FIN");
             co_await test_flow::reset(a, 7, 203, false, "reset after FIN");
-            co_await pause_channel(20ms);
-            // FIN ended the receive loop; RESET must still close the Flow and its reverse direction.
-            check_channel(std::ranges::any_of(events, [](const auto &event) {
-                return event.type() == CtrlCommand::FlowClosed && event.params->at("flow_id") == 203 &&
-                       event.params->at("reason") == "reset after FIN";
-            }), "RESET after FIN did not preserve close reason");
+            // RESET is terminal on both endpoints, even after FIN. Normal close still reports FlowClosed.
+            const auto reset_after_fin = [&] {
+                return std::ranges::count_if(events, [](const auto &event) {
+                    return event.type() == CtrlCommand::FlowError && event.params->at("flow_id") == 203 &&
+                           event.params->at("stage") == "reset" && event.params->at("reason") == "reset after FIN";
+                });
+            };
+            const auto deadline = Clock::now() + 1s;
+            while (reset_after_fin() < 2 && Clock::now() < deadline)
+                co_await pause_channel(1ms);
+            check_channel(reset_after_fin() == 2, "RESET after FIN did not preserve both endpoint errors");
+            check_channel(std::ranges::count_if(events, [](const auto &event) {
+                return event.type() == CtrlCommand::FlowClosed && event.params->at("flow_id") == 202;
+            }) == 2, "ordinary close did not notify once per endpoint");
             check_channel(co_await test_flow::throws<std::runtime_error>(test_flow::port(b, 7, 203, true)),
                           "RESET left reverse direction alive");
 

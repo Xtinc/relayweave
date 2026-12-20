@@ -425,7 +425,7 @@ Master 的 `ClusterRoom` 作为集群内部的控制交换矩阵，提供两类�
 - **成员发布**　`ClusterRoom` 按 `node_id` 索引已入会成员，未入会连接仍计入连接容量。`publish_members()` 按索引顺序生成一份成员表，先交付本机 Master，再广播给其余成员。
 - **拓扑查询**：Master 本地直接生成快照；Slave 仅向 `topology_.master_id()` 单播 `topology.query`，Master 按原 session/request 路由返回快照。尚未获知 Master 时不提交无目标查询，发现端沿用原有查询周期。该路径不增加缓存、目录或后台任务。
 
-服务查询先查本地注册表，集群状态查询先回复本机状态，控制断开先处理本地会话。广播统一排除认证来源，避免重复执行这些操作。
+服务查询先查本地注册表，集群状态查询先回复本机状态，控制断开先处理本地会话。广播统一排除认证来源。Master 确认成员表只有本机时，跳过服务查询和集群状态查询的空广播。
 
 ---
 
@@ -546,6 +546,8 @@ sequenceDiagram
   2. Master 收到两端就绪后，指派发起端执行 `link.connect`。发起端主动连接接收端的 NodeLink 端口（18448）并交换 CBOR `link.attach` / `link.attached`；UDP 使用二进制 `Attach` / `Attached` 帧封装关联消息。
   3. 双向握手完成后，两端均向 Master 上报 `link.ready`，物理链路正式进入可复用就绪态。
 
+收到已核实端点的 `link.error` 或 `link.closed` 时，Master 只向另一端发送 `link.close`。建链超时等没有明确上报端的情形仍向两端发送关闭请求。数据线程在 Link 或 Flow 异常时只上报 Error，正常关闭时只上报 Closed。
+
 #### 3.4.2 全路径 Flow 安装事务 (两阶段提交与位图确认)
 
 当业务需要建立一条跨越 `N` 个节点（`2 ≤ N ≤ 8`）的 Flow 时，Master 节点执行严格的两阶段安装事务：
@@ -591,9 +593,9 @@ NodeLinkMgr 在 control_io 用普通 `LinkParams`、`FlowParams` 保存已解析
 | local_flows_ / LocalFlow | 当前 Node 的 Flow 授权，包括中间节点；按需关联一个 CloseNotice。 |
 | pending_opens_ / PendingOpen | 按值拥有非 Master 入口等待建立应答的请求；open_flow 等待退出后移除。 |
 
-open_flow 在控制域检查状态并按角色直接推进：非 Master 分支先在 pending_opens_ 原位构造请求，再发送请求，以 30 秒上限等待应答，并在退出前移除条目；发送失败也撤销条目，只有已提交但未接受的请求才补发远端关闭请求。接受结果与结果已写入分开判断：等待返回后先检查取消状态，取消后即使成功应答先于等待恢复到达，仍请求远端清理。Master 分支同步登记路径并启动或复用全部相邻 Link，随后只等待 opened；取消等待时关闭该路径，共享 Link 继续由管理器持有。构造 open_flow 的 awaitable 不读取运行状态或发起事务，实际工作在等待时开始。远端 FlowOpen 同样同步登记和启动路径，MasterPath.reply_to 保存回复目标；进入 Active 或提前 Closing 时统一发布结果并取走回复目标，保证每个远端请求只应答一次。没有独立远端应答任务或应答任务计数，events_done_ 仅等待通知接收任务退出。
+open_flow 在控制域检查状态并按角色直接推进：非 Master 分支先在 pending_opens_ 原位构造请求，再发送请求，以 30 秒上限等待应答，并在退出前移除条目；发送失败也撤销条目，只有已提交但未接受的请求才补发远端关闭请求。接受结果与结果已写入分开判断：等待返回后先检查取消状态，取消后即使成功应答先于等待恢复到达，仍请求远端清理。Master 分支同步登记路径并启动或复用全部相邻 Link，随后只等待 opened；取消等待时关闭该路径，共享 Link 继续由管理器持有。构造 open_flow 的 awaitable 不读取运行状态或发起事务，实际工作在等待时开始。远端 FlowOpen 同样同步登记和启动路径，MasterPath.reply_to 保存回复目标；进入 Active 或建立失败时发布结果并取走回复目标，保证每个远端请求只应答一次。没有独立远端应答任务或应答任务计数，events_done_ 仅等待通知接收任务退出。
 
-MasterPath 阶段为 Linking → Preparing → Committing → Active → Closing → Released；建立失败从当前阶段直接进入 Closing。SharedLink 直接保存阶段、失败原因和完成标志，Link 身份只在 params.id 保存；生产代码不再提供单独的 Link 等待协程或完成广播事件。 共享 Link 的创建保留管理器存活、Master 角色和容量约束；路径入口已同步校验的端点、协议、epoch 和成员条件不再逐边重验。Linking 中 acknowledged 的位对应相邻边；Link 完成后在现有路径表中查找仍处于 Linking 的相关事务，直接记就绪位或关闭失败路径。所有边就绪后进入 Preparing 并清零位图，之后复用它记录各节点的 Prepare、Commit 或 Close 应答。 prepare_path 只接受调用方已确认的 Linking 事务：新建启动全程同步执行，Link 完成处理先筛选阶段，成员变化/控制失败在发布 Link 结果前已关闭路径，因此不再重复检查全局运行状态与成员快照。阶段决定接受哪种确认，诊断字符串 result.stage 不参与状态判断；没有每条边的等待协程、Edge 结果对象、聚合 channel 或完成回调。Link 完成的扫描只访问建立中的控制记录，每条路径最多七条边，不新增订阅表或反向索引。opened 通知建立结果，released 通知路径释放完成；重复关闭不刷新期限，迟到的 LinkReady、Prepare/Commit 确认均不推进 Closing。关闭超时归还身份并通过 close_error 通知主动关闭者。 成员变化或控制失败时先以原始原因结束路径，再结束相关共享 Link，避免即时链路结果传播覆盖 membership/control 首因。
+MasterPath 正常依次经历 Linking → Preparing → Committing → Active → Closing → Released。Linking 阶段失败或取消时尚未发送 Prepare，直接答复开流失败并释放路径。进入 Preparing 后失败则经过 Closing 清理全路径。SharedLink 直接保存阶段、失败原因和完成标志，Link 身份只在 params.id 保存；生产代码不再提供单独的 Link 等待协程或完成广播事件。 共享 Link 的创建保留管理器存活、Master 角色和容量约束；路径入口已同步校验的端点、协议、epoch 和成员条件不再逐边重验。Linking 中 acknowledged 的位对应相邻边；Link 完成后在现有路径表中查找仍处于 Linking 的相关事务，直接记就绪位或关闭失败路径。所有边就绪后进入 Preparing 并清零位图，之后复用它记录各节点的 Prepare、Commit 或 Close 应答。 prepare_path 只接受调用方已确认的 Linking 事务：新建启动全程同步执行，Link 完成处理先筛选阶段，成员变化/控制失败在发布 Link 结果前已关闭路径，因此不再重复检查全局运行状态与成员快照。阶段决定接受哪种确认，诊断字符串 result.stage 不参与状态判断；没有每条边的等待协程、Edge 结果对象、聚合 channel 或完成回调。Link 完成的扫描只访问建立中的控制记录，每条路径最多七条边，不新增订阅表或反向索引。opened 通知建立结果，released 通知路径释放完成；重复关闭不刷新期限，迟到的 LinkReady、Prepare/Commit 确认均不推进 Closing。关闭超时归还身份并通过 close_error 通知主动关闭者。停机或控制失效时直接释放路径，已发出的关闭请求不再重发，也不等待确认。成员变化或控制失败时先以原始原因结束路径，再结束相关共享 Link，避免即时链路结果传播覆盖 membership/control 首因。
 
 LocalFlow 的 CloseNotice 只保存原因及广播事件。最后一份本地授权可先删除，等待协程持有的小通知对象继续存活到恢复结束；取消某个等待不会关闭 Flow 或唤醒其他等待者。wait_flow_closed 在所有 Node（包括 Master）上统一观察本地关闭/授权失效，不等待其他节点的关闭确认。本地授权不存在或 epoch 不匹配时立即返回 flow closed，不保存历史原因。Master 的 close_flow 另行等待 MasterPath.released；本地失效、全路径释放与会话数据任务排空是三个独立完成点。
 
@@ -610,7 +612,7 @@ LocalFlow 的 CloseNotice 只保存原因及广播事件。最后一份本地授
 
 #### 3.4.3 事务超时、回滚与主动释放机制
 
-- **超时回滚**：Link 建立、Flow 建立、Flow 关闭和远端开流等待分别使用具名的 10/10/10/30 秒期限，Prepare 报文 TTL 上限从 Flow 建立期限推导。Session 保持自己的绝对建立期限，共享 Link 保持独立期限。创建事务时设置 10 秒期限，邻接建链完成、发送 prepare 前重设 10 秒期限，准备与提交共用后一个期限。若超时时间内任何一个节点未响应或返回错误，Master 立即判定事务失败，向全路径节点发送 `flow.close` 触发回滚清理，并向发起端报错。
+- **超时回滚**：Link 建立、Flow 建立、Flow 关闭和远端开流等待分别使用具名的 10/10/10/30 秒期限，Prepare 报文 TTL 上限从 Flow 建立期限推导。Session 保持自己的绝对建立期限，共享 Link 保持独立期限。创建事务时设置 10 秒期限，邻接建链完成、发送 prepare 前重设 10 秒期限，准备与提交共用后一个期限。进入 Preparing 后，任一节点超时或返回错误，Master 都向全路径节点发送 `flow.close` 触发回滚，并向发起端报错。
 - **主动释放（`FlowClose`）**：业务结束或客户端断开时，远程入口发送 `flow.close.request`，由 Master 下发 `flow.close`。Master 收集路径上所有节点的 `flow.closed` 确认，完成全路径清理确认；关闭确认最多等待 10 秒，超时记录错误并释放协调状态；非 Master 的 close_flow 在关闭请求提交失败时抛出带提交状态的异常，提交成功后最多等待 10 秒确认本地失效，**但物理共享的 NodeLink 保持长连接常驻，不随单条 Flow 的关闭而断开**。
 
 ---

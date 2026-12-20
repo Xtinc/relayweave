@@ -194,6 +194,8 @@ void NodeControl::handle_cluster(CtrlCommand command, CtrlMessage message)
 
 void NodeControl::broadcast_client_query(SessionId id, CtrlMessage message)
 {
+    if (topology_.is_master() && topology_.members().size() == 1)
+        return;
     (*message.params)["session_id"] = id;
     cluster_.broadcast(std::move(message));
 }

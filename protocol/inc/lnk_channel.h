@@ -201,6 +201,7 @@ class LnkChannel
     void discard(std::uint64_t link_id, const std::shared_ptr<FlowState> &flow);
     Clock::time_point poll(Clock::time_point now);
     void close_all();
+    void release_link(NodeLink &link);
     /** @brief Queue a Link acknowledgement or failure from the data executor to the control executor. */
     void notify(const NodeLink &link, CtrlCommand command, std::string reason = {}, std::string_view stage = {});
     void fail(NodeLink &link, std::string reason, std::string_view stage = {});

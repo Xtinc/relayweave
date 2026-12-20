@@ -137,7 +137,6 @@ struct FlowState
 
     std::chrono::steady_clock::time_point prepare_deadline;
     Phase phase = Phase::Prepared;
-    std::string reason;
 
     // transport selects the state; protocol-specific paths do not probe its presence.
     // Stream state exists for TCP. UDP endpoints have a receive queue before binding.
@@ -211,7 +210,7 @@ class FlowProtocol : public std::enable_shared_from_this<FlowProtocol>
         }
         std::shared_ptr<FlowStream> bind(const std::shared_ptr<FlowState> &flow, bool reverse,
                                          asio::any_io_executor transfer);
-        void close(FlowState &flow);
+        void close(FlowState &flow, const std::string &reason);
         void receive(const std::shared_ptr<FlowState> &flow, LnkFrame frame);
         bool try_send(const std::shared_ptr<FlowState> &flow, bool reverse,
                       std::optional<PooledBuffer> &data);
@@ -242,7 +241,7 @@ class FlowProtocol : public std::enable_shared_from_this<FlowProtocol>
         }
         std::shared_ptr<FlowDatagram> bind(const std::shared_ptr<FlowState> &flow, bool reverse,
                                            asio::any_io_executor transfer);
-        void close(FlowState &flow);
+        void close(FlowState &flow, const std::string &reason);
         void receive(const std::shared_ptr<FlowState> &flow, LnkFrame frame);
         bool try_send(const std::shared_ptr<FlowState> &flow, bool reverse, PooledBuffer &data);
         void close_port(const std::shared_ptr<FlowDatagram> &port, std::string reason);
@@ -260,6 +259,7 @@ class FlowProtocol : public std::enable_shared_from_this<FlowProtocol>
     /** @brief Queue a Flow acknowledgement or failure from the data executor to the control executor. */
     void notify_flow(const std::shared_ptr<FlowState> &flow, CtrlCommand command, std::string stage,
                      std::string reason = {});
+    void finish_flow(std::shared_ptr<FlowState> flow, CtrlCommand command, std::string stage, std::string reason);
     void fail_flow(std::shared_ptr<FlowState> flow, std::string stage, std::string reason);
 
     std::shared_ptr<FlowState> require_endpoint_flow(std::uint64_t epoch, std::uint64_t id, bool reverse,

@@ -528,43 +528,39 @@ void FlowProtocol::close_flow(std::uint64_t id, std::string reason)
         return;
     }
 
-    auto s = it->second;
-    s->phase = FlowState::Phase::Closed;
-    if (s->reason.empty())
-    {
-        s->reason = std::move(reason);
-    }
+    finish_flow(it->second, CtrlCommand::FlowClosed, "close", std::move(reason));
+}
 
+void FlowProtocol::fail_flow(std::shared_ptr<FlowState> s, std::string stage, std::string reason)
+{
+    if (s->phase != FlowState::Phase::Closed)
+    {
+        finish_flow(std::move(s), CtrlCommand::FlowError, std::move(stage), std::move(reason));
+    }
+}
+
+void FlowProtocol::finish_flow(std::shared_ptr<FlowState> s, CtrlCommand command, std::string stage, std::string reason)
+{
+    const auto id = s->id;
+    s->phase = FlowState::Phase::Closed;
     if (s->transport == RelayProtocol::Tcp)
     {
-        stream_.close(*s);
+        stream_.close(*s, reason);
     }
     else
     {
-        datagram_.close(*s);
+        datagram_.close(*s, reason);
     }
     for (const auto link_id : {s->previous, s->next})
     {
         links_.discard(link_id, s);
     }
-    flows_.erase(it);
+    flows_.erase(id);
 
     const auto retirement_deadline = Clock::now() + retired_flow_ttl;
     retired_[id] = retirement_deadline;
     schedule_monitor(retirement_deadline);
-    notify_flow(s, CtrlCommand::FlowClosed, "close", s->reason);
-}
-
-void FlowProtocol::fail_flow(std::shared_ptr<FlowState> s, std::string stage, std::string reason)
-{
-    if (s->phase == FlowState::Phase::Closed)
-    {
-        return;
-    }
-    s->reason = reason;
-    notify_flow(s, CtrlCommand::FlowError, std::move(stage), std::move(reason));
-    // Keep the exact instance alive while removing it from the routing table.
-    close_flow(s->id);
+    notify_flow(s, command, std::move(stage), std::move(reason));
 }
 
 std::shared_ptr<FlowState> FlowProtocol::require_endpoint_flow(std::uint64_t epoch, std::uint64_t id, bool reverse,
@@ -674,7 +670,7 @@ std::shared_ptr<FlowStream> FlowProtocol::Stream::bind(const std::shared_ptr<Flo
     return port;
 }
 
-void FlowProtocol::Stream::close(FlowState &flow)
+void FlowProtocol::Stream::close(FlowState &flow, const std::string &reason)
 {
     auto &stream = *flow.stream;
     for (auto &direction : stream.directions)
@@ -687,7 +683,7 @@ void FlowProtocol::Stream::close(FlowState &flow)
     if (stream.port)
     {
         stream.port->send_space_.close();
-        asio::post(stream.port->executor(), [port = stream.port, reason = flow.reason] { port->close(reason); });
+        asio::post(stream.port->executor(), [port = stream.port, reason] { port->close(reason); });
     }
 }
 
@@ -1071,7 +1067,7 @@ std::shared_ptr<FlowDatagram> FlowProtocol::Datagram::bind(const std::shared_ptr
     return port;
 }
 
-void FlowProtocol::Datagram::close(FlowState &flow)
+void FlowProtocol::Datagram::close(FlowState &flow, const std::string &reason)
 {
     if (flow.previous && flow.next)
     {
@@ -1080,7 +1076,7 @@ void FlowProtocol::Datagram::close(FlowState &flow)
     auto &datagram = flow.datagram;
     if (datagram.port)
     {
-        asio::post(datagram.port->executor(), [port = datagram.port, reason = flow.reason] { port->close(reason); });
+        asio::post(datagram.port->executor(), [port = datagram.port, reason] { port->close(reason); });
     }
     datagram.receive_queue->reset();
     datagram.receive_queue->close();
