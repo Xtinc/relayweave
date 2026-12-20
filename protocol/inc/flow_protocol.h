@@ -5,8 +5,6 @@
 #include <asio/experimental/concurrent_channel.hpp>
 #include <atomic>
 
-namespace lnk
-{
 struct FlowSpec
 {
     std::uint64_t id = 0;
@@ -17,19 +15,6 @@ struct FlowSpec
     std::string previous_peer;
     std::string next_peer;
     std::chrono::milliseconds prepare_timeout{10000};
-};
-
-/**
- * @brief Own a Link or Flow notification transferred from the data executor to the control executor.
- * @details Use the corresponding CtrlCommand directly; convert the payload to CtrlMessage on the control executor.
- */
-struct ProtocolEvent
-{
-    CtrlCommand command;
-    std::uint64_t epoch;
-    std::uint64_t id;
-    std::string stage;
-    std::string reason;
 };
 
 // One sender and one receiver on the transfer executor. DATA credit is returned only
@@ -52,7 +37,7 @@ class FlowStream : public std::enable_shared_from_this<FlowStream>
     }
 
   private:
-    friend class ::FlowProtocol;
+    friend class FlowProtocol;
     // An engaged value is DATA (including empty DATA); nullopt is an ordered FIN.
     using Queue = asio::experimental::concurrent_channel<void(asio::error_code, std::optional<PooledBuffer>)>;
     FlowStream(asio::any_io_executor transfer, asio::any_io_executor data, std::weak_ptr<FlowProtocol> protocol,
@@ -84,7 +69,7 @@ class FlowDatagram : public std::enable_shared_from_this<FlowDatagram>
     }
 
   private:
-    friend class ::FlowProtocol;
+    friend class FlowProtocol;
     friend struct FlowState;
     using Queue = asio::experimental::concurrent_channel<void(asio::error_code, PooledBuffer)>;
     FlowDatagram(asio::any_io_executor transfer, std::weak_ptr<FlowProtocol> protocol, std::uint64_t id, bool reverse,
@@ -109,7 +94,7 @@ struct FlowState
       private:
         struct Direction
         {
-            std::deque<Frame> pending_frames;
+            std::deque<LnkFrame> pending_frames;
             // Local allocation charge; the cumulative counters below use wire-credit units.
             std::size_t buffered_bytes = 0;
             std::uint64_t sent_bytes = 0;
@@ -122,7 +107,7 @@ struct FlowState
 
       public:
         Stream(asio::any_io_executor executor, bool endpoint);
-        asio::experimental::channel<void(asio::error_code, Frame)> receive_queue;
+        asio::experimental::channel<void(asio::error_code, LnkFrame)> receive_queue;
         std::array<Direction, 2> directions;
         std::shared_ptr<FlowStream> port;
     };
@@ -150,7 +135,7 @@ struct FlowState
     const std::uint64_t previous;
     const std::uint64_t next;
 
-    Clock::time_point prepare_deadline;
+    std::chrono::steady_clock::time_point prepare_deadline;
     Phase phase = Phase::Prepared;
     std::string reason;
 
@@ -159,13 +144,27 @@ struct FlowState
     std::optional<Stream> stream;
     Datagram datagram;
 };
-} // namespace lnk
 
 // Node-wide logical Flow protocol. A Flow routes between two adjacent NodeLinks,
 // or between one NodeLink and its local endpoint. State belongs to the data executor.
 class FlowProtocol : public std::enable_shared_from_this<FlowProtocol>
 {
   public:
+    static constexpr std::size_t max_flow_count = 1000;
+
+    /**
+     * @brief Own a Link or Flow notification transferred from the data executor to the control executor.
+     * @details Use the corresponding CtrlCommand directly; convert the payload to CtrlMessage on the control executor.
+     */
+    struct Event
+    {
+        CtrlCommand command;
+        std::uint64_t epoch;
+        std::uint64_t id;
+        std::string stage;
+        std::string reason;
+    };
+
     FlowProtocol(asio::any_io_executor executor, asio::any_io_executor event_executor, std::string node_id,
                  std::string tcp_address, std::uint16_t tcp_port, std::string udp_address, std::uint16_t udp_port);
     LnkChannel &links()
@@ -179,27 +178,27 @@ class FlowProtocol : public std::enable_shared_from_this<FlowProtocol>
     void activate();
     // A normal return always means all data tasks have drained.
     asio::awaitable<bool> stop();
-    asio::awaitable<lnk::ProtocolEvent> receive_event();
+    asio::awaitable<Event> receive_event();
     std::uint64_t take_forwarded_bytes() noexcept
     {
         return forwarded_bytes_.exchange(0, std::memory_order_relaxed);
     }
 
-    void prepare_flow(lnk::FlowSpec spec);
+    void prepare_flow(FlowSpec spec);
     void commit_flow(std::uint64_t id);
     void close_flow(std::uint64_t id, std::string reason = {});
     void invalidate_flows(std::string reason);
     // Data executor: attach the endpoint and start its owned I/O tasks synchronously.
-    std::shared_ptr<lnk::FlowStream> bind_stream_flow(std::uint64_t epoch, std::uint64_t id, bool reverse,
-                                                      asio::any_io_executor transfer);
-    std::shared_ptr<lnk::FlowDatagram> bind_datagram_flow(std::uint64_t epoch, std::uint64_t id, bool reverse,
-                                                          asio::any_io_executor transfer);
+    std::shared_ptr<FlowStream> bind_stream_flow(std::uint64_t epoch, std::uint64_t id, bool reverse,
+                                                 asio::any_io_executor transfer);
+    std::shared_ptr<FlowDatagram> bind_datagram_flow(std::uint64_t epoch, std::uint64_t id, bool reverse,
+                                                     asio::any_io_executor transfer);
 
   private:
     friend class LnkChannel;
-    friend class lnk::FlowStream;
-    friend class lnk::FlowDatagram;
-    using Clock = lnk::Clock;
+    friend class FlowStream;
+    friend class FlowDatagram;
+    using Clock = std::chrono::steady_clock;
 
     // Protocol-specific logic is contained by the service and borrows it for shared resources.
     class Stream
@@ -208,28 +207,28 @@ class FlowProtocol : public std::enable_shared_from_this<FlowProtocol>
         explicit Stream(FlowProtocol &protocol) : protocol_(protocol)
         {
         }
-        std::shared_ptr<lnk::FlowStream> bind(const std::shared_ptr<lnk::FlowState> &flow, bool reverse,
-                                              asio::any_io_executor transfer);
-        void close(lnk::FlowState &flow);
-        void receive(const std::shared_ptr<lnk::FlowState> &flow, lnk::Frame frame);
-        bool try_send(const std::shared_ptr<lnk::FlowState> &flow, bool reverse,
-                      std::optional<lnk::PooledBuffer> &data);
-        void reset(const std::shared_ptr<lnk::FlowState> &flow, bool reverse, std::string reason);
-        void receive_credit(const lnk::NodeLink &link, const LnkFrameHeader &header);
-        void publish_credit(const std::shared_ptr<lnk::FlowState> &flow);
-        void publish_credit(const std::shared_ptr<lnk::FlowState> &flow, bool reverse);
-        void release_buffer(const std::shared_ptr<lnk::FlowState> &flow, bool reverse, std::size_t memory_bytes,
+        std::shared_ptr<FlowStream> bind(const std::shared_ptr<FlowState> &flow, bool reverse,
+                                         asio::any_io_executor transfer);
+        void close(FlowState &flow);
+        void receive(const std::shared_ptr<FlowState> &flow, LnkFrame frame);
+        bool try_send(const std::shared_ptr<FlowState> &flow, bool reverse,
+                      std::optional<PooledBuffer> &data);
+        void reset(const std::shared_ptr<FlowState> &flow, bool reverse, std::string reason);
+        void receive_credit(const NodeLink &link, const LnkFrameHeader &header);
+        void publish_credit(const std::shared_ptr<FlowState> &flow);
+        void publish_credit(const std::shared_ptr<FlowState> &flow, bool reverse);
+        void release_buffer(const std::shared_ptr<FlowState> &flow, bool reverse, std::size_t memory_bytes,
                             std::size_t credit_bytes);
-        void close_port(const std::shared_ptr<lnk::FlowStream> &port, std::string reason);
-        void reset_port(const std::shared_ptr<lnk::FlowStream> &port, std::string reason);
+        void close_port(const std::shared_ptr<FlowStream> &port, std::string reason);
+        void reset_port(const std::shared_ptr<FlowStream> &port, std::string reason);
 
       private:
-        bool route(const std::shared_ptr<lnk::FlowState> &flow, lnk::Frame &frame);
-        void flush(const std::shared_ptr<lnk::FlowState> &flow, bool reverse);
-        asio::awaitable<void> run(std::shared_ptr<lnk::FlowState> flow);
+        bool route(const std::shared_ptr<FlowState> &flow, LnkFrame &frame);
+        void flush(const std::shared_ptr<FlowState> &flow, bool reverse);
+        asio::awaitable<void> run(std::shared_ptr<FlowState> flow);
         // run owns the identity until both loops complete; each loop only borrows it and its port.
-        asio::awaitable<void> send_loop(const std::shared_ptr<lnk::FlowState> &flow, lnk::FlowStream &port);
-        asio::awaitable<void> receive_loop(const std::shared_ptr<lnk::FlowState> &flow, lnk::FlowStream &port);
+        asio::awaitable<void> send_loop(const std::shared_ptr<FlowState> &flow, FlowStream &port);
+        asio::awaitable<void> receive_loop(const std::shared_ptr<FlowState> &flow, FlowStream &port);
         FlowProtocol &protocol_;
     };
 
@@ -239,31 +238,31 @@ class FlowProtocol : public std::enable_shared_from_this<FlowProtocol>
         explicit Datagram(FlowProtocol &protocol) : protocol_(protocol)
         {
         }
-        std::shared_ptr<lnk::FlowDatagram> bind(const std::shared_ptr<lnk::FlowState> &flow, bool reverse,
-                                                asio::any_io_executor transfer);
-        void close(lnk::FlowState &flow);
-        void receive(const std::shared_ptr<lnk::FlowState> &flow, lnk::Frame frame);
-        bool try_send(const std::shared_ptr<lnk::FlowState> &flow, bool reverse, lnk::PooledBuffer &data);
-        void close_port(const std::shared_ptr<lnk::FlowDatagram> &port, std::string reason);
+        std::shared_ptr<FlowDatagram> bind(const std::shared_ptr<FlowState> &flow, bool reverse,
+                                           asio::any_io_executor transfer);
+        void close(FlowState &flow);
+        void receive(const std::shared_ptr<FlowState> &flow, LnkFrame frame);
+        bool try_send(const std::shared_ptr<FlowState> &flow, bool reverse, PooledBuffer &data);
+        void close_port(const std::shared_ptr<FlowDatagram> &port, std::string reason);
 
       private:
-        bool route(const std::shared_ptr<lnk::FlowState> &flow, lnk::Frame &frame);
-        asio::awaitable<void> run(std::shared_ptr<lnk::FlowState> flow);
+        bool route(const std::shared_ptr<FlowState> &flow, LnkFrame &frame);
+        asio::awaitable<void> run(std::shared_ptr<FlowState> flow);
         FlowProtocol &protocol_;
     };
 
     // Same-executor transport boundary: no registered callbacks or extra event queue.
-    void receive(const lnk::NodeLink &source, lnk::Frame frame);
-    void written(lnk::Frame frame);
+    void receive(const NodeLink &source, LnkFrame frame);
+    void written(LnkFrame frame);
     void link_flows_closed(std::uint64_t id);
     /** @brief Queue a Flow acknowledgement or failure from the data executor to the control executor. */
-    void notify_flow(const std::shared_ptr<lnk::FlowState> &flow, CtrlCommand command, std::string stage,
+    void notify_flow(const std::shared_ptr<FlowState> &flow, CtrlCommand command, std::string stage,
                      std::string reason = {});
-    void fail_flow(std::shared_ptr<lnk::FlowState> flow, std::string stage, std::string reason);
+    void fail_flow(std::shared_ptr<FlowState> flow, std::string stage, std::string reason);
 
-    std::shared_ptr<lnk::FlowState> require_endpoint_flow(std::uint64_t epoch, std::uint64_t id, bool reverse,
-                                                          RelayProtocol transport);
-    void emit(lnk::ProtocolEvent event);
+    std::shared_ptr<FlowState> require_endpoint_flow(std::uint64_t epoch, std::uint64_t id, bool reverse,
+                                                     RelayProtocol transport);
+    void emit(Event event);
     void spawn(asio::awaitable<void> task);
     asio::awaitable<void> run();
     void request_stop(std::string reason);
@@ -276,12 +275,12 @@ class FlowProtocol : public std::enable_shared_from_this<FlowProtocol>
     LnkChannel links_;
     Stream stream_;
     Datagram datagram_;
-    std::map<std::uint64_t, std::shared_ptr<lnk::FlowState>> flows_;
+    std::map<std::uint64_t, std::shared_ptr<FlowState>> flows_;
     std::map<std::uint64_t, Clock::time_point> retired_;
     std::atomic<std::uint64_t> forwarded_bytes_{0};
 
     // Control notifications cross executors.
-    asio::experimental::concurrent_channel<void(asio::error_code, lnk::ProtocolEvent)> events_;
+    asio::experimental::concurrent_channel<void(asio::error_code, Event)> events_;
     std::atomic<bool> event_overflow_ = false;
 
     // Lifecycle state belongs to cluster_data_io.

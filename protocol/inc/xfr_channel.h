@@ -1,9 +1,7 @@
 #ifndef PROXY_TRANSFER_CHANNEL_H
 #define PROXY_TRANSFER_CHANNEL_H
 
-#include "asio.hpp"
-#include "asio/ssl.hpp"
-#include "message.h"
+#include "tls_channel.h"
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -127,13 +125,10 @@ std::size_t decode_tls_data_size(std::span<const std::uint8_t, 4> header);
 /** @brief Encode an already bounded TLS DATA length; zero denotes business FIN. */
 std::array<std::uint8_t, 4> encode_tls_data_size(std::size_t size);
 
-asio::awaitable<void> relay_tls(asio::ip::tcp::socket &left, asio::ssl::stream<asio::ip::tcp::socket> &right);
+asio::awaitable<void> relay_tls(asio::ip::tcp::socket &left, TLSStream &right);
 // Same executor: wait for both normal completions; on failure cancel and drain the sibling.
 // Stream directions return after forwarding FIN. Supply shared activity to bound the half-close wait.
 asio::awaitable<void> await_transfers(asio::awaitable<void> outgoing, asio::awaitable<void> incoming,
                                       StreamActivity *activity = nullptr);
-
-asio::awaitable<void> relay_udp_connected(asio::ip::udp::socket &local_socket, asio::ip::udp::socket &transfer_socket,
-                                          DatagramHeader::Buffer session_header);
 
 #endif // PROXY_COROUTINE_RELAY_H

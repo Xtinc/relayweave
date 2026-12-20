@@ -10,8 +10,6 @@
 #include <thread>
 #include <vector>
 
-using lnk::PooledBuffer;
-
 void require_buffer(bool condition, const char *reason)
 {
     if (!condition)
@@ -160,7 +158,7 @@ void logical_charge()
     for (const auto [size, charge] : std::array<std::pair<std::size_t, std::size_t>, 8>{
              {{0, 128}, {1, 384}, {255, 384}, {256, 384}, {257, 640}, {4097, 8320}, {65467, 65664}, {65536, 65664}}})
     {
-        require_buffer(lnk::Frame::charge_for_payload(size) == charge, "wire credit charge changed");
+        require_buffer(LnkFrame::charge_for_payload(size) == charge, "wire credit charge changed");
     }
 }
 

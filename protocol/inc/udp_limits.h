@@ -14,6 +14,8 @@ struct UdpLimits
     static constexpr std::size_t transit = access + LnkFrameHeader::length;
     static constexpr std::uint16_t smallest = pmtu::minimum - transit;
     static constexpr std::uint16_t largest = pmtu::maximum - access;
+    // Every fragment of one maximum routed datagram at the smallest budget.
+    static constexpr std::size_t routed_burst = (LnkFrameHeader::maximum_payload + smallest - 1) / smallest;
 
     std::uint16_t forward = 0;
     std::uint16_t reverse = 0;

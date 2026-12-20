@@ -1,4 +1,5 @@
 #include "node_address_fixture.h"
+#include "platform.h"
 #include "test_data.h"
 #include "relay_agent.h"
 #include "agent_routing.h"
@@ -13,7 +14,7 @@
 #include <stdexcept>
 #include <thread>
 
-#ifdef _WIN32
+#if RELAYWEAVE_PLATFORM_WINDOWS
 #include <io.h>
 #else
 #include <unistd.h>
@@ -24,7 +25,7 @@ namespace
 using namespace std::chrono_literals;
 using tcp = asio::ip::tcp;
 
-#ifdef _WIN32
+#if RELAYWEAVE_PLATFORM_WINDOWS
 constexpr auto duplicate_fd = &_dup;
 constexpr auto redirect_fd = &_dup2;
 constexpr auto close_fd = &_close;

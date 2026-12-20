@@ -192,6 +192,7 @@ class FlowMapTest(unittest.TestCase):
                         "c": [half("egress", 1)]}).snapshot(True)
         renderer = FlowMapRenderer()
         topology = self.diagnostic_topology()
+        topology["links"][0]["mtu"] = 1300
         result = renderer.render(view, topology=topology)
         self.assertEqual(result["flow_count"], 1)
         self.assertEqual(len(result["links"]), 3)
@@ -202,6 +203,8 @@ class FlowMapTest(unittest.TestCase):
         self.assertEqual(by_pair["c", "a"]["route_ids"], [])
         self.assertEqual(by_pair["a", "b"]["route_ids"], [])
         self.assertEqual(by_pair["a", "c"]["rtt_ms"], 25)
+        self.assertEqual(by_pair["a", "c"]["mtu"], 1300)
+        self.assertIsNone(by_pair["c", "a"].get("mtu"))
         self.assertEqual(by_pair["a", "c"]["loss_rate"], .02)
         ns = {"s": "http://www.w3.org/2000/svg"}
         svg = ET.fromstring(result["svg"])

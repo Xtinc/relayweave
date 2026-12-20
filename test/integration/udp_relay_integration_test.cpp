@@ -1,4 +1,5 @@
 #include "node_address_fixture.h"
+#include "platform.h"
 #include "test_data.h"
 #include "agent_network_check.h"
 #include "node_test_config.h"
@@ -236,7 +237,7 @@ int main()
         settings.control.port = control_port;
         settings.tcp.address = "127.0.0.1";
         settings.tcp.port = tcp_data_port;
-#if defined(__linux__)
+#if RELAYWEAVE_PLATFORM_LINUX
         settings.datagram.address = "127.0.0.3";
 #else
         settings.datagram.address = "127.0.0.1";

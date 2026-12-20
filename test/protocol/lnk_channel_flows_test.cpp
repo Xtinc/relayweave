@@ -2,6 +2,7 @@
 #include <future>
 #include <iostream>
 using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
 void check_channel(bool value, const char *reason)
 {
     if (!value)
@@ -167,7 +168,7 @@ int main()
             for (std::uint64_t id = 400; id < 448; ++id)
             {
                 install(id);
-                for (std::size_t index = 0; index < test_flow::window_bytes / (8192 + lnk::Frame::buffer_overhead); ++index)
+                for (std::size_t index = 0; index < test_flow::window_bytes / (8192 + LnkFrame::buffer_overhead); ++index)
                 {
                     BytesBuf payload(8192, static_cast<std::uint8_t>(id));
                     payload.front() = static_cast<std::uint8_t>(index);
@@ -178,7 +179,7 @@ int main()
             }
             for (std::uint64_t id = 400; id < 448; ++id)
             {
-                for (std::size_t index = 0; index < test_flow::window_bytes / (8192 + lnk::Frame::buffer_overhead); ++index)
+                for (std::size_t index = 0; index < test_flow::window_bytes / (8192 + LnkFrame::buffer_overhead); ++index)
                 {
                     auto frame = co_await test_flow::receive(b, 7, id);
                     BytesBuf expected(8192, static_cast<std::uint8_t>(id));
@@ -208,9 +209,9 @@ int main()
             }
             // Another Flow can overtake these frames. Wait for this Flow's actual admission.
             const auto buffered = test_access::FlowProtocol_flows_(*b).at(207);
-            const auto expected = 128 * lnk::Frame::charge_for_payload(1);
-            const auto receive_deadline = lnk::Clock::now() + 1s;
-            while (buffered->stream->directions[0].received_bytes < expected && lnk::Clock::now() < receive_deadline)
+            const auto expected = 128 * LnkFrame::charge_for_payload(1);
+            const auto receive_deadline = Clock::now() + 1s;
+            while (buffered->stream->directions[0].received_bytes < expected && Clock::now() < receive_deadline)
             {
                 co_await pause_channel(1ms);
             }
@@ -227,8 +228,8 @@ int main()
                            message.params->at("reason") == "reset with buffered receive queue";
                 });
             };
-            const auto reset_deadline = lnk::Clock::now() + 1s;
-            while (reset_errors() < 2 && lnk::Clock::now() < reset_deadline)
+            const auto reset_deadline = Clock::now() + 1s;
+            while (reset_errors() < 2 && Clock::now() < reset_deadline)
             {
                 co_await pause_channel(1ms);
             }

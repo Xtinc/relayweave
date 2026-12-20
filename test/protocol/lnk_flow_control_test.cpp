@@ -1,11 +1,13 @@
 #include "failing_payload_pool.h"
+#include "platform.h"
 #include "flow_test_io.h"
 #include "tls_channel.h"
+#include "udp_limits.h"
 #include "flow_test_state.h"
 #include <future>
 #include <iostream>
 #include <fstream>
-#ifdef __linux__
+#if RELAYWEAVE_PLATFORM_LINUX
 #include <unistd.h>
 #endif
 
@@ -14,7 +16,6 @@ TEST_MEMBER(FlowProtocol, retired_)
 TEST_MEMBER(FlowProtocol, credit_deadline_)
 TEST_MEMBER(FlowProtocol, poll)
 TEST_MEMBER(LnkChannel, connections_)
-using lnk::PooledBuffer;
 
 static void check(bool value, const char *reason)
 {
@@ -32,9 +33,9 @@ struct LocalFixture
         data.get_executor(), caller.get_executor(), "local", "127.0.0.1", 0, "127.0.0.1", 0);
     std::map<std::uint64_t, test_flow::Port> ports;
 
-    void pump()
+    void pump(std::size_t rounds = 64)
     {
-        for (int i = 0; i < 64; ++i)
+        for (std::size_t i = 0; i < rounds; ++i)
         {
             caller.restart();
             const auto called = caller.poll();
@@ -76,8 +77,8 @@ struct LocalFixture
     }
     std::future<void> submit(std::uint64_t id, BytesBuf payload, asio::cancellation_slot slot = {}, bool run = true)
     {
-        const auto stream = std::get<std::shared_ptr<lnk::FlowStream>>(port(id));
-        auto result = asio::co_spawn(caller, stream->send(lnk::PooledBuffer(stream->pool, payload)),
+        const auto stream = std::get<std::shared_ptr<FlowStream>>(port(id));
+        auto result = asio::co_spawn(caller, stream->send(PooledBuffer(stream->pool, payload)),
                                     asio::bind_cancellation_slot(slot, asio::use_future));
         if (run)
         {
@@ -95,7 +96,7 @@ struct LocalFixture
     }
     void complete(std::uint64_t id)
     {
-        const auto stream = std::get<std::shared_ptr<lnk::FlowStream>>(port(id));
+        const auto stream = std::get<std::shared_ptr<FlowStream>>(port(id));
         asio::post(caller, [stream] { stream->complete_receive(); });
         pump();
     }
@@ -115,7 +116,7 @@ struct LocalFixture
 static void stream_admission_tests()
 {
     const BytesBuf payload(32768, 0x5a);
-    const auto frames_per_window = test_flow::window_bytes / (payload.size() + lnk::Frame::buffer_overhead);
+    const auto frames_per_window = test_flow::window_bytes / (payload.size() + LnkFrame::buffer_overhead);
     {
         LocalFixture fixture;
         fixture.prepare(1);
@@ -213,7 +214,7 @@ static void stream_admission_tests()
         fixture.prepare(251);
         check(fixture.send(251, {1}), "could not fill reset allocation fixture");
         pool->fail_allocations = true;
-        const auto port = std::get<std::shared_ptr<lnk::FlowStream>>(fixture.port(251));
+        const auto port = std::get<std::shared_ptr<FlowStream>>(fixture.port(251));
         asio::post(fixture.caller, [port] { port->reset("allocation failed"); });
         fixture.pump();
         check(!test_access::FlowProtocol_flows_(*fixture.channel).contains(251), "allocation failure prevented Flow reset");
@@ -222,7 +223,7 @@ static void stream_admission_tests()
 
 static void flow_capacity_tests()
 {
-    static_assert(lnk::max_flow_count == 1000);
+    static_assert(FlowProtocol::max_flow_count == 1000);
     for (const int mode : {0, 1, 2})
     {
         LocalFixture fixture;
@@ -241,7 +242,7 @@ static void flow_capacity_tests()
                   !test_access::FlowProtocol_flows_(*fixture.channel).contains(1),
               "retired identities stopped consuming capacity or were revived early");
         asio::post(fixture.data, [&] {
-            test_access::FlowProtocol_poll(*fixture.channel, lnk::Clock::now() + 11s);
+            test_access::FlowProtocol_poll(*fixture.channel, std::chrono::steady_clock::now() + 11s);
         });
         fixture.pump();
         check(test_access::FlowProtocol_retired_(*fixture.channel).empty(), "retired identity did not expire");
@@ -255,7 +256,7 @@ static void flow_churn_tests()
 {
     LocalFixture fixture;
     auto rss_bytes = []() -> std::size_t {
-#ifdef __linux__
+#if RELAYWEAVE_PLATFORM_LINUX
         std::ifstream stat("/proc/self/statm");
         std::size_t total = 0, resident = 0;
         stat >> total >> resident;
@@ -294,7 +295,11 @@ static void datagram_admission_tests()
     {
         LocalFixture fixture;
         fixture.prepare(200, RelayProtocol::Udp);
-        for (int index = 0; index < 16; ++index)
+        // A full datagram at the minimum PMTU must fit without draining either queue.
+        constexpr auto capacity = UdpLimits::routed_burst;
+        static_assert(capacity * UdpLimits::smallest >= LnkFrameHeader::maximum_payload);
+        static_assert((capacity - 1) * UdpLimits::smallest < LnkFrameHeader::maximum_payload);
+        for (std::size_t index = 0; index < capacity; ++index)
         {
             check(fixture.send(200, {9}), "UDP burst was rejected early");
         }
@@ -304,22 +309,23 @@ static void datagram_admission_tests()
         check(frame == BytesBuf{9}, "UDP payload changed");
         check(fixture.send(200, {11}), "UDP dequeue did not free capacity");
         check(fixture.receive(200) == BytesBuf{9}, "UDP incorrectly requires consumption confirmation");
-        for (int index = 0; index < 14; ++index)
+        for (std::size_t index = 2; index < capacity; ++index)
         {
             check(fixture.receive(200) == BytesBuf{9}, "UDP overload changed queued packets");
         }
         check(fixture.receive(200) == BytesBuf{11}, "UDP overload admitted the rejected packet or lost recovery data");
-        const auto port = std::get<std::shared_ptr<lnk::FlowDatagram>>(fixture.port(200));
-        int accepted = 0;
+        const auto port = std::get<std::shared_ptr<FlowDatagram>>(fixture.port(200));
+        std::size_t accepted = 0;
         asio::post(fixture.caller, [&] {
-            for (int i = 0; i < 18; ++i)
+            for (std::size_t i = 0; i < capacity + 2; ++i)
             {
                 accepted += port->try_send(std::array<std::uint8_t, 1>{42});
             }
         });
-        fixture.pump();
-        // One packet is handed to the waiting consumer; the channel itself holds exactly 16 more.
-        check(accepted == 17, "UDP cross-domain queue did not enforce fixed capacity");
+        // Each queued packet can require a round trip between the two executors.
+        fixture.pump(capacity + 64);
+        // One packet goes directly to the waiting consumer.
+        check(accepted == capacity + 1, "UDP cross-domain queue did not enforce fixed capacity");
         check(test_access::FlowProtocol_flows_(*fixture.channel).contains(200), "UDP overload closed healthy Flow");
     }
     {
@@ -328,7 +334,7 @@ static void datagram_admission_tests()
         test_access::FlowProtocol_payload_pool_(*fixture.channel) = pool;
         fixture.prepare(250, RelayProtocol::Udp);
         pool->fail_allocations = true;
-        const auto port = std::get<std::shared_ptr<lnk::FlowDatagram>>(fixture.port(250));
+        const auto port = std::get<std::shared_ptr<FlowDatagram>>(fixture.port(250));
         asio::post(fixture.caller, [port] {
             const std::array<std::uint8_t, 257> payload{};
             check(!port->try_send(payload), "UDP allocation failure did not drop the packet");
@@ -352,10 +358,10 @@ static void datagram_admission_tests()
 
 namespace credit_tests
 {
-using Clock = lnk::Clock;
+using Clock = std::chrono::steady_clock;
 constexpr auto expected_batch_interval = 20ms; // Fixed policy expectation, independent of production constants.
 constexpr std::size_t chunk_size = 32768;
-constexpr std::size_t chunk_charge = chunk_size + lnk::Frame::buffer_overhead;
+constexpr std::size_t chunk_charge = chunk_size + LnkFrame::buffer_overhead;
 constexpr auto threshold_frames = (test_flow::window_bytes / 4 + chunk_charge - 1) / chunk_charge;
 
 // A real endpoint and its owned tasks, with a synthetic upstream Link whose outgoing
@@ -366,9 +372,9 @@ struct CreditFixture
     asio::io_context io{1};
     std::shared_ptr<FlowProtocol> protocol = std::make_shared<FlowProtocol>(
         io.get_executor(), io.get_executor(), "sink", "127.0.0.1", 0, "127.0.0.1", 0);
-    std::shared_ptr<lnk::NodeLink> upstream;
-    std::shared_ptr<lnk::FlowState> flow;
-    std::shared_ptr<lnk::FlowStream> endpoint;
+    std::shared_ptr<NodeLink> upstream;
+    std::shared_ptr<FlowState> flow;
+    std::shared_ptr<FlowStream> endpoint;
 
     void pump()
     {
@@ -381,11 +387,11 @@ struct CreditFixture
     }
     explicit CreditFixture(bool bind = true)
     {
-        upstream = std::make_shared<lnk::NodeLink>(io.get_executor(),
-            lnk::LinkSpec{1, 7, RelayProtocol::Tcp, "upstream", "127.0.0.2", "test", 0, 0, false});
-        upstream->phase = lnk::NodeLink::Phase::Ready;
+        upstream = std::make_shared<NodeLink>(io.get_executor(),
+            LinkSpec{1, 7, RelayProtocol::Tcp, "upstream", "127.0.0.2", "test", 0, 0, false});
+        upstream->phase = NodeLink::Phase::Ready;
         test_access::LnkChannel_connections_(protocol->links()).emplace(1, upstream);
-        lnk::FlowSpec spec{10, 7, RelayProtocol::Tcp};
+        FlowSpec spec{10, 7, RelayProtocol::Tcp};
         spec.previous = 1;
         spec.previous_peer = "upstream";
         protocol->prepare_flow(std::move(spec));
@@ -415,12 +421,12 @@ struct CreditFixture
         for (std::size_t index = 0; index < count; ++index)
         {
             test_access::FlowProtocol_stream_(*protocol).receive(flow,
-                lnk::Frame{{LnkFrType::Data, false, static_cast<std::uint32_t>(size), 7, 10},
-                           lnk::PooledBuffer(pool, size)});
+                LnkFrame{{LnkFrType::Data, false, static_cast<std::uint32_t>(size), 7, 10},
+                           PooledBuffer(pool, size)});
         }
         pump();
     }
-    std::optional<lnk::PooledBuffer> receive()
+    std::optional<PooledBuffer> receive()
     {
         auto received = asio::co_spawn(io, endpoint->receive(), asio::use_future);
         pump();
@@ -526,7 +532,7 @@ void flows_share_one_batch(bool close_first)
     const auto deadline = f.deadline();
 
     // Opposite DATA direction on another endpoint, released after the batch starts.
-    lnk::FlowSpec spec{11, 7, RelayProtocol::Tcp};
+    FlowSpec spec{11, 7, RelayProtocol::Tcp};
     spec.next = 1;
     spec.next_peer = "upstream";
     f.protocol->prepare_flow(std::move(spec));
@@ -536,7 +542,7 @@ void flows_share_one_batch(bool close_first)
     f.upstream->credits.clear();
     const auto pool = test_access::FlowProtocol_payload_pool_(*f.protocol);
     test_access::FlowProtocol_stream_(*f.protocol).receive(other,
-        lnk::Frame{{LnkFrType::Data, true, chunk_size, 7, 11}, lnk::PooledBuffer(pool, chunk_size)});
+        LnkFrame{{LnkFrType::Data, true, chunk_size, 7, 11}, PooledBuffer(pool, chunk_size)});
     auto received = asio::co_spawn(f.io, endpoint->receive(), asio::use_future);
     f.pump();
     check(received.wait_for(0s) == std::future_status::ready, "second Flow did not receive DATA");
@@ -580,16 +586,16 @@ void flows_share_one_batch(bool close_first)
 void full_data_window_retains_one_fin_slot()
 {
     CreditFixture f(false); // All frames must fit before any endpoint can dequeue them.
-    constexpr auto data_frames = test_flow::window_bytes / lnk::Frame::buffer_overhead;
+    constexpr auto data_frames = test_flow::window_bytes / LnkFrame::buffer_overhead;
     f.feed(data_frames, 0);
     for (int duplicate = 0; duplicate < 2; ++duplicate)
     {
         test_access::FlowProtocol_stream_(*f.protocol).receive(f.flow,
-            lnk::Frame{{LnkFrType::Fin, false, 0, 7, 10}});
+            LnkFrame{{LnkFrType::Fin, false, 0, 7, 10}});
     }
-    check(f.flow->phase == lnk::FlowState::Phase::Active &&
+    check(f.flow->phase == FlowState::Phase::Active &&
           f.direction().received_bytes == test_flow::window_bytes &&
-          f.direction().buffered_bytes == test_flow::window_bytes + lnk::Frame::buffer_overhead,
+          f.direction().buffered_bytes == test_flow::window_bytes + LnkFrame::buffer_overhead,
           "full DATA window did not retain exactly one FIN position");
     f.endpoint = f.protocol->bind_stream_flow(7, 10, true, f.io.get_executor());
     f.pump();
@@ -601,7 +607,7 @@ void full_data_window_retains_one_fin_slot()
         f.complete();
         if (index == 0)
         {
-            check(f.credit() == test_flow::window_bytes + lnk::Frame::buffer_overhead &&
+            check(f.credit() == test_flow::window_bytes + LnkFrame::buffer_overhead &&
                   f.deadline() == Clock::time_point::max(),
                   "exhausted window waited for a small-release deadline");
         }
@@ -616,7 +622,7 @@ void fin_and_close()
     {
         CreditFixture f;
         test_access::FlowProtocol_stream_(*f.protocol).receive(f.flow,
-            lnk::Frame{{LnkFrType::Fin, false, 0, 7, 10}});
+            LnkFrame{{LnkFrType::Fin, false, 0, 7, 10}});
         f.pump();
         check(!f.receive(), "FIN did not become EOF");
         check(f.direction().buffered_bytes == 0 && f.direction().released_bytes == 0 &&
@@ -647,18 +653,18 @@ void fin_and_close()
 void link_close()
 {
     CreditFixture f(false);
-    auto downstream = std::make_shared<lnk::NodeLink>(f.io.get_executor(),
-        lnk::LinkSpec{2, 7, RelayProtocol::Tcp, "downstream", "127.0.0.3", "test", 0, 0, false});
-    downstream->phase = lnk::NodeLink::Phase::Ready;
+    auto downstream = std::make_shared<NodeLink>(f.io.get_executor(),
+        LinkSpec{2, 7, RelayProtocol::Tcp, "downstream", "127.0.0.3", "test", 0, 0, false});
+    downstream->phase = NodeLink::Phase::Ready;
     test_access::LnkChannel_connections_(f.protocol->links()).emplace(2, downstream);
-    lnk::FlowSpec transit{20, 7, RelayProtocol::Tcp};
+    FlowSpec transit{20, 7, RelayProtocol::Tcp};
     transit.previous = 1;
     transit.previous_peer = "upstream";
     transit.next = 2;
     transit.next_peer = "downstream";
     f.protocol->prepare_flow(std::move(transit));
     f.protocol->commit_flow(20);
-    lnk::FlowSpec healthy{30, 7, RelayProtocol::Tcp};
+    FlowSpec healthy{30, 7, RelayProtocol::Tcp};
     healthy.previous = 2;
     healthy.previous_peer = "downstream";
     f.protocol->prepare_flow(std::move(healthy));
@@ -670,22 +676,22 @@ void link_close()
     const std::weak_ptr<std::pmr::synchronized_pool_resource> payloads = pool;
     // Hold both directions of a transit Flow on its two adjacent Links.
     f.upstream->writes.push({flow.get(), true},
-        lnk::Frame{{LnkFrType::Data, true, 16, 7, 20}, PooledBuffer(pool, 16), flow});
+        LnkFrame{{LnkFrType::Data, true, 16, 7, 20}, PooledBuffer(pool, 16), flow});
     downstream->writes.push({flow.get(), false},
-        lnk::Frame{{LnkFrType::Data, false, 16, 7, 20}, PooledBuffer(pool, 16), flow});
-    downstream->writes.push({survivor.get(), true}, lnk::Frame{{LnkFrType::Fin, true, 0, 7, 30}, {}, survivor});
-    f.upstream->controls.push_back(lnk::Frame{{LnkFrType::Ping, false, 0, 7}});
+        LnkFrame{{LnkFrType::Data, false, 16, 7, 20}, PooledBuffer(pool, 16), flow});
+    downstream->writes.push({survivor.get(), true}, LnkFrame{{LnkFrType::Fin, true, 0, 7, 30}, {}, survivor});
+    f.upstream->controls.push_back(LnkFrame{{LnkFrType::Ping, false, 0, 7}});
     pool.reset();
     check(!payloads.expired(), "close fixture did not retain queued payloads");
 
     f.protocol->links().close(1);
-    check(f.upstream->phase == lnk::NodeLink::Phase::Closed &&
+    check(f.upstream->phase == NodeLink::Phase::Closed &&
           f.upstream->writes.empty() && f.upstream->controls.empty() && f.upstream->credits.empty(),
           "closed Link retained queued traffic");
     check(payloads.expired(), "Link closure retained dependent Flow payloads on an adjacent Link");
     check(!flows.contains(10) && !flows.contains(20) && flows.contains(30),
           "Link closure removed the wrong Flows");
-    check(downstream->phase == lnk::NodeLink::Phase::Ready && !downstream->writes.empty() &&
+    check(downstream->phase == NodeLink::Phase::Ready && !downstream->writes.empty() &&
           downstream->writes.front().owner == survivor && downstream->credits.size() == 1 &&
           downstream->credits.contains({30, false}),
           "Link closure changed a healthy Flow's queued traffic or credit");
@@ -712,13 +718,13 @@ static asio::awaitable<void> pause(std::chrono::milliseconds duration)
     co_await timer.async_wait(asio::use_awaitable);
 }
 
-static asio::awaitable<lnk::Frame> read_frame(asio::ip::tcp::socket &socket)
+static asio::awaitable<LnkFrame> read_frame(asio::ip::tcp::socket &socket)
 {
     LnkFrameHeader::Buffer bytes;
     co_await asio::async_read(socket, asio::buffer(bytes), asio::use_awaitable);
     const auto header = LnkFrameHeader::decode(bytes);
     // Test peer owns ordinary storage; use a resource that outlives the returned test frame.
-    lnk::Frame frame{header, PooledBuffer(std::make_shared<std::pmr::synchronized_pool_resource>(), header.body_length)};
+    LnkFrame frame{header, PooledBuffer(std::make_shared<std::pmr::synchronized_pool_resource>(), header.body_length)};
     if (header.body_length)
     {
         co_await asio::async_read(socket, asio::buffer(frame.payload.data(), frame.payload.size()), asio::use_awaitable);
@@ -747,7 +753,7 @@ static void wire_tests()
                                {"peer_address", "127.0.0.1"}});
         channel->links().connect(1);
         auto socket = co_await peer.async_accept(asio::use_awaitable);
-        const auto attach = co_await read_ctrl_frame(socket, lnk::Clock::now() + 1s);
+        const auto attach = co_await read_ctrl_frame(socket, std::chrono::steady_clock::now() + 1s);
         auto values = *attach.params;
         values["node"] = "peer";
         const auto response = WireMessage::pack(CtrlMessage(CtrlCommand::LinkAttached, values));
@@ -765,7 +771,7 @@ static void wire_tests()
             const auto bytes = LnkFrameHeader{LnkFrType::Credit, false, 0, 7, id, limit}.encode();
             co_await asio::async_write(socket, asio::buffer(bytes), asio::use_awaitable);
         };
-        auto next_data = [&]() -> asio::awaitable<lnk::Frame> {
+        auto next_data = [&]() -> asio::awaitable<LnkFrame> {
             for (;;)
             {
                 auto frame = co_await read_frame(socket);
@@ -778,7 +784,7 @@ static void wire_tests()
         install(1);
         install(2);
         const auto window = test_flow::window_bytes;
-        const auto used = 32768 + lnk::Frame::buffer_overhead;
+        const auto used = 32768 + LnkFrame::buffer_overhead;
         const auto count = static_cast<int>(window / used);
         for (int index = 0; index < count; ++index)
         {
@@ -833,7 +839,7 @@ static void wire_tests()
         const BytesBuf excessive(LnkFrameHeader::maximum_payload, 0x44);
         const auto incoming = LnkFrameHeader{LnkFrType::Data, true,
             static_cast<std::uint32_t>(excessive.size()), 7, 4}.encode();
-        const auto excessive_charge = lnk::Frame::charge_for_payload(excessive.size());
+        const auto excessive_charge = LnkFrame::charge_for_payload(excessive.size());
         for (std::size_t index = 0; index <= window / excessive_charge; ++index)
         {
             const std::array<asio::const_buffer, 2> buffers{asio::buffer(incoming), asio::buffer(excessive)};
@@ -864,7 +870,7 @@ static void wire_tests()
             }
             check(test_flow::try_finish(channel, id, false), "credited FIN was rejected");
         }
-        auto next_business = [&]() -> asio::awaitable<lnk::Frame> {
+        auto next_business = [&]() -> asio::awaitable<LnkFrame> {
             for (;;)
             {
                 auto frame = co_await read_frame(socket);
@@ -894,7 +900,7 @@ static void wire_tests()
         }
         channel->close_flow(40);
         check((co_await next_business()).header.id == 50, "closing a queued Flow removed or blocked a healthy Flow");
-        const std::weak_ptr<lnk::NodeLink> owner = link;
+        const std::weak_ptr<NodeLink> owner = link;
         link->writable.close(); // Fail the writer while its sibling waits for the next header.
         link.reset();
         for (;;)
@@ -965,7 +971,7 @@ static void multihop_tests()
             nodes[index]->links().connect(index + 1);
             nodes[index + 1]->links().connect(index + 1);
         }
-        const auto deadline = lnk::Clock::now() + 5s;
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
         for (;;)
         {
             std::size_t ready = 0;
@@ -973,14 +979,14 @@ static void multihop_tests()
             {
                 for (const auto &[id, link] : test_access::LnkChannel_connections_(node->links()))
                 {
-                    ready += link->phase == lnk::NodeLink::Phase::Ready;
+                    ready += link->phase == NodeLink::Phase::Ready;
                 }
             }
             if (ready == 4)
             {
                 break;
             }
-            check(lnk::Clock::now() < deadline, "three-hop Links did not become Ready");
+            check(std::chrono::steady_clock::now() < deadline, "three-hop Links did not become Ready");
             co_await pause(1ms);
         }
         for (std::uint64_t id : {10, 11, 12})
@@ -1009,7 +1015,7 @@ static void multihop_tests()
         check(sent.wait_for(0s) != std::future_status::ready, "three-hop sender ignored stalled consumer");
         for (const auto &node : nodes)
         {
-            check(test_access::flow_buffered_bytes(*node) <= 4 * (window + lnk::Frame::buffer_overhead),
+            check(test_access::flow_buffered_bytes(*node) <= 4 * (window + LnkFrame::buffer_overhead),
                   "three-hop queue grew beyond its windows");
         }
         check(co_await test_flow::send_data(nodes.front(), 7, 11, false, {99}),
@@ -1017,16 +1023,16 @@ static void multihop_tests()
         auto small = co_await test_flow::receive(nodes.back(), 7, 11, false);
         check(small == BytesBuf{99}, "stalled Flow blocked healthy three-hop Flow");
         small = {};
-        std::get<std::shared_ptr<lnk::FlowStream>>(co_await test_flow::port(nodes.back(), 7, 11))->complete_receive();
+        std::get<std::shared_ptr<FlowStream>>(co_await test_flow::port(nodes.back(), 7, 11))->complete_receive();
         first = {};
-        std::get<std::shared_ptr<lnk::FlowStream>>(co_await test_flow::port(nodes.back(), 7, 10))->complete_receive();
+        std::get<std::shared_ptr<FlowStream>>(co_await test_flow::port(nodes.back(), 7, 10))->complete_receive();
         for (int index = 1; index < 64; ++index)
         {
             auto frame = co_await test_flow::receive(nodes.back(), 7, 10, false);
             check(frame == BytesBuf(32768, static_cast<std::uint8_t>(index)),
                   "resumed three-hop stream lost or reordered bytes");
             frame = {};
-            std::get<std::shared_ptr<lnk::FlowStream>>(co_await test_flow::port(nodes.back(), 7, 10))->complete_receive();
+            std::get<std::shared_ptr<FlowStream>>(co_await test_flow::port(nodes.back(), 7, 10))->complete_receive();
         }
         auto fin = co_await test_flow::receive(nodes.back(), 7, 10, false);
         check(!fin, "three-hop FIN overtook or lost DATA");
@@ -1045,15 +1051,15 @@ static void multihop_tests()
         {
             const auto source = reverse ? nodes.back() : nodes.front();
             const auto sink = reverse ? nodes.front() : nodes.back();
-            const auto sender = std::get<std::shared_ptr<lnk::FlowStream>>(
+            const auto sender = std::get<std::shared_ptr<FlowStream>>(
                 co_await test_flow::port(source, 7, 12, reverse));
-            const auto receiver = std::get<std::shared_ptr<lnk::FlowStream>>(
+            const auto receiver = std::get<std::shared_ptr<FlowStream>>(
                 co_await test_flow::port(sink, 7, 12, !reverse));
             auto send_chunks = [&]() -> asio::awaitable<void> {
                 for (std::size_t index = 0; index < frames; ++index)
                 {
                     const BytesBuf payload(sizes[index % sizes.size()], static_cast<std::uint8_t>(index));
-                    co_await sender->send(lnk::PooledBuffer(sender->pool, payload));
+                    co_await sender->send(PooledBuffer(sender->pool, payload));
                 }
                 co_await sender->finish_send();
             };

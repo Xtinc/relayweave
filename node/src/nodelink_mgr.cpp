@@ -457,15 +457,15 @@ void NodeLinkMgr::handle_link_command(CtrlCommand type, const njson &p, std::uin
         {
             throw std::runtime_error("node link capacity exceeded");
         }
-        lnk::LinkSpec spec{id,
-                           epoch,
-                           transport,
-                           std::move(peer),
-                           peer_address,
-                           token,
-                           config_.tcp_port,
-                           config_.udp_port,
-                           config_.node_id == left};
+        LinkSpec spec{id,
+                      epoch,
+                      transport,
+                      std::move(peer),
+                      peer_address,
+                      token,
+                      config_.tcp_port,
+                      config_.udp_port,
+                      config_.node_id == left};
         local_links_.emplace(id, LinkParams{id, epoch, std::string(topology_.master_id()), std::move(left),
                                             std::move(right), transport, std::move(token), config_.tcp_port,
                                             config_.udp_port, left_member, right_member});
@@ -667,7 +667,7 @@ asio::awaitable<FlowResult> NodeLinkMgr::open_flow(std::vector<std::string> path
     if (!topology_.is_master())
     {
         if (path.size() < 2 || path.front() != config_.node_id || transport == RelayProtocol::Tls ||
-            !topology_.epoch() || pending_opens_.size() >= lnk::max_flow_count)
+            !topology_.epoch() || pending_opens_.size() >= FlowProtocol::max_flow_count)
         {
             co_return FlowResult{0, 0, "open", "requires a current ingress and tcp/udp flow"};
         }
@@ -756,7 +756,7 @@ std::shared_ptr<NodeLinkMgr::MasterPath> NodeLinkMgr::create_path(std::vector<st
         }
         addresses.push_back(member->second);
     }
-    if (!topology_.epoch() || paths_.size() >= lnk::max_flow_count)
+    if (!topology_.epoch() || paths_.size() >= FlowProtocol::max_flow_count)
     {
         throw std::runtime_error("membership unavailable or flow capacity exceeded");
     }
@@ -978,13 +978,13 @@ void NodeLinkMgr::handle_flow_command(CtrlCommand type, const njson &p, std::uin
                 return;
             }
         }
-        else if (local_flows_.size() >= lnk::max_flow_count)
+        else if (local_flows_.size() >= FlowProtocol::max_flow_count)
         {
             reject("flow endpoint capacity exceeded");
             return;
         }
         const auto index = std::size_t(node - path.begin());
-        lnk::FlowSpec spec{id, epoch, params.transport};
+        FlowSpec spec{id, epoch, params.transport};
         spec.prepare_timeout = std::chrono::milliseconds(ttl);
         if (index)
         {

@@ -1,7 +1,6 @@
 #ifndef RELAYWEAVE_UDP_CHANNEL_H
 #define RELAYWEAVE_UDP_CHANNEL_H
 
-#include "path_mtu.h"
 #include "udp_limits.h"
 #include <map>
 
@@ -17,9 +16,6 @@ class UdpChannel
     /** @brief Bind the session header and original datagram limit from the relay endpoint. */
     void configure(DatagramHeader::Buffer header, std::size_t limit);
 
-    /** @brief Offer access limits in relay.attach and retain only the pending ICMP result. */
-    void offer(njson &params, const pmtu::Estimate &path);
-
     /** @brief Select the outgoing budget from relay.ready and enable DF for negotiated sessions. */
     void activate(Socket &socket, const UdpLimits &limits, bool producer);
 
@@ -28,7 +24,7 @@ class UdpChannel
      * @return True after sending all fragments, false for an oversized packet. */
     asio::awaitable<bool> send(Socket &socket, Bytes payload);
 
-    /** @brief Receive one complete datagram, consuming path probes and partial packets internally.
+    /** @brief Receive one complete datagram, reassembling fragments internally.
      * @param socket Connected relay socket. @param output Writable buffer of at least the configured limit.
      * @return User byte count, including zero for an empty datagram. */
     asio::awaitable<std::size_t> receive(Socket &socket, std::span<std::uint8_t> output);
@@ -59,23 +55,13 @@ class UdpChannel
     };
 
     void expire(Clock::time_point now);
-    void reduce_budget();
-    void update_access();
-    asio::awaitable<void> probe(Socket &socket, Clock::time_point now);
-    asio::awaitable<void> handle_probe(Socket &socket, Bytes frame);
 
     DatagramHeader::Buffer header_{};
     std::size_t limit_ = 0;
 
-    // Outgoing fragments and the one probe currently awaiting acknowledgement.
+    // The negotiated outgoing budget is fixed for this association.
     std::uint32_t sequence_ = 0;
     std::uint16_t budget_ = 0;
-    std::uint16_t testing_ = 0;
-    std::uint16_t upper_ = 0;
-    std::uint32_t token_ = 0;
-    unsigned misses_ = 0;
-    Clock::time_point next_probe_{};
-    std::shared_ptr<const std::atomic_uint16_t> pending_mtu_;
 
     // Incoming fragments are independent of our outgoing size.
     std::map<std::uint32_t, Partial> pending_;

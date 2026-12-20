@@ -4,7 +4,6 @@ import json
 import os
 from pathlib import Path
 import re
-import select
 import socket
 import subprocess
 import sys
@@ -77,28 +76,23 @@ class Network:
         # UDP header, link ID and NodeLink header use 48 bytes before the datagram ID.
         with self.enter(dev[0]):
             run("nft", "-f", "-", input=f"""
-table netdev wire {{
+table netdev wire_{dev} {{
     chain received {{
         type filter hook ingress device "{dev}" priority -500;
         ip frag-off & 0x3fff != 0 counter drop
         udp dport 18448 @th,384,32 != 0 ip length > {size} counter drop
         udp dport 18448 @th,384,32 != 0 ip length {size} counter
-        udp dport 18448 @th,384,32 != 0 ip length >= {size - 48} counter
-        udp dport 18448 @th,384,32 != 0 counter
     }}
 }}
 """)
 
-    def read(self, dev):
+    def check_wire(self, dev):
         with self.enter(dev[0]):
-            report = run("nft", "list", "table", "netdev", "wire")
-            fragments, oversize, exact, near, total = map(int, re.findall(r"counter packets (\d+)", report))
-            return fragments, oversize, exact, near, total
-
-    def reset(self, dev, size):
-        with self.enter(dev[0]):
-            run("nft", "delete", "table", "netdev", "wire")
-        self.counters(dev, size)
+            report = run("nft", "list", "table", "netdev", f"wire_{dev}")
+            fragments, oversize, exact = map(int, re.findall(r"counter packets (\d+)", report))
+            if fragments or oversize or not exact:
+                raise AssertionError(f"Unexpected wire size on {dev}: {report}")
+            run("nft", "delete", "table", "netdev", f"wire_{dev}")
 
     def endpoint(self, node, kind, port):
         with self.enter(node):
@@ -145,34 +139,16 @@ def exchange(streams):
             raise AssertionError("Established TLS stream changed data or closed")
 
 
-def payload(seq):
-    return seq.to_bytes(4, "big") + bytes((i + seq) % 256 for i in range(256)) * 20
-
-
-def receive_sequence(sock, seq, seen):
-    deadline = time.monotonic() + sock.gettimeout()
-    while select.select([sock], [], [], max(0, deadline - time.monotonic()))[0]:
-        data, peer = sock.recvfrom(65535)
-        actual = int.from_bytes(data[:4], "big")
-        if actual > seq or actual in seen or data != payload(actual):
-            raise AssertionError(f"Invalid UDP payload: expected={seq}, got={actual}, size={len(data)}")
-        seen.add(actual)
-        if actual == seq:
-            return peer
-        print(f"Late UDP sequence {actual}, already counted as lost at the deadline", flush=True)
-    raise TimeoutError
-
-
-def datagram(client, target, seq, seen):
-    data = payload(seq)
+def datagram(client, target, seq):
+    data = seq.to_bytes(4, "big") + bytes(range(256)) * 20
     client.sendto(data, (LOCAL, 20000))
-    try:
-        address = receive_sequence(target, seq, seen[0])
-        target.sendto(data, address)
-        receive_sequence(client, seq, seen[1])
-        return True
-    except TimeoutError:
-        return False
+    received, address = target.recvfrom(65535)
+    if received != data:
+        raise AssertionError(f"Incorrect forward UDP payload {seq}")
+    target.sendto(data, address)
+    if client.recv(65535) != data:
+        raise AssertionError(f"Incorrect reverse UDP payload {seq}")
+    return address
 
 
 def exercise(net, tmp):
@@ -201,58 +177,40 @@ def exercise(net, tmp):
     pair = (stream, remote)
     exchange(pair)
 
-    for dev in ("ab", "bc", "cb"):
-        net.counters(dev, 1300)
-    seen = (set(), set())
-    if not datagram(client, target, 0, seen):
-        raise AssertionError("Initial heterogeneous UDP exchange failed")
-    for dev in ("ab", "bc", "cb"):
-        fragments, oversize, exact, near, total = net.read(dev)
-        if fragments or oversize or not exact or not total:
-            raise AssertionError(f"Wrong initial wire size on {dev}: {net.read(dev)}")
-    log = (tmp / "x.log").read_text()
-    if "forward=1224 reverse=1224" not in log or "Route forced=true service=udp/udp" not in log:
-        raise AssertionError("Did not negotiate the 1300-byte transit bottleneck")
-    print("1500/1400/1300/1500: bidirectional UDP budget 1224, TLS OK", flush=True)
-    with net.enter("a"):
-        run("nft", "delete", "table", "netdev", "wire")
+    links = ("ab", "ba", "bc", "cb")
+
+    def check_budget(sock, seq, size):
+        for dev in links:
+            net.counters(dev, size)
+        peer = datagram(sock, target, seq)
+        for dev in links:
+            net.check_wire(dev)
+        return peer
+
+    peer = check_budget(client, 0, 1300)
+    if "Route forced=true service=udp/udp" not in (tmp / "x.log").read_text():
+        raise AssertionError("UDP did not use the configured route")
+
+    # Keep the original association alive through a full periodic PMTU refresh.
     net.set_mtu("ab", 1500)
-    target.settimeout(.2)
-    client.settimeout(.2)
-    seq = 0
-    for mtu in (1500, 1300, 1100, 1500):
-        for dev in ("bc", "cb"):
-            net.reset(dev, mtu)
-        net.set_mtu("bc", mtu)
-        start_time = time.monotonic()
-        exchange(pair)
-        tcp_elapsed = time.monotonic() - start_time
-        delivered = lost = consecutive = 0
-        recovered = None
-        # Require both senders to leave the temporary 500-byte fallback before the next drop.
-        required = 2 if mtu == 1500 else 3
-        while time.monotonic() - start_time < 60:
-            seq += 1
-            if datagram(client, target, seq, seen):
-                delivered += 1
-                consecutive += 1
-                if recovered is None:
-                    recovered = time.monotonic() - start_time
-            else:
-                consecutive = 0
-                lost += 1
-            if consecutive >= 12 and seq % 5 == 0 and all(net.read(dev)[required] >= 3 for dev in ("bc", "cb")):
-                break
-            time.sleep(.10)
-        else:
-            raise AssertionError(f"No sustained recovery at MTU {mtu}, delivered={delivered} lost={lost}")
-        for dev in ("bc", "cb"):
-            fragments, oversize, exact, near, total = net.read(dev)
-            if oversize or not total:
-                raise AssertionError(f"Unexpected wire size on {dev}: {net.read(dev)}")
-        exchange(pair)
-        print(f"MTU {mtu}: TLS {tcp_elapsed:.3f}s, UDP first echo {recovered:.3f}s, "
-              f"elapsed {time.monotonic()-start_time:.3f}s, received={delivered}, lost={lost}", flush=True)
+    net.set_mtu("bc", 1500)
+    for seq in range(1, 15):
+        time.sleep(5)
+        if datagram(client, target, seq) != peer:
+            raise AssertionError("Original UDP association was replaced")
+    exchange(pair)
+    if check_budget(client, 15, 1300) != peer:
+        raise AssertionError("Original UDP association was replaced after refresh")
+    check_budget(net.endpoint("x", socket.SOCK_DGRAM, 0), 16, 1500)
+    print("Existing UDP kept 1300, fresh UDP negotiated 1500 in both directions", flush=True)
+
+    # A decreased MTU applies to a new association. The TCP stream stays open.
+    net.set_mtu("bc", 1100)
+    exchange(pair)
+    time.sleep(70)
+    check_budget(net.endpoint("x", socket.SOCK_DGRAM, 0), 17, 1100)
+    exchange(pair)
+    print("Fresh UDP negotiated 1100, established TLS still transfers both ways", flush=True)
 
 
 def test(build):
@@ -276,8 +234,7 @@ def test(build):
                 if any(p.poll() is not None for p in processes):
                     raise RuntimeError("A participant exited early")
                 log = (tmp / "x.log").read_text()
-                if (f"peer={IP['b']} confirmed=" in log and "Service located service=udp/udp" in log
-                        and "Service located service=tls/tls" in log):
+                if "Service located service=udp/udp" in log and "Service located service=tls/tls" in log:
                     break
             else:
                 raise AssertionError("Missing service or cluster membership")

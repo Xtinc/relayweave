@@ -1,4 +1,5 @@
 #include "tls_channel.h"
+#include "platform.h"
 #include "node_fixture.h"
 #include <array>
 #include <future>
@@ -21,7 +22,7 @@ namespace
 using namespace std::chrono_literals;
 using tcp = asio::ip::tcp;
 const auto loopback = asio::ip::address_v4::loopback();
-#ifdef _WIN32
+#if RELAYWEAVE_PLATFORM_WINDOWS
 // Windows can bind a 127/8 alias yet fail to connect from it to 127.0.0.1.
 // peer_blacklist covers the entire exempt range independently of socket routing.
 const auto pending_source = loopback;
@@ -271,7 +272,7 @@ asio::awaitable<void> authorized_data(Fixture &fixture)
 asio::awaitable<void> stale_link(Fixture &fixture)
 {
     auto prepare = [&fixture]() -> asio::awaitable<void> {
-        lnk::LinkSpec spec;
+        LinkSpec spec;
         spec.id = 41;
         spec.epoch = 7;
         spec.peer = "peer";

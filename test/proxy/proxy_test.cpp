@@ -1,4 +1,5 @@
 #include "message.h"
+#include "platform.h"
 #include "proxy_server.h"
 
 #include <array>
@@ -546,7 +547,7 @@ void verify_stop_with_queued_accept()
     }
 }
 
-#if defined(__linux__)
+#if RELAYWEAVE_PLATFORM_LINUX
 void verify_connect_timeout()
 {
     asio::io_context io;
@@ -589,7 +590,7 @@ void verify_listener_rollback()
     auto config = test_config();
     tcp::acceptor occupied(io);
     occupied.open(tcp::v4());
-#if defined(_WIN32)
+#if RELAYWEAVE_PLATFORM_WINDOWS
     // SO_REUSEADDR can share an occupied port on Windows; make the fixture exclusive before bind.
     const BOOL exclusive = TRUE;
     require(::setsockopt(occupied.native_handle(), SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
@@ -621,7 +622,7 @@ int main()
         verify_config();
         verify_listener_rollback();
         verify_stop_with_queued_accept();
-#if defined(__linux__)
+#if RELAYWEAVE_PLATFORM_LINUX
         verify_connect_timeout();
 #endif
         RunningProxy proxy(test_config());

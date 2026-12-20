@@ -2,12 +2,13 @@
 #define RELAYWEAVE_NODE_ADDRESS_FIXTURE_H
 
 #include "message.h"
+#include "platform.h"
 #include <initializer_list>
 #include <utility>
 
 // Some Windows hosts drop UDP packets sourced from secondary loopback IPs.
 // An ephemeral port still supplies a distinct client endpoint on these hosts.
-#ifdef _WIN32
+#if RELAYWEAVE_PLATFORM_WINDOWS
 inline constexpr char alternate_udp_client[] = "127.0.0.1";
 #else
 inline constexpr char alternate_udp_client[] = "127.0.0.2";

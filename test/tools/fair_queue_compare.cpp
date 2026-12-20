@@ -86,7 +86,6 @@ struct Hash
 };
 
 using Clock = std::chrono::steady_clock;
-using Frame = lnk::Frame;
 std::uint64_t checksum = 0;
 
 struct Operation
@@ -115,7 +114,7 @@ template <class Queue> static std::size_t replay(Queue &queue, const std::vector
     {
         if (operation.kind == 'p')
         {
-            Frame value;
+            LnkFrame value;
             value.header.sequence = operation.serial;
             queue.push(operation.tag, std::move(value));
         }
@@ -177,7 +176,7 @@ template <template <class, class, class> class Candidate>
 static void sample(std::ostream &out, const char *name, const std::string &kind,
                    unsigned flows, unsigned depth, int repeat)
 {
-    using Queue = Candidate<Tag, Frame, Hash>;
+    using Queue = Candidate<Tag, LnkFrame, Hash>;
     const auto initial = kind == "push" ? std::vector<Operation>{} : trace(flows, depth);
     const auto operations = workload(kind, flows, depth);
 #ifdef FAIR_QUEUE_COUNT_ALLOCATIONS
@@ -265,7 +264,7 @@ int main(int argc, char **argv)
             }
             std::cerr << "Completed " << flows << " tags\n";
         }
-        std::cerr << "checksum=" << checksum << " sizeof(Frame)=" << sizeof(Frame) << '\n';
+        std::cerr << "checksum=" << checksum << " sizeof(Frame)=" << sizeof(LnkFrame) << '\n';
     }
     catch (const std::exception &error)
     {

@@ -166,6 +166,7 @@ Agent 在所选地址变化时更新探测目标并清除路径缓存；已知�
    - Proxy、Agent 和 Node 的流式转发在首次转发 FIN 后开始计算空闲时间。反向数据转发会刷新期限，第二个 FIN 正常结束转发，连续 1 分钟无转发进展则取消并回收会话。
 5. **UDP 拥塞保护与端到端分片**：
    - UDP 业务在队列满时采取尾丢弃策略，丢包保护健康流而不主动关闭 Flow。
+   - 多跳 UDP 的 Flow 收发队列各容纳 131 包，NodeLink 共享 UDP 发送队列容纳 131 个业务包，另留 4 个控制帧位置。空队列能接住一次最大报文的全部分片（65,467 字节按每片 500 字节计算，共 131 片）。发送时不等待凑齐分片。
    - 单节点最大载荷 65,499 字节（`65507 - 8`），多节点最大载荷 65,467 字节（`65507 - 8 - 32`）。超出上限的数据报在入口直接丢弃。协商分片后，由发送 Agent 按方向切片，接收 Agent 重组。中继节点沿用已有数据报队列，逐片转发。
 
 
@@ -578,7 +579,7 @@ sequenceDiagram
 
 NodeLinkMgr 在 control_io 用普通 `LinkParams`、`FlowParams` 保存已解析的授权参数；MasterPath 持有阶段、阶段内复用的确认位图、结果、期限和可选远端回复目标，LocalFlow 持有本节点 committed 状态。路径、地址和 transport 在输入边界解析，成员变化校验及事务推进直接访问类型字段，不保存 JSON 镜像。跨域仍使用现有 `LinkSpec`、`FlowSpec`。Link/Flow 的入口统一校验事务信封，再分别交给本地端点命令处理或 Master 应答处理；两种角色的状态推进不交错嵌套。Prepare 是内存预留，不包含持久化。
 
-数据面通过 ProtocolEvent 向控制面传递 Link/Flow 通知；command 直接使用已有 CtrlCommand 的对应通知值，不另设通知枚举及映射。通知负载持有 epoch、id、stage 和 reason，控制域收到后结合本地授权构造 CtrlMessage 并发送，跨域通知不构造 JSON。
+数据面通过 `FlowProtocol::Event` 向控制面传递 Link/Flow 通知；command 直接使用已有 CtrlCommand 的对应通知值，不另设通知枚举及映射。通知负载持有 epoch、id、stage 和 reason，控制域收到后结合本地授权构造 CtrlMessage 并发送，跨域通知不构造 JSON。
 
 控制记录按职责分为五个容器，不另建关闭中路径表或观察者表：
 
@@ -673,15 +674,17 @@ flowchart TD
 
 #### 4.1.1 IPv4 路径 MTU
 
-探测目标是每段中继的实际 IPv4 对端。结果反映这一段底层路由能通过的报文大小，无法定位运营商内部的具体路由器。每个串行控制 `io_context` 共享一个原始 ICMP 套接字和一个接收循环，按标识和序号匹配请求。
+探测目标是每段中继的实际 IPv4 对端。结果反映这一段底层路由能通过的报文大小，无法定位运营商内部的具体路由器。每个串行控制 `io_context` 只打开一个原始 ICMP 套接字，接收循环按标识和序号匹配请求。质量采样、TCP 和 UDP 按 IPv4 地址共用同一份 PMTU 记录。重建探测组时只复制质量统计和发送计数，PMTU 记录仍由控制线程的地址缓存持有。
 
-- **建连时**，`pmtu::estimate` 先查缓存。未命中时立即返回 1200 字节，并在后台启动最长 300 ms 的快速探测。同一地址的并发建连共享探测结果，无需等待回包。成功值缓存 60 秒，失败结果缓存 5 秒。
-- **周期采样时**，`ICMP::schedule` 使用一个定时器调度整组目标。小包质量采样和到期的 `pmtu::measure` 各自处理超时和取消，PMTU 探测丢包不计入链路质量。重建探测组时复用仍有效的测量，超过 120 秒的值标为未知。
-- **TCP 分段**由内核执行。Linux 上，`pmtu::connect_one` 在 SYN 发出前设置 `TCP_MAXSEG = MTU - 40`，覆盖主控、集群控制、Agent 数据连接和 TCP NodeLink。主控及集群握手超时后，重连依次收紧到 1200、576 字节。应用只对后续建连使用新测量。
+- **建连时**，按对端地址查缓存。没有有效值时直接使用 1200 字节，后台快速探测最多用 300 ms，建连不等回包。同一地址同时只进行一次尺寸搜索。主动 TCP 连接和 Agent 的 UDP 接入段通过 `pmtu::estimate` 取值，UDP 中继段在建立 Flow 时读取相邻节点的测量值。后续测量仅供新连接使用。
+- **周期采样时**，`ICMP::schedule` 每秒发送小包，同时检查同一地址的 MTU 是否需要刷新。只有小包参与链路质量统计。成功测量后 60 秒开始刷新，刷新期间可继续使用上次结果，满 120 秒失效。整轮失败后至少等待 5 秒再试。未列入质量采样的地址只在建连时按需触发后台刷新。
+- **TCP 分段**由内核执行。主控、集群控制、Agent 数据连接和 TCP NodeLink 都只在主动建连前设置一次上限，取对端估计值和重试上限中的较小值。主控及集群握手超时后，重连依次收紧到 1200、576 字节。应用不会再修改已建立连接的上限。
+  - Linux 在握手前通过 `TCP_MAXSEG = MTU - 40` 限制发送分段并向对端通告 MSS。
+  - Windows 通过 `IP_USER_MTU` 设置主动端发送的 IPv4 包长上限。被动端的发送分段由系统管理。系统不支持该选项时保留默认行为。
 
-Linux 发送带 DF 的 Echo，IPv4 总长限定为 576～1500 字节。先尝试 1500，再按下一跳提示或常用尺寸缩小区间，最终二分查找。收到 ICMP Type 3 Code 4 时核对引用报文的目的地址和请求头。只有匹配的完整 Echo Reply 才提高已确认下界。周期探测每个尺寸最多尝试 3 次，单次等待 800 ms，整轮限时 30 秒。成功后 60 秒刷新，失败后 5 秒重试。
+Linux 和 Windows 发送带 DF 的 Echo，IPv4 总长限定为 576～1500 字节。先尝试 1500，再按下一跳提示或常用尺寸缩小区间，最终二分查找。收到 ICMP Type 3 Code 4 时核对引用报文的目的地址和请求头。只有匹配的完整 Echo Reply 才提高已确认下界。周期搜索使用本次质量采样的截止时间，同一尺寸连续 3 次无响应才缩小上界，未完成的搜索在下一次采样时继续。
 
-拓扑快照的有向边字段 `mtu` 以字节为单位，未知为 `null`，不改变路由成本。Dashboard 链路矩阵可切换到 PMTU。ICMP 与业务可能走不同路径，回程也会影响 Echo 结果，因此 UDP 还通过实际会话确认可用大小。
+拓扑快照的有向边字段 `mtu` 以字节为单位，未知为 `null`，不改变路由成本。Dashboard 链路矩阵可切换到 PMTU。ICMP 与业务可能走不同路径，回程也会影响 Echo 结果，因此测量值是路径估计。
 
 ---
 
@@ -1003,7 +1006,7 @@ flowchart LR
 #### 5.1.1 UDP 分片协商与重组
 
 1. 多跳路径先建流。各节点在 `FlowPrepared` 中上报前后两段的出站上限。Master 对每个方向取最小值，通过 `FlowOpened` 下发。缺少节点或 Master 的上报时，相应中继段按 1200 字节计算。单节点路径跳过这一步。
-2. Agent 收到接入端点后，`UdpChannel::configure` 保存会话头和原始数据报上限。`offer` 在 `relay.attach` 中写入 `udp_fragment_version=1`、`udp_forward_bytes` 和 `udp_reverse_bytes`，只提供本地接入段的初始值。正向从 Consumer 到 Producer，反向相反。节点将两端接入限制与中继段上限按方向合并，通过就绪消息交给双方。
+2. Agent 收到接入端点后，`UdpChannel::configure` 保存会话头和原始数据报上限。Agent 用 `UdpLimits::write` 在 `relay.attach` 中写入 `udp_fragment_version=1`、`udp_forward_bytes` 和 `udp_reverse_bytes`，只提供本地接入段的初始值。正向从 Consumer 到 Producer，反向相反。节点将两端接入限制与中继段上限按方向合并，通过就绪消息交给双方。
 3. 收到 `relay.ready` 后，`UdpChannel::activate` 按发送角色选择方向。Linux 上仅协商成功的 Agent 中继套接字启用 DF。节点共享套接字保留系统分片策略。未协商时沿用原始报文格式，依赖 IP 分片的大报文在运营商丢弃分片时仍可能丢失。
 
 | 路径段 | IPv4 总长中需要扣除的字节 | PMTU 为 1300 时每片用户载荷 |
@@ -1011,9 +1014,9 @@ flowchart LR
 | Agent ↔ Node | IPv4 20 + UDP 8 + 会话 ID 8 + 分片头 8 | 1256 |
 | Node ↔ Node | IPv4 20 + UDP 8 + link ID 8 + NodeLink 帧头 32 + 分片头 8 | 1224 |
 
-协商成功后，每个业务数据报即使只有一片也带 8 字节大端分片头，依次为非零报文序号（32 位）、字节偏移（16 位）、原始总长度（16 位）。空数据报的偏移和长度均为零。接收端允许乱序，丢弃重叠、长度冲突和越界片段，仅交付完整数据报。每个会话最多缓存 8 个待重组报文，进程内待重组载荷总预算为 32 MiB，首片到达 2 秒后过期。多跳大报文每发送 4 片暂停 1 ms，让各跳有时间排空队列。
+协商成功后，每个业务数据报即使只有一片也带 8 字节大端分片头，依次为非零报文序号（32 位）、字节偏移（16 位）、原始总长度（16 位）。空数据报的偏移和长度均为零。发送端按偏移顺序逐片异步发送，上一片发送完成后立即提交下一片。接收端允许乱序，丢弃重叠、长度冲突和越界片段，仅交付完整数据报。每个会话最多缓存 8 个待重组报文，进程内待重组载荷总预算为 32 MiB，首片到达 2 秒后过期。
 
-序号零保留给同一 UDP 套接字上的探测与确认。偏移字段为 1 时，长度字段表示待验证的分片载荷大小，载荷以 4 字节令牌开头并填充至指定长度。偏移字段为 2 的确认只回传相同的长度值和令牌。后台 ICMP 返回的接入上限如低于当前值，下一包立即采用较小值。更大的值只作为探测候选，必须经实际 UDP 路径确认才能启用。发送超过 500 字节的报文时按需触发探测，稳定时每 3 秒复查，搜索期间间隔 1 秒。向上探测超时先复核原大小，当前大小首次超时后暂用 500 字节分片，连续 3 次未确认后收紧上界并重新搜索。本地收到 `EMSGSIZE` 时，缩小分片后从当前偏移继续发送。探测和分片头占用转发带宽，均不交付给业务。链路变化期间在途报文可能丢失，协议保持 UDP 无重传语义。
+单跳和多跳都只在建连时协商一次分片大小。会话期间不发送 UDP 探测包，忽略旧版本的零序号帧。发送遇到 `EMSGSIZE` 时丢弃当前数据报，保持会话和分片大小不变。路径 MTU 降低后，超过新上限的报文可能持续丢失，重新建立会话时才会采用更新后的测量值。
 
 ---
 
@@ -1043,7 +1046,7 @@ stateDiagram-v2
 
 面向 TCP 与 TLS 业务，业务数据通过 `FlowStream` 进出：
 - `pool`：端口持有不可重绑定的共享分配资源句柄，调用方直接构造 `PooledBuffer` 载荷。TCP 复用 32 KiB 堆读取缓冲，读完后按实际长度分配池块并复制；TLS 先校验帧长度，再直接读入对应大小的池块。端口状态和发送载荷上限统一由 `send()` 检查。
-- `send(PooledBuffer)`：向 Flow 写入不超过 `maximum_chunk_size` 的数据块，封装为 `Frame` 并受发送信用约束；信用不足时由有界发送队列向调用方传递背压。
+- `send(PooledBuffer)`：向 Flow 写入不超过 `maximum_chunk_size` 的数据块，封装为 `LnkFrame` 并受发送信用约束；信用不足时由有界发送队列向调用方传递背压。
 - `finish_send()`：触发本端半关闭，向下游排队发送 `Fin` 帧。
 - `receive()`：协程等待下游数据交付；返回 `std::nullopt` 时表示收到对端 `Fin` 帧（EOF）。
 - `complete_receive()`：**核心流控反馈契约**。调用方仅在真正将数据写出给本地客户端或下游 Socket 后，才调用此接口，触发流控信用向上游释放。
@@ -1073,9 +1076,9 @@ stateDiagram-v2
 
 RelayWeave 摒弃了端到端粗粒度的 TCP 窗口流控，在 Overlay 网络中实现了**逐跳（Hop-by-Hop）的精细化信用流控**。
 
-#### 5.4.1 逻辑计费模型与 Frame 内存开销计算
+#### 5.4.1 逻辑计费模型与 LnkFrame 内存开销计算
 
-每一帧在信道上流转时，都会消耗确定数量的信用额度（Credit Units）。`Frame::charge_for_payload(size)` 提供了稳定的计费规范：
+每一帧在信道上流转时，都会消耗确定数量的信用额度（Credit Units）。`LnkFrame::charge_for_payload(size)` 提供了稳定的计费规范：
 
 $$
 \text{charge}(S) = 128 + \begin{cases} 0, & S = 0 \\ \text{bit\_ceil}(\max(S, 256)), & S > 0 \end{cases}
@@ -1083,9 +1086,9 @@ $$
 
 - **空帧与 FIN 帧**：固定计费 **128 字节**。
 - **带载荷数据帧**：基础管理开销 128 字节加上载荷向上取整至 2 的幂次（最小 256 字节）。例如 1000 字节载荷向上对齐为 1024，计费为 `128 + 1024 = 1152` 信用额度。
-- **内存对齐静态断言**：源码中静态断言 `sizeof(Frame) <= 128`，确保逻辑计费模型覆盖底层对象元数据开销。
+- **内存对齐静态断言**：源码中静态断言 `sizeof(LnkFrame) <= 128`，确保逻辑计费模型覆盖底层对象元数据开销。
 
-池块按实际载荷长度分配，本地预算与线上 DATA 信用均使用 `Frame::charge()`，保持收发双方一致。TCP 读到 1 字节时，只创建 1 字节池块，本地占额与 DATA 信用均为 `256 + 128`。本地占额和线上信用仍独立维护，在实际写出或下游消费后释放；FIN 占用本地管理预算，不消耗 DATA 信用。
+池块按实际载荷长度分配，本地预算与线上 DATA 信用均使用 `LnkFrame::charge()`，保持收发双方一致。TCP 读到 1 字节时，只创建 1 字节池块，本地占额与 DATA 信用均为 `256 + 128`。本地占额和线上信用仍独立维护，在实际写出或下游消费后释放；FIN 占用本地管理预算，不消耗 DATA 信用。
 
 #### 5.4.2 状态变量与发送准入控制
 
@@ -1279,7 +1282,7 @@ class PooledBuffer {
 
 在整个数据流转的热路径上：
 1. Node 对多跳 TCP/TLS 使用同一个 32 KiB 堆读取缓冲，再将实际收到的原始字节复制到对应大小的池块；TLS 字节保持密文。NodeLink TCP 按载体帧长度直接读入池缓冲；
-2. 构建 `Frame` 对象（占用栈帧或队列节点，不分配载荷堆空间）；
+2. 构建 `LnkFrame` 对象（占用栈帧或队列节点，不分配载荷堆空间）；
 3. 移交所有权至 `FlowStream` 并挂入 `FairQueue`；
 4. 物理 TCP Socket 集中调用 `async_write` 发送；
 5. 发送完成后归还信用并触发 `PooledBuffer` 析构还池。
@@ -1593,7 +1596,7 @@ RelayNode 内部的活体协程由进程常驻任务、控制连接、NodeLink�
 
 | 对象/数据结构名称 | 对象尺寸 (sizeof) | 内存归属与生命周期 | 计费与分配口径 |
 |---|---|---|---|
-| **`Frame`** | **80 字节** | 栈/发送队列节点 | 静态断言约束 `sizeof(Frame) <= 128`。本地占额与线上 DATA 信用按同一载荷长度计费。 |
+| **`LnkFrame`** | **80 字节** | 栈/发送队列节点 | 静态断言约束 `sizeof(LnkFrame) <= 128`。本地占额与线上 DATA 信用按同一载荷长度计费。 |
 | **`NodeSession` / `SessionTransfer`** | 随构建测量 | 控制状态 / 数据生命周期 | SingleSession / MultiSession 持有各自的端点与业务状态，并通过 NodeSession 持有一个数据任务；须合计数据任务对象、有界阶段/授权通道及协程帧的实际分配，不能沿用改造前仅统计 NodeSession 的尺寸。 |
 | **`FlowState`** | **~480 字节** | `cluster_data_io` | 包含流状态、双向流控计数器、等待队列。由 `FlowProtocol::flows_` 持有。 |
 | **`NodeLink`** | **832 字节** | `cluster_data_io` | 包含物理 Socket、FairQueue 发送队列、信用合并表等。每对节点按 transport 复用一条，常驻内存。 |
@@ -2191,7 +2194,7 @@ Commit、Close 和以上回复均不携带 path、addresses、links、transport�
 |---|---|---|---|
 | **`protocol/inc/message.h`**<br>`protocol/src/message.cpp` | `CtrlMessage`<br>`WireMessage`<br>`LnkFrameHeader`<br>`DatagramHeader`<br>`RelayAttach`<br>`NodeAddress` | 跨域共享值类型 | 定义固定二进制帧、CBOR 控制信令、控制指令枚举及 Node 多地址元数据的编解码与选址。 |
 | **`protocol/inc/flow_protocol.h`**<br>`protocol/src/flow_protocol.cpp` | `FlowProtocol`<br>`FlowState`<br>`FlowStream`<br>`FlowDatagram` | `cluster_data_io` | 逻辑流状态机、端点接口抽象、逐跳信用发布与背压、帧分发管理。 |
-| **`protocol/inc/lnk_channel.h`**<br>`protocol/src/lnk_channel.cpp` | `LnkChannel`<br>`NodeLink`<br>`PooledBuffer`<br>`Frame` | `cluster_data_io` | 物理相邻节点 Socket（TCP/UDP）长连接维护、PMR 缓冲池管理、帧定界。 |
+| **`protocol/inc/lnk_channel.h`**<br>`protocol/src/lnk_channel.cpp` | `LnkChannel`<br>`NodeLink`<br>`PooledBuffer`<br>`LnkFrame` | `cluster_data_io` | 物理相邻节点 Socket（TCP/UDP）长连接维护、PMR 缓冲池管理、帧定界。 |
 | **`protocol/inc/fair_queue.h`** | `FairQueue<Tag, T>` | `cluster_data_io` | 物理 TCP NodeLink 上的流标签交错插入近似公平调度器。 |
 | **`protocol/inc/tls_channel.h`**<br>`protocol/src/tls_channel.cpp` | `TLSChannel`<br>`PeerBlacklist` | 连接或监听入口所属执行域 | mTLS 控制通道与帧读取、业务 RPK 认证配置，以及各 TCP 入口独立的 IPv4 违规计数与临时封禁。 |
 | **`protocol/inc/dualindex_map.h`** | `DualIndexMap` | 调用方串行访问 | 唯一主键查询、按副键限制容量和整组删除、按主键有序遍历。 |
@@ -2284,7 +2287,7 @@ flowchart TD
 | AgentSession | Forwarder 注册表、主任务完成处理器、共享 UDP 监听中的独立发送 | 主任务完成时由 Forwarder 一并释放索引、关联和容量。监听发送另持有会话到发送完成。Forwarder 析构前排空全部任务。 |
 | TLSChannel | 会话任务、内部收发/关闭任务及跨域投递 | disconnect 排空后释放；Agent 路由、控制注册表等弱引用 channel，避免强引用循环。 |
 | FlowProtocol | NodeLinkMgr、协议后台任务、跨域命令与通知等待 | stop 汇合协议任务；FlowStream / FlowDatagram 弱引用协议，端口及导出载荷可比协议活得更久。 |
-| NodeLink / FlowState | 路由表、建立/转发任务及尚未写出的 Frame | 关闭先清表并取消或丢弃队列；Frame.owner 仅用于 Link 写入，Flow 自有队列不保留 owner，Flow 不持有 NodeLink。 |
+| NodeLink / FlowState | 路由表、建立/转发任务及尚未写出的 LnkFrame | 关闭先清表并取消或丢弃队列；LnkFrame.owner 仅用于 Link 写入，Flow 自有队列不保留 owner，Flow 不持有 NodeLink。 |
 | Flow 端口 / UDP 接收队列 | pair、FlowState、跨域关闭投递及端口操作 | 绑定前 UDP 即可收包，Flow 关闭后在途端口操作仍须安全返回；接收队列无协议或 Flow 回指。 |
 | PMR 载荷池 | 协议、端口与 PooledBuffer deleter | 只共享分配资源，每个载荷独占内存块；最后一块归还后释放池，不反向持有协议。 |
 | SharedLink / MasterPath / CloseNotice | 事务索引、定时器及建立/释放/观察等待者 | 撤销索引前发布相应结果；晚到定时处理释放记录，事务不强持有管理器。共享 Link 的旧独立等待事件已删除。 |

@@ -282,7 +282,7 @@ void AgentControl::handle_control_message(CtrlMessage message)
     {
     case CtrlCommand::RelayError: {
         const auto reason = config::optional_string(params, "reason", "relay failed");
-        if (reason == relay_reason::service_unavailable || reason == relay_reason::protocol_mismatch)
+        if (reason == relay_service_unavailable || reason == relay_protocol_mismatch)
         {
             const ServiceKey service{config::message_service(params), config::message_protocol(params)};
             const auto destination = service_locations_.find(service);
@@ -387,7 +387,7 @@ asio::awaitable<RelaySelection> AgentControl::select_relay(ServiceKey service, s
     if (!running_ || location == service_locations_.end() || location->second.node != destination ||
         destination.empty())
     {
-        throw std::runtime_error(relay_reason::service_unavailable);
+        throw std::runtime_error(relay_service_unavailable);
     }
     if (std::chrono::steady_clock::now() >= deadline)
     {

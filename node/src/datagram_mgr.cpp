@@ -74,7 +74,7 @@ struct DatagramMgr::RemotePair : RemoteRelayPair
     }
 
     UdpLimits limits;
-    std::shared_ptr<lnk::FlowDatagram> flow;
+    std::shared_ptr<FlowDatagram> flow;
     std::uint64_t session_id = 0;
     std::optional<udp::endpoint> source;
 
@@ -90,7 +90,7 @@ struct DatagramMgr::RemotePair : RemoteRelayPair
         flow = co_await asio::co_spawn(
             channel.executor(),
             [&channel, epoch, flow_id, reverse = role == RelayAttach::Producer,
-             transfer]() -> asio::awaitable<std::shared_ptr<lnk::FlowDatagram>> {
+             transfer]() -> asio::awaitable<std::shared_ptr<FlowDatagram>> {
                 co_return channel.bind_datagram_flow(epoch, flow_id, reverse, transfer);
             },
             asio::use_awaitable);

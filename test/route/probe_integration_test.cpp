@@ -1,5 +1,6 @@
 #include "node_address_fixture.h"
 #include "path_mtu.h"
+#include "platform.h"
 #include "agent_routing.h"
 #include "link_quality.h"
 #include "member_access.h"
@@ -9,7 +10,7 @@ TEST_MEMBER(AgentRouting, best_path)
 
 #include <algorithm>
 #include <cmath>
-#if defined(__linux__)
+#if RELAYWEAVE_PLATFORM_LINUX
 #include <filesystem>
 #include <netinet/tcp.h>
 #endif
@@ -38,7 +39,7 @@ asio::awaitable<void> wait(std::chrono::milliseconds duration)
     co_await timer.async_wait(asio::use_awaitable);
 }
 
-#if defined(__linux__)
+#if RELAYWEAVE_PLATFORM_LINUX
 std::size_t raw_icmp_count()
 {
     std::size_t count = 0;
@@ -54,33 +55,55 @@ std::size_t raw_icmp_count()
     }
     return count;
 }
+#endif
 
+#if RELAYWEAVE_PLATFORM_LINUX || (RELAYWEAVE_PLATFORM_WINDOWS && defined(IP_USER_MTU))
 asio::awaitable<void> verify_tcp_mss(asio::io_context &io)
 {
     using asio::ip::tcp;
-    const auto peer = asio::ip::make_address_v4("127.0.0.8");
+    const auto peer = asio::ip::address_v4::loopback();
     tcp::acceptor listener(io, {peer, 0});
-    const auto connect = [&](tcp::socket &client) -> asio::awaitable<tcp::socket> {
-        const auto ec = co_await pmtu::connect_one(client, listener.local_endpoint(), pmtu::Clock::now() + 1s, {});
+    const auto connect = [&](tcp::socket &client, std::uint16_t ceiling = pmtu::maximum) -> asio::awaitable<tcp::socket> {
+        const auto ec = co_await pmtu::connect_one(client, listener.local_endpoint(), pmtu::Clock::now() + 1s, {}, ceiling);
         require(!ec, "TCP connection failed during PMTU bootstrap");
         co_return co_await listener.async_accept(asio::use_awaitable);
     };
     const auto mss = [](tcp::socket &socket) {
         int value = 0;
         socklen_t length = sizeof(value);
-        require(::getsockopt(socket.native_handle(), IPPROTO_TCP, TCP_MAXSEG, &value, &length) == 0,
+        require(::getsockopt(socket.native_handle(), IPPROTO_TCP, TCP_MAXSEG,
+                             reinterpret_cast<char *>(&value), &length) == 0,
                 "Could not read effective TCP MSS");
         return value;
     };
     tcp::socket first(io), second(io);
     auto first_peer = co_await connect(first);
-    const auto initial = mss(first_peer);
-    require(initial > 0 && initial <= pmtu::fallback - 40 && mss(first) <= pmtu::fallback - 40,
-            "Cold connection did not advertise the conservative MSS");
-    require(co_await pmtu::measure(peer, pmtu::Clock::now() + 1s) == pmtu::maximum, "TCP probe did not finish");
+    const auto initial = mss(first);
+    require(initial > 0 && initial <= pmtu::fallback - 40, "Cold connection ignored the conservative MSS");
+#if RELAYWEAVE_PLATFORM_LINUX
+    require(mss(first_peer) <= pmtu::fallback - 40, "Cold connection did not advertise the conservative MSS");
+#endif
+    // Observe the search started by connect_one without starting another one.
+    const auto deadline = pmtu::Clock::now() + 1s;
+    while (pmtu::measured(io, peer, pmtu::Clock::now()) != pmtu::maximum)
+    {
+        require(pmtu::Clock::now() < deadline, "TCP probe did not finish");
+        co_await wait(1ms);
+    }
+    const std::array<char, 1> payload{'x'};
+    co_await asio::async_write(first, asio::buffer(payload), asio::use_awaitable);
+    co_await asio::async_write(first_peer, asio::buffer(payload), asio::use_awaitable);
+    require(mss(first) == initial, "A later PMTU measurement changed an established connection");
     auto second_peer = co_await connect(second);
-    require(mss(second_peer) > initial && mss(second) > initial && mss(first_peer) == initial,
-            "Cached measurement must apply to new TCP connections only");
+    require(mss(second) > initial, "New connection ignored cached PMTU");
+#if RELAYWEAVE_PLATFORM_LINUX
+    require(mss(second_peer) > initial, "New connection did not advertise the cached MSS");
+#else
+    require(mss(second) == pmtu::maximum - 40, "Windows ignored the cached IPv4 limit");
+    tcp::socket retry(io);
+    auto retry_peer = co_await connect(retry, pmtu::minimum);
+    require(mss(retry) == pmtu::minimum - 40, "Windows ignored the retry ceiling");
+#endif
 }
 #endif
 
@@ -90,8 +113,11 @@ asio::awaitable<void> verify(asio::io_context &io)
     const auto other = asio::ip::make_address_v4("127.0.0.2");
     ICMP probes(io, 100ms, 80ms);
     ICMP concurrent(io, 100ms, 80ms);
-#if defined(__linux__)
+#if RELAYWEAVE_PLATFORM_LINUX
     const auto before_open = raw_icmp_count();
+#endif
+#if RELAYWEAVE_PLATFORM_LINUX || (RELAYWEAVE_PLATFORM_WINDOWS && defined(IP_USER_MTU))
+    co_await verify_tcp_mss(io);
 #endif
     probes.run({loopback, other});
     concurrent.run({loopback});
@@ -100,24 +126,17 @@ asio::awaitable<void> verify(asio::io_context &io)
     {
         co_await wait(1ms);
     }
-#if defined(__linux__)
-    const auto cold_peer = asio::ip::make_address_v4("127.0.0.7");
-    const auto bootstrap = co_await pmtu::estimate(cold_peer);
-    const auto simultaneous = co_await pmtu::estimate(cold_peer);
-    require(bootstrap.mtu == pmtu::fallback && bootstrap.pending &&
-                (bootstrap.pending == simultaneous.pending || simultaneous.mtu == pmtu::maximum),
-            "A cache miss blocked startup or duplicated a pending search");
-    const auto measured = co_await pmtu::measure(cold_peer, pmtu::Clock::now() + 1s);
-    const auto cached = co_await pmtu::estimate(cold_peer);
-    require(measured == pmtu::maximum && bootstrap.pending->load() == measured &&
-                cached.mtu == measured && !cached.pending, "Background search did not populate the PMTU cache");
-    co_await verify_tcp_mss(io);
+#if RELAYWEAVE_PLATFORM_LINUX
     require(raw_icmp_count() == before_open + 1,
             "Concurrent quality and PMTU probes must share a single ICMP socket per context");
+#endif
+#if RELAYWEAVE_PLATFORM_WINDOWS || RELAYWEAVE_PLATFORM_LINUX
     require(probes.metric(loopback)->mtu == 1500 && probes.metric(other)->mtu == 1500 &&
                 concurrent.metric(loopback)->mtu == 1500,
             "Shared ICMP socket failed to distinguish PMTU probes from quality echoes");
+    require(co_await pmtu::estimate(other) == 1500, "Relay lookup ignored the quality sampler's PMTU");
 #endif
+    require(probes.metric(loopback, ICMP::Clock::now() + 121s)->mtu == 0, "Expired MTU still reported");
     co_await probes.close();
     const auto received_before_close = concurrent.metric(loopback)->assessment.total_received;
     while (concurrent.metric(loopback)->assessment.total_received == received_before_close)
@@ -145,7 +164,7 @@ asio::awaitable<void> verify(asio::io_context &io)
     while (resumed.metric(loopback)->assessment.total_received < previous_metrics.assessment.total_received + 2)
         co_await wait(1ms);
     co_await resumed.close();
-    require(resumed.history().at(loopback).measured == previous.measured,
+    require(resumed.metric(loopback)->mtu == previous_metrics.mtu,
             "Rebuilding a fresh target repeated its PMTU search");
     const auto restored = resumed.metric(loopback).value();
     require(restored.transmitted >= previous.transmitted + 2 &&

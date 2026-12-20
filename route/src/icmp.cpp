@@ -64,12 +64,7 @@ void ICMP::run(std::vector<asio::ip::address_v4> destinations, const History &hi
             }
             if (const auto previous = history.find(destination); previous != history.end())
             {
-                auto &session = entry->second;
-                session.state = previous->second;
-                if (session.state.mtu)
-                {
-                    session.next_mtu = session.state.measured + std::chrono::seconds(60);
-                }
+                entry->second.state = previous->second;
             }
         }
         pmtu::open_icmp(io_context_.get_executor());
@@ -95,14 +90,11 @@ void ICMP::run(std::vector<asio::ip::address_v4> destinations, const History &hi
 
 asio::awaitable<void> ICMP::schedule()
 {
-    using namespace std::chrono_literals;
     auto next = Clock::now();
     while (!stopping_)
     {
-        const auto now = Clock::now();
         for (auto &[destination, session] : sessions_)
         {
-            // Both probes share this tick but have independent deadlines and cancellation.
             if (!session.sampling)
             {
                 const auto sent = Clock::now();
@@ -119,32 +111,14 @@ asio::awaitable<void> ICMP::schedule()
                     completed(error);
                 };
                 asio::co_spawn(io_context_, pmtu::reachable(destination, sent + timeout_),
-                               asio::bind_cancellation_slot(session.cancel_quality.slot(), sampled));
-                ++running_probes_;
-            }
-
-            if (now >= session.next_mtu)
-            {
-                session.next_mtu = Clock::time_point::max();
-                auto measured = [this, &session](std::exception_ptr error, std::uint16_t mtu) {
-                    const auto finished = Clock::now();
-                    if (!error && mtu && !stopping_)
-                    {
-                        session.state.mtu = mtu;
-                        session.state.measured = finished;
-                    }
-                    session.next_mtu = finished + (mtu ? 60s : 5s);
-                    completed(error);
-                };
-                asio::co_spawn(io_context_, pmtu::measure(destination, Clock::now() + 30s, true),
-                               asio::bind_cancellation_slot(session.cancel_mtu.slot(), measured));
+                               asio::bind_cancellation_slot(session.cancel.slot(), sampled));
                 ++running_probes_;
             }
         }
         do
         {
             next += interval_;
-        } while (next <= now);
+        } while (next <= Clock::now());
         tick_.expires_at(next);
         co_await tick_.async_wait(asio::use_awaitable);
     }
@@ -170,8 +144,7 @@ std::optional<ICMP::Metrics> ICMP::metric(asio::ip::address_v4 destination, Cloc
         return std::nullopt;
     }
     const auto &state = found->second.state;
-    return Metrics{state.transmitted, state.quality.assess(now),
-                   now - state.measured < std::chrono::seconds(120) ? state.mtu : std::uint16_t{0}};
+    return Metrics{state.transmitted, state.quality.assess(now), pmtu::measured(io_context_, destination, now)};
 }
 
 ICMP::History ICMP::history() const
@@ -212,8 +185,7 @@ void ICMP::stop() noexcept
         cancel_timer_noexcept(tick_);
         for (auto &entry : sessions_)
         {
-            entry.second.cancel_quality.emit(asio::cancellation_type::all);
-            entry.second.cancel_mtu.emit(asio::cancellation_type::all);
+            entry.second.cancel.emit(asio::cancellation_type::all);
         }
     }
 }

@@ -24,7 +24,7 @@ struct StreamPipeline::RemotePair : RemoteRelayPair
         RemoteRelayPair::close();
     }
 
-    std::shared_ptr<lnk::FlowStream> flow;
+    std::shared_ptr<FlowStream> flow;
     std::optional<tcp::socket> stream;
 
   private:
@@ -39,7 +39,7 @@ struct StreamPipeline::RemotePair : RemoteRelayPair
         flow = co_await asio::co_spawn(
             channel.executor(),
             [&channel, epoch, flow_id, reverse = role == RelayAttach::Producer,
-             transfer]() -> asio::awaitable<std::shared_ptr<lnk::FlowStream>> {
+             transfer]() -> asio::awaitable<std::shared_ptr<FlowStream>> {
                 co_return channel.bind_stream_flow(epoch, flow_id, reverse, transfer);
             },
             asio::use_awaitable);
@@ -358,7 +358,7 @@ asio::awaitable<void> StreamPipeline::read_remote_pair(RemotePair &endpoint, Str
             co_await endpoint.flow->finish_send();
             co_return;
         }
-        lnk::PooledBuffer data(endpoint.flow->pool, std::span(read_buffer).first(received));
+        PooledBuffer data(endpoint.flow->pool, std::span(read_buffer).first(received));
         if (const auto deadline = limiter.reserve(received))
         {
             co_await limiter.wait_until(*deadline);

@@ -419,7 +419,7 @@ void data_failures()
             };
             const std::array<std::uint8_t, 1> valid_payload{42};
             co_await send_payload(valid_payload);
-            auto port = std::get<std::shared_ptr<lnk::FlowDatagram>>(co_await test_flow::port(module, 7, 24));
+            auto port = std::get<std::shared_ptr<FlowDatagram>>(co_await test_flow::port(module, 7, 24));
             auto udp_received = co_await port->receive();
             require(std::ranges::equal(udp_received.bytes(), valid_payload),
                     "malformed maximum-size UDP frame entered the flow");

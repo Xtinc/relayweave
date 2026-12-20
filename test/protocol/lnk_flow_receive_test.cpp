@@ -20,7 +20,7 @@ static void check(bool value, const char *reason)
     }
 }
 
-static bool matches(const lnk::PooledBuffer &buffer, const BytesBuf &expected)
+static bool matches(const PooledBuffer &buffer, const BytesBuf &expected)
 {
     return std::ranges::equal(buffer.bytes(), expected);
 }
@@ -31,7 +31,7 @@ struct Fixture
     asio::io_context data{1};
     std::shared_ptr<FlowProtocol> channel = std::make_shared<FlowProtocol>(
         data.get_executor(), caller.get_executor(), "a", "127.0.0.1", 0, "127.0.0.1", 0);
-    std::shared_ptr<lnk::FlowStream> port;
+    std::shared_ptr<FlowStream> port;
 
     void pump()
     {
@@ -60,10 +60,10 @@ struct Fixture
         pump();
         port = bound.get();
     }
-    std::future<std::shared_ptr<lnk::FlowStream>> bind_stream(std::uint64_t epoch = 7)
+    std::future<std::shared_ptr<FlowStream>> bind_stream(std::uint64_t epoch = 7)
     {
         return asio::co_spawn(data,
-            [channel = channel, epoch, transfer = caller.get_executor()]() -> asio::awaitable<std::shared_ptr<lnk::FlowStream>> {
+            [channel = channel, epoch, transfer = caller.get_executor()]() -> asio::awaitable<std::shared_ptr<FlowStream>> {
                 co_return channel->bind_stream_flow(epoch, 101, false, transfer);
             }, asio::use_future);
     }
@@ -82,9 +82,9 @@ struct Fixture
         });
         pump();
     }
-    std::future<std::optional<lnk::PooledBuffer>> receive(asio::cancellation_slot slot = {})
+    std::future<std::optional<PooledBuffer>> receive(asio::cancellation_slot slot = {})
     {
-        return asio::co_spawn(caller, [port = port, this]() -> asio::awaitable<std::optional<lnk::PooledBuffer>> {
+        return asio::co_spawn(caller, [port = port, this]() -> asio::awaitable<std::optional<PooledBuffer>> {
             try
             {
                 auto frame = co_await port->receive();
@@ -154,7 +154,7 @@ int main()
             auto pending = f.receive();
             f.pump();
             asio::post(f.data, [&f] {
-                lnk::FlowSpec spec;
+                FlowSpec spec;
                 spec.id = 102;
                 spec.epoch = 7;
                 spec.prepare_timeout = 0ms;
@@ -163,8 +163,8 @@ int main()
             f.pump();
             // poll() can quiesce before the OS reports even an already-due timer.
             // Wait for the actual monitor event instead of assuming it was ready.
-            const auto timeout = lnk::Clock::now() + 1s;
-            while (test_access::FlowProtocol_flows_(*f.channel).contains(102) && lnk::Clock::now() < timeout)
+            const auto timeout = std::chrono::steady_clock::now() + 1s;
+            while (test_access::FlowProtocol_flows_(*f.channel).contains(102) && std::chrono::steady_clock::now() < timeout)
             {
                 f.data.restart();
                 f.data.run_one_for(10ms);
@@ -174,7 +174,7 @@ int main()
             check(test_access::FlowProtocol_flows_(*f.channel).contains(101), "prepare timeout stopped healthy Flow");
             // A deadline change aborts the old timer wait without cancelling the monitor coroutine.
             asio::post(f.data, [&f] {
-                test_access::FlowProtocol_monitor_timer_(*f.channel).expires_at(lnk::Clock::now());
+                test_access::FlowProtocol_monitor_timer_(*f.channel).expires_at(std::chrono::steady_clock::now());
             });
             f.pump();
             check(test_access::FlowProtocol_flows_(*f.channel).contains(101), "deadline update stopped the service");
@@ -220,8 +220,8 @@ int main()
         {
             Fixture f;
             auto oversized = asio::co_spawn(f.caller,
-                f.port->send(lnk::PooledBuffer(test_access::FlowProtocol_payload_pool_(*f.channel),
-                                             lnk::FlowStream::maximum_chunk_size + 1)), asio::use_future);
+                f.port->send(PooledBuffer(test_access::FlowProtocol_payload_pool_(*f.channel),
+                                             FlowStream::maximum_chunk_size + 1)), asio::use_future);
             f.pump();
             expect_failure(oversized, "invalid stream chunk size");
 
@@ -241,7 +241,7 @@ int main()
             f.pump();
             check(!eof.get(), "FIN did not become EOF");
             auto after_fin = asio::co_spawn(
-                f.caller, f.port->send(lnk::PooledBuffer(f.port->pool, std::array<std::uint8_t, 1>{1})), asio::use_future);
+                f.caller, f.port->send(PooledBuffer(f.port->pool, std::array<std::uint8_t, 1>{1})), asio::use_future);
             f.pump();
             expect_failure(after_fin, "stream sending has finished");
         }
@@ -275,7 +275,7 @@ int main()
             Fixture f;
             const BytesBuf chunk(32768, 1);
             asio::post(f.data, [&f, &chunk] {
-                for (std::size_t i = 0; i < test_flow::window_bytes / (chunk.size() + lnk::Frame::buffer_overhead); ++i)
+                for (std::size_t i = 0; i < test_flow::window_bytes / (chunk.size() + LnkFrame::buffer_overhead); ++i)
                 {
                     check(test_flow::try_send_data(f.channel, 101, false, chunk),
                           "could not fill Flow for peer cancellation");
@@ -283,11 +283,11 @@ int main()
             });
             f.pump();
             auto handed_off = asio::co_spawn(
-                f.caller, f.port->send(lnk::PooledBuffer(f.port->pool, chunk)), asio::use_future);
+                f.caller, f.port->send(PooledBuffer(f.port->pool, chunk)), asio::use_future);
             f.pump();
             handed_off.get(); // The sender now waits for window space on the data executor.
             auto pending = asio::co_spawn(
-                f.caller, f.port->send(lnk::PooledBuffer(f.port->pool, chunk)), asio::use_future);
+                f.caller, f.port->send(PooledBuffer(f.port->pool, chunk)), asio::use_future);
             f.pump();
             check(pending.wait_for(0s) != std::future_status::ready, "full Flow did not block next handoff");
             asio::post(f.caller, [port = f.port] { test_access::FlowStream_receive_completed_(*port).close(); });
@@ -303,7 +303,7 @@ int main()
             auto duplicate = f.bind_stream();
             auto stale = f.bind_stream(8);
             auto wrong_transport = asio::co_spawn(f.data,
-                [channel = f.channel, transfer = f.caller.get_executor()]() -> asio::awaitable<std::shared_ptr<lnk::FlowDatagram>> {
+                [channel = f.channel, transfer = f.caller.get_executor()]() -> asio::awaitable<std::shared_ptr<FlowDatagram>> {
                     co_return channel->bind_datagram_flow(7, 101, false, transfer);
                 }, asio::use_future);
             f.pump();
@@ -313,7 +313,7 @@ int main()
         }
         {
             Fixture f;
-            lnk::PooledBuffer payload(f.port->pool, std::array<std::uint8_t, 3>{8, 9, 10});
+            PooledBuffer payload(f.port->pool, std::array<std::uint8_t, 3>{8, 9, 10});
             const auto storage = payload.data();
             auto sent = asio::co_spawn(f.caller, f.port->send(std::move(payload)), asio::use_future);
             f.pump();
@@ -424,7 +424,7 @@ int main()
             f.close("old TCP instance closed");
             asio::post(f.data, [&f] {
                 test_access::FlowProtocol_retired_(*f.channel).erase(101);
-                lnk::FlowSpec spec;
+                FlowSpec spec;
                 spec.id = 101;
                 spec.epoch = 7;
                 spec.transport = RelayProtocol::Udp;
@@ -432,7 +432,7 @@ int main()
                 f.channel->commit_flow(101);
             });
             auto bound = asio::co_spawn(f.data,
-                [channel = f.channel, transfer = f.caller.get_executor()]() -> asio::awaitable<std::shared_ptr<lnk::FlowDatagram>> {
+                [channel = f.channel, transfer = f.caller.get_executor()]() -> asio::awaitable<std::shared_ptr<FlowDatagram>> {
                     co_return channel->bind_datagram_flow(7, 101, false, transfer);
                 }, asio::use_future);
             f.pump();

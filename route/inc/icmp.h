@@ -38,8 +38,6 @@ class ICMP
     {
         std::size_t transmitted = 0;
         LinkQuality quality;
-        std::uint16_t mtu = 0;
-        Clock::time_point measured{};
     };
 
     using History = std::map<asio::ip::address_v4, ProbeState>;
@@ -59,15 +57,8 @@ class ICMP
   private:
     struct Session
     {
-        Session() = default;
-
-        Session(const Session &) = delete;
-        Session &operator=(const Session &) = delete;
-
-        asio::cancellation_signal cancel_mtu;
-        asio::cancellation_signal cancel_quality;
+        asio::cancellation_signal cancel;
         ProbeState state;
-        Clock::time_point next_mtu{};
         bool sampling = false;
     };
 

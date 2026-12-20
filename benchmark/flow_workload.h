@@ -1,6 +1,7 @@
 #pragma once
 
 #include "flow_test_state.h"
+#include "platform.h"
 #include "xfr_channel.h"
 #include <algorithm>
 #include <array>
@@ -16,7 +17,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <vector>
-#ifdef __linux__
+#if RELAYWEAVE_PLATFORM_LINUX
 #include <sys/resource.h>
 #include <unistd.h>
 #endif
@@ -103,7 +104,7 @@ Options options(int argc, char **argv, Options o, bool congestion)
             require(used == value.size(), "invalid integer for " + key);
             if (key == "--flows") { require(number >= 1 && number <= 100, "flows must be 1..100"); o.flows = number; }
             else if (key == "--nodes") { require(number >= 2 && number <= 8, "nodes must be 2..8"); o.nodes = number; }
-            else if (key == "--chunk-bytes") { require(number >= 16 && number <= lnk::FlowStream::maximum_chunk_size, "invalid chunk size"); o.chunk = number; }
+            else if (key == "--chunk-bytes") { require(number >= 16 && number <= FlowStream::maximum_chunk_size, "invalid chunk size"); o.chunk = number; }
             else if (key == "--warmup-seconds") { require(number <= 30, "warmup must be <=30"); o.warmup = number; }
             else if (key == "--phase-seconds") { require(number >= 1 && number <= 120, "phase duration must be 1..120"); o.phase_seconds = number; }
             else if (key == "--pause-flow-ms") { require(number <= 10000, "pause must be <=10000 ms"); o.pause_ms = number; }
@@ -134,7 +135,7 @@ Clock::duration duration(double seconds)
 
 double cpu_seconds()
 {
-#ifdef __linux__
+#if RELAYWEAVE_PLATFORM_LINUX
     rusage usage{};
     require(getrusage(RUSAGE_SELF, &usage) == 0, "getrusage failed");
     return usage.ru_utime.tv_sec + usage.ru_utime.tv_usec / 1e6 +
@@ -146,7 +147,7 @@ double cpu_seconds()
 
 std::size_t rss_bytes()
 {
-#ifdef __linux__
+#if RELAYWEAVE_PLATFORM_LINUX
     std::ifstream stat("/proc/self/statm");
     std::size_t total = 0, resident = 0;
     stat >> total >> resident;
@@ -165,7 +166,7 @@ struct Phase
 
 struct Pair
 {
-    std::shared_ptr<lnk::FlowStream> source, sink;
+    std::shared_ptr<FlowStream> source, sink;
     std::uint64_t sent = 0, received = 0;
     std::vector<Phase> phases;
 };
@@ -317,7 +318,7 @@ class Benchmark
         {
             for (unsigned i = 0; i < nodes_.size(); ++i)
             {
-                lnk::FlowSpec spec{id, 7, RelayProtocol::Tcp};
+                FlowSpec spec{id, 7, RelayProtocol::Tcp};
                 if (i) { spec.previous = i; spec.previous_peer = std::to_string(i - 1); }
                 if (i + 1 < nodes_.size()) { spec.next = i + 1; spec.next_peer = std::to_string(i + 1); }
                 nodes_[i]->prepare_flow(std::move(spec));
@@ -377,7 +378,7 @@ class Benchmark
             const std::uint64_t id = index;
             std::memcpy(pattern.data() + 8, &id, sizeof(id));
             const auto began = Clock::now();
-            co_await pair.source->send(lnk::PooledBuffer(pair.source->pool, pattern));
+            co_await pair.source->send(PooledBuffer(pair.source->pool, pattern));
             const auto now = Clock::now();
             pair.sent += options_.chunk;
             ++sequence;
@@ -450,7 +451,7 @@ class Benchmark
                          (options_.rates == std::vector<unsigned>{0} ? "unlimited" : "sink_consume")},
                      {"directions", options_.duplex ? 2 : 1},
                      {"payload_allocator", "std::pmr::synchronized_pool_resource"},
-                     {"admission", "flow_count"}, {"max_flow_count", lnk::max_flow_count},
+                     {"admission", "flow_count"}, {"max_flow_count", FlowProtocol::max_flow_count},
                      {"execution", "one process, one io_context, one thread"},
                      {"start_monotonic_ns", std::chrono::duration_cast<std::chrono::nanoseconds>(start_.time_since_epoch()).count()}};
         publish(options_.output / "metadata.json", metadata_);
@@ -497,10 +498,10 @@ class Benchmark
                 const auto buffered = test_access::flow_buffered_bytes(*nodes_[i]);
                 peak_buffers_[i] = std::max(peak_buffers_[i], buffered);
                 // Each active direction also permits one ordered FIN.
-                require(buffered <= pairs_.size() * (test_flow::window_bytes + lnk::Frame::buffer_overhead), "Flow cache exceeded fixed windows");
+                require(buffered <= pairs_.size() * (test_flow::window_bytes + LnkFrame::buffer_overhead), "Flow cache exceeded fixed windows");
                 for (const auto &[id, flow] : test_access::FlowProtocol_flows_(*nodes_[i]))
                     for (const auto &direction : flow->stream->directions)
-                        require(direction.buffered_bytes <= test_flow::window_bytes + lnk::Frame::buffer_overhead,
+                        require(direction.buffered_bytes <= test_flow::window_bytes + LnkFrame::buffer_overhead,
                                 "individual Flow direction exceeded its window");
                 csv << ',' << buffered;
             }

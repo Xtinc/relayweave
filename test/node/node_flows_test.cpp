@@ -178,7 +178,7 @@ static void verify_flow_transactions()
         measure(messages.front());
         const auto notification = [&](CtrlCommand command, std::string stage) {
             test_access::FlowProtocol_emit(manager.protocol(),
-                lnk::ProtocolEvent{command, request->params.epoch, request->params.id, std::move(stage), ""});
+                FlowProtocol::Event{command, request->params.epoch, request->params.id, std::move(stage), ""});
             poll();
             auto replies = take();
             require_flow(replies.size() == 1, "data notification did not produce one acknowledgement");
@@ -312,9 +312,9 @@ static void verify_flow_transactions()
     take();
     auto closing = asio::co_spawn(control, manager.close_flow(timed->params.epoch, timed->params.id), asio::use_future);
     test_access::FlowProtocol_emit(manager.protocol(),
-        lnk::ProtocolEvent{CtrlCommand::FlowError, timed->params.epoch, timed->params.id, "receive", "test local invalidation"});
+        FlowProtocol::Event{CtrlCommand::FlowError, timed->params.epoch, timed->params.id, "receive", "test local invalidation"});
     test_access::FlowProtocol_emit(manager.protocol(),
-        lnk::ProtocolEvent{CtrlCommand::FlowClosed, timed->params.epoch, timed->params.id, "close", "late cleanup"});
+        FlowProtocol::Event{CtrlCommand::FlowClosed, timed->params.epoch, timed->params.id, "close", "late cleanup"});
     poll();
     require_flow(observing.wait_for(0s) == std::future_status::ready &&
                      closing.wait_for(0s) != std::future_status::ready &&
@@ -935,7 +935,7 @@ void flow_integration()
                 require_flow(data == expected, "flow data crossed path/direction");
             };
             auto finish = [&](std::size_t node, const FlowResult &s, bool reverse) -> asio::awaitable<void> {
-                const auto stream = std::get<std::shared_ptr<lnk::FlowStream>>(
+                const auto stream = std::get<std::shared_ptr<FlowStream>>(
                     co_await test_node::port(nodes[node], s.epoch, s.id, reverse));
                 co_await asio::co_spawn(stream->executor(), stream->finish_send(), asio::use_awaitable);
             };

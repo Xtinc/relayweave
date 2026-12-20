@@ -1,4 +1,5 @@
 #include "xfr_channel.h"
+#include "platform.h"
 
 #include <array>
 #include <chrono>
@@ -85,7 +86,7 @@ void write_failure()
         sockets.poll();
         (fail_left ? sockets.left : sockets.right).shutdown(tcp::socket::shutdown_send);
         asio::write(fail_left ? sockets.right_peer : sockets.left_peer, asio::buffer("request", 7));
-#if defined(_WIN32)
+#if RELAYWEAVE_PLATFORM_WINDOWS
         // Winsock reports WSAESHUTDOWN when writing after shutdown_send.
         sockets.require_failure(result, asio::error::shut_down);
 #else

@@ -14,7 +14,7 @@
 namespace
 {
 using tcp = asio::ip::tcp;
-using TLS = asio::ssl::stream<tcp::socket>;
+using TLS = TLSStream;
 using namespace asio::experimental::awaitable_operators;
 using namespace std::chrono_literals;
 

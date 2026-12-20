@@ -123,7 +123,7 @@ void NodeSession::finish(std::exception_ptr failure)
     }
     if (!close_reason_)
     {
-        close_reason_ = relay_reason::stream_complete;
+        close_reason_ = relay_stream_complete;
     }
     if (progress_ == Progress::Ready)
     {

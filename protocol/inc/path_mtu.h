@@ -2,10 +2,8 @@
 #define RELAYWEAVE_PATH_MTU_H
 
 #include <asio.hpp>
-#include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <memory>
 #include <optional>
 #include <string>
 
@@ -18,19 +16,8 @@ inline constexpr std::uint16_t minimum = 576;
 inline constexpr std::uint16_t fallback = 1200;
 inline constexpr std::uint16_t maximum = 1500;
 
-/** @brief Carry the initial IPv4 packet size and a one-shot result across executors.
- * A completed search publishes the confirmed size or zero on failure. No socket or session is retained. */
-struct Estimate
-{
-    static constexpr std::uint16_t probing = UINT16_MAX;
-    std::uint16_t mtu = fallback;
-    std::shared_ptr<const std::atomic_uint16_t> pending;
-};
-
-/** @brief Read the cache and start at most one background search per destination on the control executor.
- * @param destination Resolved IPv4 relay peer.
- * @return A cached measurement or the conservative initial size without waiting for an echo. */
-asio::awaitable<Estimate> estimate(asio::ip::address_v4 destination);
+/** @brief Read the cached IPv4 MTU or fallback on the probe executor. Refresh in the background if due. */
+asio::awaitable<std::uint16_t> estimate(asio::ip::address_v4 destination);
 
 /** @brief Own the bounds of one IPv4 search on the calling executor. Only replies establish a lower bound. */
 class Search
@@ -49,25 +36,16 @@ class Search
     std::uint16_t candidate_ = maximum;
 };
 
-/** @brief Open the shared ICMP socket once on a serial executor.
- * @param executor I/O context for all quality and MTU probes. Throws if raw ICMP is unavailable. */
+/** @brief Open the shared raw socket once when starting quality sampling. */
 void open_icmp(asio::any_io_executor executor);
 
-/** @brief Measure reachability with a small echo on the shared socket.
- * @param destination Actual IPv4 peer. @param deadline Absolute reply deadline.
- * @return True for a matching reply received before the deadline. */
-asio::awaitable<bool> reachable(asio::ip::address_v4 destination, Clock::time_point deadline);
+/** @brief Send a small quality echo and refresh the path MTU when due. Only the small echo counts. */
+asio::awaitable<bool> reachable(asio::ip::address_v4 peer, Clock::time_point deadline);
 
-/** @brief Measure IPv4 PMTU on a serial executor with a bounded, executor-local cache.
- * @param destination Actual resolved unicast peer.
- * @param deadline Absolute time limit for the entire search.
- * @param refresh Bypass cached values for periodic measurements and confirm silent loss with retries.
- * @return Largest echo confirmed, or zero if unavailable. Cancellation propagates to the caller.
- */
-asio::awaitable<std::uint16_t> measure(asio::ip::address_v4 destination, Clock::time_point deadline,
-                                       bool refresh = false);
+/** @brief Read the last confirmed, unexpired MTU for reporting. */
+std::uint16_t measured(asio::io_context &io, asio::ip::address_v4 peer, Clock::time_point now);
 
-/** @brief Connect using each resolved address's MSS before its SYN, on the socket's serial executor.
+/** @brief Connect using each resolved address's MTU before its SYN, on the socket's serial executor.
  * @param socket Caller-owned socket. Closing it interrupts setup.
  * @param endpoints Ordered resolver candidates.
  * @param timeout Total remaining TCP setup budget. Background probes never block the SYN.
@@ -79,7 +57,7 @@ asio::awaitable<asio::ip::tcp::endpoint> connect(asio::ip::tcp::socket &socket,
     const asio::ip::tcp::resolver::results_type &endpoints, Clock::duration timeout,
     std::uint16_t ceiling = maximum, asio::any_io_executor probes = {});
 
-/** @brief Connect one selected NodeLink or resolver candidate, applying the MSS before the SYN.
+/** @brief Connect one selected NodeLink or resolver candidate, applying the MTU before the SYN.
  * Returns the socket error so a resolver loop can try another endpoint. */
 asio::awaitable<asio::error_code> connect_one(asio::ip::tcp::socket &socket, asio::ip::tcp::endpoint peer,
     Clock::time_point deadline, asio::any_io_executor probes, std::uint16_t ceiling = maximum);

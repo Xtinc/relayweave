@@ -588,7 +588,7 @@ void RelayNode::handle_relay(CtrlCommand command, const AgentPeer &session, cons
                 auto producer = registry_.find_service(service);
                 if (!producer || producer->protocol != protocol)
                 {
-                    throw std::runtime_error(!producer ? relay_reason::service_unavailable : relay_reason::protocol_mismatch);
+                    throw std::runtime_error(!producer ? relay_service_unavailable : relay_protocol_mismatch);
                 }
                 start_relay(std::make_unique<SingleSession>(*this, session, producer->peer, std::move(values),
                                                             std::move(producer->traffic)));
@@ -598,7 +598,7 @@ void RelayNode::handle_relay(CtrlCommand command, const AgentPeer &session, cons
         {
             const std::string_view reason = error.what();
             journal_.record(NodeJournal::Level::Warn, "relay.rejected",
-                            {reason == relay_reason::service_unavailable || reason == relay_reason::protocol_mismatch
+                            {reason == relay_service_unavailable || reason == relay_protocol_mismatch
                                  ? reason : "Relay admission failed",
                              " · ", service, "/", relay_protocol_name(protocol)});
             send_relay_error(session, request, service, protocol, error.what(), multi ? "validate" : "");
@@ -645,7 +645,7 @@ void RelayNode::handle_relay_peer(CtrlCommand command, const CtrlMessage &messag
         auto service = registry_.find_service(service_name);
         if (!service || service->protocol != protocol)
         {
-            throw std::runtime_error(!service ? relay_reason::service_unavailable : relay_reason::protocol_mismatch);
+            throw std::runtime_error(!service ? relay_service_unavailable : relay_protocol_mismatch);
         }
         RelayRequest request{service_name, protocol};
         request.epoch = event.epoch;
@@ -695,7 +695,7 @@ void RelayNode::send_relay_error(const AgentPeer &route, std::uint64_t request, 
     {
         values["stage"] = stage;
     }
-    if (reason == relay_reason::service_unavailable || reason == relay_reason::protocol_mismatch)
+    if (reason == relay_service_unavailable || reason == relay_protocol_mismatch)
     {
         values["service"] = service;
         values["protocol"] = relay_protocol_name(protocol);

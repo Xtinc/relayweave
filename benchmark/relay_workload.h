@@ -14,7 +14,7 @@ namespace relay_bench
 {
 using tcp = asio::ip::tcp;
 using udp = asio::ip::udp;
-using TLS = asio::ssl::stream<tcp::socket>;
+using TLS = TLSStream;
 using bench::require;
 using namespace asio::experimental::awaitable_operators;
 using namespace std::chrono_literals;

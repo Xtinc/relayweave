@@ -1,4 +1,5 @@
 #include "udp_channel.h"
+#include "platform.h"
 #include "xfr_channel.h"
 #include "asio/experimental/parallel_group.hpp"
 #include <algorithm>
@@ -6,19 +7,16 @@
 #include <limits>
 #include <stdexcept>
 
-#if defined(__linux__)
+#if RELAYWEAVE_PLATFORM_LINUX
 #include <pthread.h>
 #endif
 
 using tcp = asio::ip::tcp;
 using udp = asio::ip::udp;
-using tls_stream = asio::ssl::stream<tcp::socket>;
-
-constexpr auto use_nothrow_awaitable = asio::as_tuple(asio::use_awaitable);
 
 void set_current_thread_name(const char *name)
 {
-#if defined(__linux__)
+#if RELAYWEAVE_PLATFORM_LINUX
     pthread_setname_np(pthread_self(), name);
 #else
     (void)name;
@@ -227,7 +225,7 @@ std::array<std::uint8_t, 4> encode_tls_data_size(std::size_t size)
 }
 
 /** @brief Frame local TCP data and its send EOF inside the authenticated TLS stream. */
-static asio::awaitable<void> send_tls(tcp::socket &from, tls_stream &to, StreamActivity &activity)
+static asio::awaitable<void> send_tls(tcp::socket &from, TLSStream &to, StreamActivity &activity)
 {
     BytesBuf buffer(32 * 1024);
     for (;;)
@@ -249,7 +247,7 @@ static asio::awaitable<void> send_tls(tcp::socket &from, tls_stream &to, StreamA
 }
 
 /** @brief Decode bounded TLS DATA and translate business FIN into local TCP half-close. */
-static asio::awaitable<void> receive_tls(tls_stream &from, tcp::socket &to, StreamActivity &activity)
+static asio::awaitable<void> receive_tls(TLSStream &from, tcp::socket &to, StreamActivity &activity)
 {
     BytesBuf buffer(tls_data_maximum_payload);
     for (;;)
@@ -269,7 +267,7 @@ static asio::awaitable<void> receive_tls(tls_stream &from, tcp::socket &to, Stre
     }
 }
 
-asio::awaitable<void> relay_tls(tcp::socket &left, tls_stream &right)
+asio::awaitable<void> relay_tls(tcp::socket &left, TLSStream &right)
 {
     StreamActivity activity;
     co_await await_transfers(send_tls(left, right, activity), receive_tls(right, left, activity), &activity);
@@ -315,14 +313,6 @@ asio::awaitable<void> relay_udp_connected(udp::socket &local_socket, udp::socket
 {
     return await_transfers(send_udp_payloads(local_socket, transfer_socket, channel),
                            receive_udp_payloads(transfer_socket, local_socket, channel));
-}
-
-asio::awaitable<void> relay_udp_connected(udp::socket &local_socket, udp::socket &transfer_socket,
-                                          DatagramHeader::Buffer session_header)
-{
-    UdpChannel channel;
-    channel.configure(session_header, DatagramHeader::maximum_user_payload);
-    co_await relay_udp_connected(local_socket, transfer_socket, channel);
 }
 
 asio::awaitable<void> await_transfers(asio::awaitable<void> outgoing, asio::awaitable<void> incoming,

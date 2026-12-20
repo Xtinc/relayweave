@@ -1,12 +1,12 @@
 #include "path_mtu.h"
+#include "platform.h"
 #include "tls_channel.h"
 #include <algorithm>
 #include <array>
 #include <map>
-#include <memory>
 #include <random>
 #include <span>
-#if defined(__linux__)
+#if RELAYWEAVE_PLATFORM_LINUX
 #include <netinet/tcp.h>
 #endif
 
@@ -61,6 +61,18 @@ void Search::record(bool passed, std::uint16_t hint) noexcept
 
 namespace
 {
+// Quality sampling and connection setup share this entry on the probe executor.
+struct Path
+{
+    std::uint16_t mtu = 0;
+    Clock::time_point expires{};
+    Clock::time_point next{};
+    Search bounds;
+    unsigned misses = 0;
+
+    std::uint16_t measured(Clock::time_point now) const { return now < expires ? mtu : 0; }
+};
+
 using Bytes = std::span<const std::uint8_t>;
 std::uint16_t read16(Bytes bytes, std::size_t offset)
 {
@@ -114,13 +126,6 @@ struct Pending
 
 constexpr std::uint16_t replied = maximum + 1;
 
-/** @brief Keep a single search per peer. Only actual measure() callers wait on completion. */
-struct ActiveSearch
-{
-    std::shared_ptr<asio::steady_timer> done;
-    std::shared_ptr<std::atomic_uint16_t> result = std::make_shared<std::atomic_uint16_t>(Estimate::probing);
-};
-
 /** @brief Dispatch all echo and MTU replies on one raw socket per serial I/O context.
  * Requests own their buffers in the map. The receive operation exists only while requests are pending. */
 struct Probes : asio::execution_context::service
@@ -128,8 +133,7 @@ struct Probes : asio::execution_context::service
     static inline asio::execution_context::id id;
     std::optional<icmp::socket> socket;
     std::map<std::uint32_t, Pending> pending;
-    std::map<address_v4, std::pair<Clock::time_point, std::uint16_t>> entries;
-    std::map<address_v4, ActiveSearch> active;
+    std::map<address_v4, Path> paths;
     std::mt19937 random{std::random_device{}()};
     std::uint32_t sequence = random();
     std::array<std::uint8_t, maximum + 128> input{};
@@ -145,16 +149,6 @@ struct Probes : asio::execution_context::service
         socket.reset();
     }
 
-    std::optional<std::uint16_t> cached(address_v4 destination) const
-    {
-        const auto it = entries.find(destination);
-        if (it == entries.end() || Clock::now() >= it->second.first)
-        {
-            return {};
-        }
-        return it->second.second;
-    }
-
     void open(asio::any_io_executor executor)
     {
         if (socket)
@@ -162,7 +156,7 @@ struct Probes : asio::execution_context::service
             return;
         }
         socket.emplace(executor, icmp::endpoint(address_v4::any(), 0));
-#if defined(__linux__)
+#if RELAYWEAVE_PLATFORM_LINUX
         const int mode = IP_PMTUDISC_PROBE;
         df = ::setsockopt(socket->native_handle(), IPPROTO_IP, IP_MTU_DISCOVER, &mode, sizeof(mode)) == 0;
 #elif defined(IP_DONTFRAGMENT)
@@ -303,59 +297,76 @@ struct Probes : asio::execution_context::service
         co_return current.result;
     }
 
-    // Publish one result per peer, even on cancellation. Only blocking measurements need a timer.
-    asio::awaitable<std::uint16_t> search(address_v4 destination, Clock::time_point deadline, bool refresh,
-                                          ActiveSearch &current)
+    // A quality tick lends its own deadline to the size search. A silent candidate
+    // is retried on later ticks, never delaying the independent small echo.
+    asio::awaitable<void> search(address_v4 peer, Path &path, Clock::time_point deadline, bool periodic)
     {
-        std::uint16_t confirmed = 0;
-        ScopeGuard release([&] {
-            current.result->store(confirmed, std::memory_order_relaxed);
-            if (current.done)
-            {
-                current.done->cancel();
-            }
-            active.erase(destination);
-        });
-
+        ScopeGuard done([&] { path.next = Clock::now() + 5s; });
         try
         {
             open(co_await asio::this_coro::executor);
         }
         catch (const asio::system_error &)
         {
-            // Raw ICMP may be unavailable. Cache that outcome briefly, just like a silent path.
+            co_return; // Raw ICMP is optional for relay connections.
         }
-        if (df)
+        if (!df)
         {
-            Search bounds;
-            unsigned misses = 0;
-            const auto timeout = refresh ? 800ms : 70ms;
-            while (const auto size = bounds.next())
+            co_return;
+        }
+        while (path.bounds.next() && Clock::now() < deadline)
+        {
+            const auto until = periodic ? deadline : std::min(deadline, Clock::now() + 70ms);
+            const auto result = co_await exchange(peer, path.bounds.next(), until);
+            if (!result && periodic && ++path.misses < 3)
             {
-                const auto now = Clock::now();
-                if (now >= deadline)
-                {
-                    break;
-                }
-                const auto result = co_await exchange(destination, size, std::min(deadline, now + timeout));
-                if (!result && refresh && ++misses < 3)
-                {
-                    continue;
-                }
-                misses = 0;
-                bounds.record(result == replied, result.value_or(0));
+                continue;
             }
-            confirmed = bounds.confirmed();
+            path.misses = 0;
+            path.bounds.record(result == replied, result.value_or(0));
         }
-
-        if (entries.size() >= 2048 && !entries.contains(destination))
+        if (periodic && path.bounds.next())
         {
-            entries.erase(entries.begin());
+            path.next = deadline; // Resume this search on the next tick.
+            done.dismiss();
+            co_return;
         }
-        entries[destination] = {Clock::now() + (confirmed ? 60s : 5s), confirmed};
-        PROXY_DEBUG_PRINT("Path MTU peer=%s confirmed=%u", destination.to_string().c_str(),
-                          static_cast<unsigned>(confirmed));
-        co_return confirmed;
+        const auto mtu = path.bounds.confirmed();
+        path.bounds = {};
+        path.misses = 0;
+        if (mtu)
+        {
+            path.mtu = mtu;
+            const auto now = Clock::now();
+            path.next = now + 60s;
+            path.expires = now + 120s;
+            done.dismiss();
+        }
+    }
+
+    std::uint16_t refresh(asio::any_io_executor executor, address_v4 peer, Clock::time_point deadline, bool periodic)
+    {
+        const auto now = Clock::now();
+        if (paths.size() >= 2048 && !paths.contains(peer))
+        {
+            // A running search pins its map entry with next == time_point::max().
+            const auto idle = std::find_if(paths.begin(), paths.end(), [now](const auto &entry) {
+                return entry.second.next <= now && entry.second.expires <= now;
+            });
+            if (idle == paths.end())
+            {
+                return 0;
+            }
+            paths.erase(idle);
+        }
+        auto &path = paths[peer];
+        const auto mtu = path.measured(now);
+        if (now >= path.next)
+        {
+            path.next = Clock::time_point::max();
+            asio::co_spawn(executor, search(peer, path, deadline, periodic), asio::detached);
+        }
+        return mtu;
     }
 };
 }
@@ -365,70 +376,27 @@ void open_icmp(asio::any_io_executor executor)
     asio::use_service<Probes>(executor.context()).open(executor);
 }
 
-asio::awaitable<bool> reachable(address_v4 destination, Clock::time_point deadline)
+std::uint16_t measured(asio::io_context &io, address_v4 peer, Clock::time_point now)
+{
+    const auto &paths = asio::use_service<Probes>(io).paths;
+    const auto it = paths.find(peer);
+    return it == paths.end() ? 0 : it->second.measured(now);
+}
+
+asio::awaitable<bool> reachable(address_v4 peer, Clock::time_point deadline)
 {
     auto executor = co_await asio::this_coro::executor;
     auto &probes = asio::use_service<Probes>(executor.context());
-    co_return (co_await probes.exchange(destination, 40, deadline)) == replied;
+    probes.refresh(executor, peer, deadline, true);
+    co_return (co_await probes.exchange(peer, 40, deadline)) == replied;
 }
 
-asio::awaitable<Estimate> estimate(address_v4 destination)
+asio::awaitable<std::uint16_t> estimate(address_v4 peer)
 {
     auto executor = co_await asio::this_coro::executor;
-    auto &cache = asio::use_service<Probes>(executor.context());
-    if (const auto mtu = cache.cached(destination))
-    {
-        co_return Estimate{*mtu ? *mtu : fallback, {}};
-    }
-    auto [it, start] = cache.active.try_emplace(destination);
-    Estimate path{fallback, it->second.result};
-    if (start)
-    {
-        try
-        {
-            asio::co_spawn(executor, cache.search(destination, Clock::now() + 300ms, false, it->second),
-                           asio::detached);
-        }
-        catch (...)
-        {
-            cache.active.erase(destination);
-            throw;
-        }
-    }
-    co_return path;
-}
-
-asio::awaitable<std::uint16_t> measure(address_v4 destination, Clock::time_point deadline, bool refresh)
-{
-    auto executor = co_await asio::this_coro::executor;
-    auto &cache = asio::use_service<Probes>(executor.context());
-    if (Clock::now() >= deadline)
-    {
-        co_return 0;
-    }
-    if (!refresh)
-    {
-        if (const auto mtu = cache.cached(destination))
-        {
-            co_return *mtu;
-        }
-    }
-    auto [it, start] = cache.active.try_emplace(destination);
-    auto &current = it->second;
-    if (start)
-    {
-        co_return co_await cache.search(destination, deadline, refresh, current);
-    }
-
-    if (!current.done)
-    {
-        current.done = std::make_shared<asio::steady_timer>(executor, Clock::time_point::max());
-    }
-    // Keep the timer and result alive until both completion and deadline cancellation have drained.
-    const auto waiting = current;
-    co_await waiting.done->async_wait(asio::cancel_at(deadline, use_nothrow_awaitable));
-    const auto value = waiting.result->load(std::memory_order_relaxed);
-    co_return value == Estimate::probing ? 0 : value;
+    auto &probes = asio::use_service<Probes>(executor.context());
+    const auto mtu = probes.refresh(executor, peer, Clock::now() + 300ms, false);
+    co_return mtu ? mtu : fallback;
 }
 
 asio::awaitable<asio::error_code> connect_one(tcp::socket &socket, tcp::endpoint peer, Clock::time_point deadline,
@@ -444,25 +412,26 @@ asio::awaitable<asio::error_code> connect_one(tcp::socket &socket, tcp::endpoint
     if (peer.address().is_v4())
     {
         const auto address = peer.address().to_v4();
-        Estimate path;
-        if (probes)
+        const auto initial = co_await (probes ? asio::co_spawn(probes, estimate(address), asio::use_awaitable)
+                                              : estimate(address));
+        if (!socket.is_open()) // Cancelled while switching executors.
         {
-            path = co_await asio::co_spawn(probes, estimate(address), asio::use_awaitable);
-            if (!socket.is_open())
-            {
-                co_return asio::error::operation_aborted;
-            }
+            co_return asio::error::operation_aborted;
         }
-        else
-        {
-            path = co_await estimate(address);
-        }
-#if defined(__linux__)
-        // Set the MSS before the SYN. Later measurements only affect subsequent connections.
-        const int mss = std::min(ceiling, path.mtu) - 40;
+        const auto mtu = std::min(ceiling, initial);
+#if RELAYWEAVE_PLATFORM_LINUX
+        const int mss = mtu - 40;
         if (::setsockopt(socket.native_handle(), IPPROTO_TCP, TCP_MAXSEG, &mss, sizeof(mss)) != 0)
         {
             throw std::system_error(errno, std::system_category(), "TCP_MAXSEG");
+        }
+#elif RELAYWEAVE_PLATFORM_WINDOWS && defined(IP_USER_MTU)
+        // Winsock takes the full IPv4 packet size. TCP_MAXSEG is read-only.
+        const DWORD limit = mtu;
+        if (::setsockopt(socket.native_handle(), IPPROTO_IP, IP_USER_MTU,
+                         reinterpret_cast<const char *>(&limit), sizeof(limit)) == SOCKET_ERROR)
+        {
+            PROXY_DEBUG_PRINT("IP_USER_MTU unavailable error=%d", ::WSAGetLastError());
         }
 #endif
     }

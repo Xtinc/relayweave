@@ -126,7 +126,7 @@ void AgentSession::handle(CtrlCommand command, const njson &p)
     {
         auto cause = config::optional_string(p, "reason", "relay closed");
         const bool completed = command == CtrlCommand::RelayClosed && tunnel_ready() &&
-                               service.protocol != RelayProtocol::Udp && cause == relay_reason::stream_complete;
+                               service.protocol != RelayProtocol::Udp && cause == relay_stream_complete;
         if (p.contains("stage"))
         {
             cause = config::optional_string(p, "stage", "control") + ": " + cause;
@@ -265,7 +265,7 @@ asio::awaitable<void> AgentSession::run(std::vector<std::string> configured_path
     {
         PROXY_INFO_PRINT("Relay [x] %s %s service=%s uuid=%llu reason=%s", relay_protocol_name(service.protocol).data(),
                          producer() ? "producer" : "consumer", service.service.c_str(),
-                         static_cast<unsigned long long>(uuid), reason.empty() ? relay_reason::stream_complete : reason.c_str());
+                         static_cast<unsigned long long>(uuid), reason.empty() ? relay_stream_complete : reason.c_str());
     }
 
     if (reason.empty())
@@ -323,9 +323,10 @@ asio::awaitable<void> AgentSession::attach()
         auto message = RelayAttach::to_msg(attachment);
         if (address.address().is_v4())
         {
-            const auto path = co_await asio::co_spawn(probes, pmtu::estimate(address.address().to_v4()),
+            const auto mtu = co_await asio::co_spawn(probes, pmtu::estimate(address.address().to_v4()),
                                                       asio::use_awaitable);
-            sockets.channel.offer(*message.params, path);
+            const auto access = UdpLimits::budget(mtu, false);
+            UdpLimits{access, access}.write(*message.params);
         }
         frame = WireMessage::pack(std::move(message));
     }

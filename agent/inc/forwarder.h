@@ -90,7 +90,7 @@ class Forwarder
      * @param service Service name and transport to invalidate.
      * @param reason First cancellation cause retained by affected sessions.
      */
-    void clear_service(const ServiceKey &service, std::string reason = relay_reason::service_unavailable);
+    void clear_service(const ServiceKey &service, std::string reason = relay_service_unavailable);
     /** @brief Clear service availability and cancel all relays on primary disconnection. */
     void control_disconnected();
     /**

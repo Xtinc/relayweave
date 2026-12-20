@@ -392,7 +392,7 @@ void Forwarder::relay_message(ServerRoute route, CtrlMessage message)
             if (target == services_.end() || target->second.protocol != protocol)
             {
                 send_control(route, CtrlMessage(CtrlCommand::RelayReject,
-                                                njson{{"uuid", uuid}, {"reason", relay_reason::service_unavailable}}));
+                                                njson{{"uuid", uuid}, {"reason", relay_service_unavailable}}));
                 return;
             }
             const auto [first, last] = endpoints_.equal_range({route.node, uuid});

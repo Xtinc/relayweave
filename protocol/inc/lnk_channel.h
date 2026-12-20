@@ -15,10 +15,6 @@
 #include <utility>
 
 class FlowProtocol;
-namespace lnk
-{
-using Clock = std::chrono::steady_clock;
-inline constexpr std::size_t max_flow_count = 1000;
 struct FlowState;
 
 /**
@@ -103,7 +99,7 @@ struct FlowWriteHash
     }
 };
 
-struct Frame
+struct LnkFrame
 {
     // Logical charge for frame management; not a measurement of allocator or socket memory.
     static constexpr std::size_t buffer_overhead = 128;
@@ -122,7 +118,7 @@ struct Frame
         return charge_for_payload(payload.size());
     }
 };
-static_assert(sizeof(Frame) <= Frame::buffer_overhead, "review frame management charge after changing Frame layout");
+static_assert(sizeof(LnkFrame) <= LnkFrame::buffer_overhead, "review frame management charge after changing LnkFrame layout");
 
 struct LinkSpec
 {
@@ -139,6 +135,7 @@ struct LinkSpec
 // Shared only by neighbour transport and Flow routing; not a component interface.
 struct NodeLink
 {
+    using Clock = std::chrono::steady_clock;
     enum class Phase
     {
         Preparing,
@@ -158,8 +155,8 @@ struct NodeLink
     std::optional<asio::ip::tcp::socket> socket;
     asio::ip::tcp::resolver resolver;
     asio::experimental::channel<void(asio::error_code)> writable;
-    FairQueue<FlowWriteTag, Frame, FlowWriteHash> writes;
-    std::deque<Frame> controls;
+    FairQueue<FlowWriteTag, LnkFrame, FlowWriteHash> writes;
+    std::deque<LnkFrame> controls;
     // Coalesced outgoing control frames, not a second set of Flow credit counters.
     std::map<std::pair<std::uint64_t, bool>, LnkFrameHeader> credits;
     asio::ip::udp::endpoint endpoint;
@@ -176,8 +173,6 @@ struct NodeLink
     std::uint64_t last_ack_ping = 0;
 };
 
-} // namespace lnk
-
 // Physical neighbour transport. All operations require the protocol's data executor,
 // except start/rollback during startup. Its owner drains all transport tasks before destruction.
 class LnkChannel
@@ -187,7 +182,7 @@ class LnkChannel
                std::uint16_t tcp_port, std::string udp_address, std::uint16_t udp_port);
     void start();
     void rollback() noexcept;
-    void prepare(lnk::LinkSpec spec);
+    void prepare(LinkSpec spec);
     void connect(std::uint64_t id);
     void close(std::uint64_t id);
 
@@ -195,33 +190,33 @@ class LnkChannel
     friend class FlowProtocol;
     using tcp = asio::ip::tcp;
     using udp = asio::ip::udp;
-    using Clock = lnk::Clock;
+    using Clock = std::chrono::steady_clock;
     // The channel owns these values directly, so its message layout belongs here.
     struct DatagramWrite
     {
-        lnk::Frame frame;
+        LnkFrame frame;
         std::uint64_t link_id;
     };
-    bool enqueue(lnk::NodeLink &link, lnk::Frame frame);
-    void discard(std::uint64_t link_id, const std::shared_ptr<lnk::FlowState> &flow);
+    bool enqueue(NodeLink &link, LnkFrame frame);
+    void discard(std::uint64_t link_id, const std::shared_ptr<FlowState> &flow);
     Clock::time_point poll(Clock::time_point now);
     void close_all();
     /** @brief Queue a Link acknowledgement or failure from the data executor to the control executor. */
-    void notify(const lnk::NodeLink &link, CtrlCommand command, std::string reason = {}, std::string_view stage = {});
-    void fail(lnk::NodeLink &link, std::string reason, std::string_view stage = {});
-    void mark_ready(lnk::NodeLink &link);
-    bool matches(const lnk::NodeLink &link, const CtrlMessage &message) const;
-    CtrlMessage attach_message(const lnk::NodeLink &link, CtrlCommand command) const;
+    void notify(const NodeLink &link, CtrlCommand command, std::string reason = {}, std::string_view stage = {});
+    void fail(NodeLink &link, std::string reason, std::string_view stage = {});
+    void mark_ready(NodeLink &link);
+    bool matches(const NodeLink &link, const CtrlMessage &message) const;
+    CtrlMessage attach_message(const NodeLink &link, CtrlCommand command) const;
 
-    void process(lnk::NodeLink &link, const LnkFrameHeader &header, lnk::PooledBuffer payload);
+    void process(NodeLink &link, const LnkFrameHeader &header, PooledBuffer payload);
     asio::awaitable<void> accept_loop();
     asio::awaitable<void> accept(std::unique_ptr<tcp::socket> socket, asio::ip::address_v4 source);
-    asio::awaitable<void> prepare_udp(std::shared_ptr<lnk::NodeLink> link);
-    asio::awaitable<void> establish(std::shared_ptr<lnk::NodeLink> link);
+    asio::awaitable<void> prepare_udp(std::shared_ptr<NodeLink> link);
+    asio::awaitable<void> establish(std::shared_ptr<NodeLink> link);
     // The establishment/accept task owns the Link and joins both borrowed I/O loops here.
-    asio::awaitable<void> tcp_run(lnk::NodeLink &link);
-    asio::awaitable<void> tcp_read(lnk::NodeLink &link);
-    asio::awaitable<void> tcp_write(lnk::NodeLink &link);
+    asio::awaitable<void> tcp_run(NodeLink &link);
+    asio::awaitable<void> tcp_read(NodeLink &link);
+    asio::awaitable<void> tcp_write(NodeLink &link);
     asio::awaitable<void> udp_read();
     asio::awaitable<void> udp_write();
 
@@ -236,7 +231,7 @@ class LnkChannel
     std::uint16_t tcp_port_;
     std::uint16_t udp_port_;
 
-    std::map<std::uint64_t, std::shared_ptr<lnk::NodeLink>> connections_;
+    std::map<std::uint64_t, std::shared_ptr<NodeLink>> connections_;
     // Bootstrap coroutines own the sockets; this index only lets stop() close them.
     std::set<tcp::socket *> accepting_;
     asio::experimental::channel<void(asio::error_code, DatagramWrite)> udp_writes_;

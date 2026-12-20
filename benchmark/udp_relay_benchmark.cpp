@@ -1,4 +1,5 @@
 #include "relay_workload.h"
+#include "udp_channel.h"
 #include <asio/experimental/parallel_group.hpp>
 #include <array>
 #include <cstring>
@@ -26,9 +27,11 @@ struct Sockets
 
     void run(asio::awaitable<void> traffic)
     {
+        UdpChannel channel;
+        channel.configure(header, DatagramHeader::maximum_user_payload);
         auto task = [&]() -> asio::awaitable<void> {
             const auto [order, relay_error, traffic_error] = co_await asio::experimental::make_parallel_group(
-                asio::co_spawn(io, relay_udp_connected(local, transfer, header), asio::deferred),
+                asio::co_spawn(io, relay_udp_connected(local, transfer, channel), asio::deferred),
                 asio::co_spawn(io, std::move(traffic), asio::deferred)
             ).async_wait(asio::experimental::wait_for_one(), asio::use_awaitable);
             if (traffic_error) std::rethrow_exception(traffic_error);

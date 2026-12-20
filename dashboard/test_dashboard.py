@@ -392,6 +392,7 @@ class ClusterPollingTest(unittest.TestCase):
                 self.assertEqual(changed["events"][0]["seq"], "265")
                 collect(8, list(range(1, 257)))
                 self.assertEqual(len(http.get(url).json["events"]), 512)
+            client._history_store.close()
 
     def test_invalid_journal_does_not_discard_status(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -407,6 +408,7 @@ class ClusterPollingTest(unittest.TestCase):
             self.assertTrue(snap.nodes["node-a"].connected)
             self.assertIsNone(snap.nodes["node-a"].journal_cursor)
             self.assertFalse(snap.journal)
+            client._history_store.close()
 
     def test_one_round_accepts_multiple_nodes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
