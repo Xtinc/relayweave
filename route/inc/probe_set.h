@@ -24,7 +24,8 @@ class ProbeSet
     };
 
     explicit ProbeSet(asio::io_context &io);
-    void set_targets(Targets targets);
+    // Return true only when the node-to-host mapping changed.
+    bool set_targets(Targets targets);
     // False means targets changed during an await; refresh again immediately.
     asio::awaitable<bool> refresh();
     std::vector<Metric> metrics() const;

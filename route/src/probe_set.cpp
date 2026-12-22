@@ -8,28 +8,27 @@ ProbeSet::ProbeSet(asio::io_context &io) : io_(io), resolver_(io), finished_wait
     finished_wait_.expires_at(ICMP::Clock::time_point::max());
 }
 
-void ProbeSet::set_targets(Targets targets)
+bool ProbeSet::set_targets(Targets targets)
 {
-    if (targets != targets_)
+    if (targets == targets_)
+        return false;
+
+    // Hide removed or changed identities immediately, while DNS is still pending.
+    // Keep the IP keys so an identity-only update can reuse the running probes.
+    for (auto &[_, ids] : resolved_)
     {
-        // Hide removed or changed identities immediately, while DNS is still pending.
-        // Keep the IP keys so an identity-only update can reuse the running probes.
-        for (auto &[_, ids] : resolved_)
-        {
-            std::erase_if(ids, [&](const std::string &id) {
-                const auto previous = targets_.find(id);
-                const auto next = targets.find(id);
-                if (previous != targets_.end() && next != targets.end() && previous->second == next->second)
-                {
-                    return false;
-                }
-                addresses_.erase(id);
-                return true;
-            });
-        }
-        targets_ = std::move(targets);
-        ++revision_;
+        std::erase_if(ids, [&](const std::string &id) {
+            const auto previous = targets_.find(id);
+            const auto next = targets.find(id);
+            if (previous != targets_.end() && next != targets.end() && previous->second == next->second)
+                return false;
+            addresses_.erase(id);
+            return true;
+        });
     }
+    targets_ = std::move(targets);
+    ++revision_;
+    return true;
 }
 
 asio::awaitable<bool> ProbeSet::refresh()

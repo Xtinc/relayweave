@@ -11,6 +11,7 @@
 #include <stdexcept>
 
 TEST_MEMBER(ProbeSet, targets_)
+TEST_MEMBER(AgentRouting, path_cache_)
 TEST_MEMBER(AgentRouting, path_available)
 TEST_MEMBER(AgentRouting, snapshot_)
 
@@ -79,8 +80,8 @@ void test_network_selection(asio::io_context &io)
     topology["created_age_ms"] = 0u;
     routing.set_required_targets({{"A", "192.0.2.99"}});
     routing.begin_request(1, now);
-    auto changes = routing.accept_snapshot(topology, now, "A");
-    require(changes && changes->targets && changes->sessions,
+    auto actions = routing.accept_snapshot(topology, now, "A");
+    require(actions && actions->refresh_probes && actions->revalidate_sessions,
             "First snapshot missed probe or session work");
     const auto &targets = test_access::ProbeSet_targets_(test_access::AgentRouting_probes_(routing));
     require(targets.at("A") == "192.168.1.1" && targets.at("B") == "192.168.1.2",
@@ -93,8 +94,8 @@ void test_network_selection(asio::io_context &io)
     topology["snapshot_version"] = 2u;
     topology["nodes"][1]["network_ports"][1]["address"] = "192.168.1.3";
     routing.begin_request(2, now);
-    changes = routing.accept_snapshot(topology, now, "A");
-    require(changes && changes->targets && !changes->sessions &&
+    actions = routing.accept_snapshot(topology, now, "A");
+    require(actions && actions->refresh_probes && !actions->revalidate_sessions &&
                 targets.at("B") == "192.168.1.3",
             "Selected address update did not replace the probe target");
     const std::vector<RouteGraph::Entry> changed{{"A", 1.0}, {"B", 0.1}};
@@ -108,41 +109,59 @@ void test_network_selection(asio::io_context &io)
     require(routing.accept_snapshot(topology, now, "A") && targets.at("B") == "192.0.2.2",
             "Missing Agent label did not fall back to default");
 
-    const auto update = [&](unsigned version) {
+    const auto update = [&](unsigned version, std::string_view primary = "A") {
         const auto request = topology["request_id"].get<unsigned>() + 1;
         topology["request_id"] = request;
         topology["snapshot_version"] = version;
         routing.begin_request(request, now);
-        changes = routing.accept_snapshot(topology, now, "A");
-        require(changes.has_value(), "Snapshot update rejected");
+        actions = routing.accept_snapshot(topology, now, primary);
+        require(actions.has_value(), "Snapshot update rejected");
     };
     topology["links"][0]["age_ms"] = 500u;
     update(4);
-    require(!changes->targets && !changes->sessions, "Metric update scheduled probe or session work");
+    require(!actions->refresh_probes && !actions->revalidate_sessions, "Metric update scheduled probe or session work");
     topology["epoch"] = 12u;
     update(4);
-    require(!changes->targets && changes->sessions, "Epoch change missed session revalidation");
+    require(!actions->refresh_probes && actions->revalidate_sessions, "Epoch change missed session revalidation");
     topology["nodes"].push_back(node("C", "192.0.2.3"));
     update(5);
-    require(changes->targets && !changes->sessions, "Node addition needlessly invalidated sessions");
+    require(actions->refresh_probes && !actions->revalidate_sessions, "Node addition needlessly invalidated sessions");
     topology["nodes"].erase(2);
     update(6);
-    require(changes->targets && changes->sessions, "Node removal missed session revalidation");
+    require(actions->refresh_probes && actions->revalidate_sessions, "Node removal missed session revalidation");
     routing.set_required_targets({{"late-service", "192.0.2.9"}});
     update(6);
-    require(changes->targets && changes->sessions && !targets.contains("late-service"),
+    require(actions->refresh_probes && actions->revalidate_sessions && !targets.contains("late-service"),
             "Missing late discovery survived target reconciliation");
     update(6);
-    require(!changes->targets && !changes->sessions, "Pruned location triggered repeated reconciliation");
+    require(!actions->refresh_probes && !actions->revalidate_sessions,
+            "Pruned location triggered repeated reconciliation");
     routing.set_required_targets({{"primary", "192.0.2.5"}, {"B", "192.0.2.2"}});
     topology["nodes"].erase(1);
     topology["links"] = Json::array();
-    topology["request_id"] = 100u;
-    topology["snapshot_version"] = 100u;
-    routing.begin_request(100, now);
-    changes = routing.accept_snapshot(topology, now, "primary");
-    require(changes && changes->targets && changes->sessions &&
+    update(7, "primary");
+    require(actions->refresh_probes && actions->revalidate_sessions &&
                 targets.contains("primary") && !targets.contains("B"), "Removal lost primary or retained stale service");
+
+    // The connected primary remains a target whether or not it appears in the snapshot.
+    topology["nodes"].push_back(node("primary", "192.0.2.5"));
+    update(8, "primary");
+    require(!actions->refresh_probes && !actions->revalidate_sessions, "Known primary triggered redundant work");
+    auto &cache = test_access::AgentRouting_path_cache_(routing);
+    cache.put("A", {"A"}, now);
+    require(!routing.set_required_targets({{"primary", "192.0.2.5"}, {"A", "192.0.2.99"}}),
+            "A discovery address masked by the snapshot triggered a probe refresh");
+    require(cache.get("A", now), "A masked discovery address cleared the path cache");
+    require(!routing.set_required_targets({{"primary", "192.0.2.5"}}) && cache.get("A", now),
+            "Removing a masked discovery address invalidated the route");
+    topology["nodes"].erase(1);
+    update(9, "primary");
+    require(!actions->refresh_probes && actions->revalidate_sessions && targets.contains("primary"),
+            "Unchanged probe targets suppressed session revalidation");
+    require(!cache.get("A", now), "Node removal retained cached routes");
+    cache.put("A", {"A"}, now);
+    require(routing.set_required_targets({{"primary", "192.0.2.6"}}) && !cache.get("A", now),
+            "A change to the effective probe address retained cached routes");
 }
 
 void test_bandwidth(asio::io_context &io)
@@ -544,8 +563,9 @@ int main()
         routing.begin_request(70, at(10));
         const auto repeated = routing.accept_snapshot(fresh, at(10), {});
         const auto reused = calculate_path(routing, "D", only_a, at(10));
-        require(repeated && !repeated->sessions && !repeated->targets && !routing.request_pending(at(10)) &&
-                    reused && reused->cost == 10.0, "Same version replaced immutable measurements");
+        require(repeated && !repeated->revalidate_sessions && !repeated->refresh_probes &&
+                    !routing.request_pending(at(10)) && reused && reused->cost == 10.0,
+                "Same version replaced immutable measurements");
         require(!calculate_path(routing, "D", only_a, at(15)), "Repeated version extended snapshot lifetime");
 
         routing.begin_request(8, at(0));

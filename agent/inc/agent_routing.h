@@ -23,15 +23,15 @@ class AgentRouting
      * @param network_label Local Agent label used for every Node address selection.
      */
     AgentRouting(asio::io_context &io, std::size_t max_nodes, std::string network_label);
-    // Returns true only when the required targets changed.
+    // Return true only when the merged probe targets changed.
     bool set_required_targets(ProbeSet::Targets targets);
     void begin_request(std::uint64_t request_id, Clock::time_point now);
     bool request_pending(Clock::time_point now) const noexcept;
     /** @brief Work required after accepting a snapshot on control_io. */
-    struct SnapshotChanges
+    struct SnapshotActions
     {
-        bool targets = false;
-        bool sessions = false;
+        bool refresh_probes = false;
+        bool revalidate_sessions = false;
     };
     /**
      * @brief Accept the pending response and reuse the topology for an unchanged epoch and version.
@@ -40,8 +40,8 @@ class AgentRouting
      * @param primary Keep this connected Node as a probe target even during a membership change.
      * @return Probe and session work on success, or no value for an ignored response.
      */
-    std::optional<SnapshotChanges> accept_snapshot(const nlohmann::json &snapshot, Clock::time_point now,
-                                                    std::string_view primary);
+    std::optional<SnapshotActions> accept_snapshot(const nlohmann::json &snapshot, Clock::time_point now,
+                                                   std::string_view primary);
     void invalidate_snapshot();
     /** @brief Copy validated membership for transfer_io without sharing mutable topology state. */
     std::unordered_set<std::string> members() const;
@@ -124,7 +124,7 @@ class AgentRouting
     /** @brief Check a validated nonempty path against current topology and measurements on control_io. */
     bool path_available(const std::vector<std::string> &path, const std::string &destination,
                         Clock::time_point now, bool configured) const;
-    void update_targets();
+    bool update_targets();
 
     // Destination cache has its own TTL; routine snapshot/probe updates retain valid entries.
     LRUCache<std::string, std::vector<std::string>> path_cache_{PATH_CACHE_CAPACITY, PATH_CACHE_TTL};

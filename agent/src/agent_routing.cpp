@@ -26,23 +26,24 @@ AgentRouting::AgentRouting(asio::io_context &io, std::size_t max_nodes, std::str
 bool AgentRouting::set_required_targets(ProbeSet::Targets targets)
 {
     if (targets == required_targets_)
-    {
         return false;
-    }
-    path_cache_.clear();
+
     required_targets_ = std::move(targets);
-    update_targets();
+    if (!update_targets())
+        return false;
+
+    path_cache_.clear();
     return true;
 }
 
-void AgentRouting::update_targets()
+bool AgentRouting::update_targets()
 {
     auto targets = required_targets_;
     for (const auto &[id, node] : snapshot_.nodes)
     {
         targets.insert_or_assign(id, node.address);
     }
-    probes_.set_targets(std::move(targets));
+    return probes_.set_targets(std::move(targets));
 }
 
 void AgentRouting::begin_request(std::uint64_t request_id, Clock::time_point now)
@@ -55,7 +56,7 @@ bool AgentRouting::request_pending(Clock::time_point now) const noexcept
     return pending_.request_id != 0 && now >= pending_.started && now - pending_.started < REQUEST_TIMEOUT;
 }
 
-std::optional<AgentRouting::SnapshotChanges> AgentRouting::accept_snapshot(const nlohmann::json &snapshot,
+std::optional<AgentRouting::SnapshotActions> AgentRouting::accept_snapshot(const nlohmann::json &snapshot,
                                                                           Clock::time_point now,
                                                                           std::string_view primary)
 {
@@ -89,7 +90,8 @@ std::optional<AgentRouting::SnapshotChanges> AgentRouting::accept_snapshot(const
             throw std::invalid_argument("Topology exceeds Agent entry limit");
         }
 
-        SnapshotChanges changes;
+        const auto previous_size = snapshot_.nodes.size();
+        bool removed = false;
         bool address_changed = false;
         if (same_epoch && version == snapshot_.version)
         {
@@ -103,33 +105,28 @@ std::optional<AgentRouting::SnapshotChanges> AgentRouting::accept_snapshot(const
             next.version = version;
             next.created = created;
             next.parse(nodes, links, network_label_);
-            bool removed = false;
             for (const auto &[id, node] : snapshot_.nodes)
             {
                 const auto found = next.nodes.find(id);
                 if (found == next.nodes.end())
-                {
                     removed = true;
-                    break;
-                }
-                address_changed |= found->second.address != node.address;
+                else if (found->second.address != node.address)
+                    address_changed = true;
             }
-            changes.sessions = removed || !same_epoch;
-            changes.targets = removed || address_changed || snapshot_.nodes.size() != next.nodes.size();
             snapshot_ = std::move(next);
         }
 
         // Late discovery can add an obsolete target even between two identical snapshots.
-        if (std::erase_if(required_targets_, [&](const auto &entry) {
-                return entry.first != primary && !snapshot_.nodes.contains(entry.first);
-            }))
-            changes = {true, true};
-        if (changes.sessions || address_changed)
+        const bool pruned = std::erase_if(required_targets_, [&](const auto &entry) {
+            return entry.first != primary && !snapshot_.nodes.contains(entry.first);
+        }) != 0;
+        const bool lost_node = removed || pruned;
+        const bool merge_targets = lost_node || address_changed || previous_size != snapshot_.nodes.size();
+        if (!same_epoch || lost_node || address_changed)
             path_cache_.clear();
-        if (changes.targets)
-            update_targets();
+        const bool refresh_probes = merge_targets && update_targets();
         pending_ = Pending{};
-        return changes;
+        return SnapshotActions{.refresh_probes = refresh_probes, .revalidate_sessions = !same_epoch || lost_node};
     }
     catch (...)
     {
