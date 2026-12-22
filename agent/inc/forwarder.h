@@ -57,15 +57,12 @@ class Forwarder
      */
     asio::awaitable<RelaySelection> select_relay(ServiceKey service, std::string destination,
                                                  std::chrono::steady_clock::time_point deadline,
-                                                 std::vector<std::string> path = {});
+                                                 std::vector<std::string> path);
     /** @brief Mark a fully attached session ready and release its UDP setup slot on transfer_io. */
     void relay_ready(AgentSession &relay) noexcept;
-    /**
-     * @brief Send the cached first packet, then return Node datagrams through the local UDP listener.
-     * @param relay Attached, ready consumer with an owned forward and a cached first packet.
-     * @return Completes on session cancellation or throws the original receive/send error.
-     */
-    asio::awaitable<void> relay_datagrams(AgentSession &relay);
+    /** @brief Send a Consumer reply through its original listener. The session retains the buffer and peer. */
+    asio::awaitable<std::size_t> send_local_reply(std::size_t forward, asio::const_buffer payload,
+                                                  const asio::ip::udp::endpoint &peer);
     /**
      * @brief Submit output through a weak control route; TLSChannel serializes its own executor.
      * @param route Entrance metadata with a weak TLS channel.
@@ -132,12 +129,14 @@ class Forwarder
         AgentForwardConfig config;
     };
 
+    using Relays = std::map<std::uint64_t, std::shared_ptr<AgentSession>>;
     struct DatagramForward
     {
         DatagramForward(asio::any_io_executor executor, AgentForwardConfig config);
         asio::ip::udp::socket listener_socket;
         AgentForwardConfig config;
-        std::map<asio::ip::udp::endpoint, std::uint64_t> clients;
+        // Map iterators stay valid across insertions. relay_finished erases this index before the session.
+        std::map<asio::ip::udp::endpoint, Relays::const_iterator> clients;
     };
 
     asio::awaitable<void> accept_stream(StreamForward &forward);
@@ -164,7 +163,7 @@ class Forwarder
     std::vector<StreamForward> stream_forwards_;
     std::vector<DatagramForward> datagram_forwards_;
     std::unordered_map<ServiceKey, std::string> service_nodes_;
-    std::map<std::uint64_t, std::shared_ptr<AgentSession>> relays_;
+    Relays relays_;
     // Keys borrow immutable selected Node names until relay_finished removes the corresponding entry.
     std::multimap<std::pair<std::string_view, std::uint64_t>, AgentSession *> endpoints_;
     std::size_t udp_opening_ = 0;

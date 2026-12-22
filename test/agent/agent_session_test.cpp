@@ -15,7 +15,6 @@ TEST_MEMBER(AgentSession, data)
 TEST_MEMBER(AgentSession, phase)
 TEST_MEMBER(AgentSession, node_closed)
 TEST_MEMBER(AgentSession, reason)
-TEST_MEMBER(AgentSession, deadline)
 TEST_MEMBER(AgentSession, handle)
 
 namespace
@@ -273,7 +272,7 @@ asio::awaitable<void> exercise(asio::io_context &control, asio::io_context &tran
     test_access::AgentSession_selection(*session).server = ServerRoute{channel, "test-node"};
     bool session_finished = false;
     const auto run_session = [&]() -> asio::awaitable<void> {
-        co_await session->run();
+        co_await session->run({});
         session_finished = true;
     };
     co_await await_transfers(run_session(), exchange(*session, target, entry, end, session_finished, peer));

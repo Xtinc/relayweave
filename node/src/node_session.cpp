@@ -2,7 +2,6 @@
 #include "relay_node.h"
 #include <asio/experimental/parallel_group.hpp>
 #include <cassert>
-#include <tuple>
 
 using Clock = std::chrono::steady_clock;
 
@@ -53,7 +52,7 @@ asio::cancellation_slot NodeSession::cancellation_slot() noexcept
     return cancellation_.slot();
 }
 
-void NodeSession::start_transfer(SessionTransfer::Setup setup)
+void NodeSession::start_transfer(RelayTransport::Setup setup)
 {
     stage_ = "bind";
     RelayTransport &transport =
@@ -363,14 +362,8 @@ asio::awaitable<void> MultiSession::run()
 
 asio::awaitable<void> MultiSession::establish_and_transfer()
 {
-    {
-        SessionTransfer::Setup setup{deadline_, std::move(traffic_), std::move(accessor_)};
-        setup.flow_protocol = &node_.nodelink_mgr_->protocol();
-        setup.epoch = epoch_;
-        setup.flow_id = flow_id_;
-        setup.role = ingress_ ? RelayAttach::Consumer : RelayAttach::Producer;
-        start_transfer(std::move(setup));
-    }
+    start_transfer({deadline_, std::move(traffic_), std::move(accessor_), &node_.nodelink_mgr_->protocol(),
+                    epoch_, flow_id_, ingress_ ? RelayAttach::Consumer : RelayAttach::Producer});
     endpoint_ = std::get<AttachInfo>(co_await transfer_->installed());
     node_.bind_endpoint(*this);
     if (close_reason_)
@@ -588,7 +581,8 @@ void MultiSession::send_peer(CtrlCommand command, njson params) const
     }
 }
 
-SessionTransfer::SessionTransfer(asio::any_io_executor control, RelayTransport &transport, Setup setup)
+SessionTransfer::SessionTransfer(asio::any_io_executor control, RelayTransport &transport,
+                                 RelayTransport::Setup setup)
     : executor_(transport.executor()), transport_(transport), setup_(std::move(setup)), events_(std::move(control), 5),
       authorizations_(executor_, 2), proceed_(executor_, 1)
 {
@@ -602,19 +596,19 @@ void SessionTransfer::start()
                                        asio::bind_cancellation_slot(
                                            cancellation_.slot(), [self = shared_from_this()](std::exception_ptr error) {
                                                self->state_ = State::Stopped;
-                                               self->events_.try_send(error, Event::Stopped, AttachResult{});
+                                               self->events_.try_send(error, Event{Event::Stopped});
                                            })));
     state_ = State::Running;
 }
 
 asio::awaitable<AttachResult> SessionTransfer::installed()
 {
-    return wait(Event::Installed);
+    co_return (co_await wait(Event::Installed)).attachment;
 }
 
 asio::awaitable<UdpLimits> SessionTransfer::prepared()
 {
-    co_return std::get<UdpLimits>(co_await wait(Event::Prepared));
+    co_return (co_await wait(Event::Prepared)).limits;
 }
 
 asio::awaitable<void> SessionTransfer::activate()
@@ -648,13 +642,13 @@ void SessionTransfer::attach(const RelayAttach &request)
     }
 }
 
-asio::awaitable<AttachResult> SessionTransfer::wait(Event expected)
+asio::awaitable<SessionTransfer::Event> SessionTransfer::wait(Event::Type expected)
 {
     if (expected == Event::Activated || expected == Event::Finished)
     {
         proceed_.try_send(asio::error_code{});
     }
-    std::tuple<Event, AttachResult> event;
+    Event event;
     if (expected != Event::Finished)
     {
         event = co_await events_.async_receive(asio::cancel_at(setup_.deadline, asio::use_awaitable));
@@ -663,8 +657,8 @@ asio::awaitable<AttachResult> SessionTransfer::wait(Event expected)
     {
         event = co_await events_.async_receive(asio::use_awaitable);
     }
-    assert(std::get<0>(event) == expected);
-    co_return std::move(std::get<1>(event));
+    assert(event.type == expected);
+    co_return event;
 }
 
 asio::awaitable<void> SessionTransfer::stop()
@@ -684,9 +678,9 @@ asio::awaitable<void> SessionTransfer::stop()
     }
 }
 
-void SessionTransfer::publish(Event event, AttachResult attachment)
+void SessionTransfer::publish(Event event)
 {
-    const bool sent = events_.try_send(std::exception_ptr{}, event, std::move(attachment));
+    const bool sent = events_.try_send(std::exception_ptr{}, std::move(event));
     assert(sent);
     (void)sent;
 }
@@ -701,54 +695,36 @@ asio::awaitable<void> SessionTransfer::run()
         {
             throw asio::system_error(asio::error::operation_aborted);
         }
-        AttachResult attachment;
-        if (remote())
+        if (setup_.flow_protocol)
         {
-            attachment = transport_.install_remote_pair(setup_.role);
+            const auto endpoint = transport_.install_remote_pair(setup_.role);
+            uuid = endpoint.uuid;
+            publish({Event::Installed, endpoint});
         }
         else
         {
-            attachment = transport_.install_local_pair();
+            const auto pair = transport_.install_local_pair();
+            uuid = pair.consumer.uuid;
+            publish({Event::Installed, pair});
         }
-        uuid = remote() ? std::get<AttachInfo>(attachment).uuid : std::get<AttachPair>(attachment).consumer.uuid;
-        publish(Event::Installed, std::move(attachment));
-        if (remote())
+        UdpLimits limits;
         {
-            co_await transport_.prepare_remote_pair(uuid, authorizations_, *setup_.flow_protocol, setup_.epoch,
-                                                    setup_.flow_id, std::move(setup_.traffic),
-                                                    std::move(setup_.accessor));
+            ScopeGuard close_authorizations([this] { authorizations_.close(); });
+            limits = co_await transport_.prepare_pair(uuid, authorizations_, setup_);
         }
-        else
-        {
-            co_await transport_.prepare_local_pair(uuid, authorizations_, std::move(setup_.traffic),
-                                                   std::move(setup_.accessor));
-        }
-        authorizations_.close();
-        publish(Event::Prepared, transport_.udp_limits(uuid));
+        publish({.type = Event::Prepared, .limits = limits});
         co_await proceed_.async_receive(asio::use_awaitable);
         if (Clock::now() >= setup_.deadline)
         {
             throw asio::system_error(asio::error::operation_aborted);
         }
-        if (remote())
-        {
-            transport_.activate_remote_pair(uuid);
-        }
-        else
-        {
-            transport_.activate_local_pair(uuid);
-        }
-        publish(Event::Activated);
+        transport_.activate_pair(uuid);
+        publish({Event::Activated});
+        // A stream may have buffered data. Do not start forwarding until control submits relay.ready.
         co_await proceed_.async_receive(asio::use_awaitable);
-        if (remote())
-        {
-            co_await transport_.run_remote_pair(uuid);
-        }
-        else
-        {
-            co_await transport_.run_local_pair(uuid);
-        }
-        publish(Event::Finished);
+        co_await transport_.run_pair(uuid);
+        publish({Event::Finished});
+        // Retain the pair through peer Finished coordination until stop() cancels the task.
         co_await proceed_.async_receive(asio::use_awaitable);
     }
     catch (...)
@@ -756,18 +732,10 @@ asio::awaitable<void> SessionTransfer::run()
         failure = std::current_exception();
     }
     co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
-    authorizations_.close();
     proceed_.close();
     if (uuid)
     {
-        if (remote())
-        {
-            transport_.close_remote_pair(uuid);
-        }
-        else
-        {
-            transport_.close_local_pair(uuid);
-        }
+        transport_.close_pair(uuid);
     }
     if (failure)
     {

@@ -175,9 +175,15 @@ class NodeLinkMgr
     /** @brief Own this node's Flow authorization, including transit nodes; observers retain only closure. */
     struct LocalFlow
     {
+        enum class Phase
+        {
+            Preparing,
+            Committed,
+            Closing
+        };
         FlowParams params;
         UdpLimits limits;
-        bool committed = false;
+        Phase phase = Phase::Preparing;
         std::shared_ptr<CloseNotice> closure;
     };
     /** @brief Keep a reusable master Link record; bit 0 is left and bit 1 is right. */
@@ -253,14 +259,15 @@ class NodeLinkMgr
      * @pre The caller owns a Linking transaction; invalidation closes it before publishing Link results.
      */
     void prepare_path(const std::shared_ptr<MasterPath> &request);
-    /** @brief Publish the open result to local waiters and consume any remote reply target on control_io. */
-    void finish_open(const std::shared_ptr<MasterPath> &request);
+    /** @brief Wake local waiters and report whether any required remote result was submitted. */
+    bool finish_open(const std::shared_ptr<MasterPath> &request);
     /** @brief Reserve remote requests synchronously before a subsequent cancellation can arrive. */
     void handle_flow_request(CtrlCommand command, CtrlMessage message);
     void notify_flow_closed(std::uint64_t id, std::string reason);
     void fail_waiters(const std::string &reason);
     void arm_path_timeout(const std::shared_ptr<MasterPath> &request);
-    bool send_all(const MasterPath &request, CtrlCommand command);
+    void send_setup(const std::shared_ptr<MasterPath> &request, CtrlCommand command);
+    void send_close(const MasterPath &request);
     void notify_path_close(const std::shared_ptr<MasterPath> &request, std::string stage, std::string reason);
     void close_path(std::shared_ptr<MasterPath> request, std::string stage, std::string reason);
     void abort_paths(const std::string &stage, const std::string &reason);

@@ -133,13 +133,11 @@ asio::awaitable<void> verify(asio::io_context &io, asio::ssl::context &context, 
     std::exception_ptr failure;
     try
     {
-        a = co_await connect(context, port);
-        b = co_await connect(context, port);
+        auto legacy = co_await connect(context, port);
         const auto &master_topology = *test_access::RelayNode_topology_(*master_owner);
         require(master_topology.epoch() != 0 && master_topology.members().size() == 1 &&
                     master_topology.members().contains("master"),
                 "Single-node master did not apply its own membership");
-        auto legacy = co_await connect(context, port);
         legacy->send(CtrlMessage{CtrlCommand::ClusterJoin,
                                  njson{{"node_id", "legacy"}, {"address", "127.0.0.1"}}});
         bool legacy_rejected = false;
@@ -155,7 +153,10 @@ asio::awaitable<void> verify(asio::io_context &io, asio::ssl::context &context, 
         require(legacy_rejected && !master_topology.members().contains("legacy"),
                 "Legacy peer without label metadata joined the cluster");
         co_await legacy->async_disconnect();
+        // Each peer's join deadline starts at handshake completion.
+        a = co_await connect(context, port);
         a->send(CtrlMessage{"cluster.join", test_node_member("a")});
+        b = co_await connect(context, port);
         b->send(CtrlMessage{"cluster.join", test_node_member("b")});
         co_await receive_until(a, a_inbox, [&] { return a_inbox.count("cluster.joined") == 1; });
         co_await receive_until(b, b_inbox, [&] { return b_inbox.count("cluster.joined") == 1; });
@@ -174,7 +175,7 @@ asio::awaitable<void> verify(asio::io_context &io, asio::ssl::context &context, 
         require(!b_inbox.messages.back().second.params->contains("target"),
                 "Cluster target leaked into a broadcast delivery");
 
-        a->send(CtrlMessage{"direct", njson{{"target", "b"}, {"request_id", 2}}});
+        a->send(CtrlMessage{"direct", njson{{"target", "b"}, {"request_id", 2}, {"source", "master"}}});
         co_await receive_until(b, b_inbox, [&] { return b_inbox.count("direct") == 1; });
         require(b_inbox.messages.back().first == "a" &&
                     b_inbox.messages.back().second.params->at("request_id") == 2 &&
@@ -219,8 +220,11 @@ asio::awaitable<void> verify(asio::io_context &io, asio::ssl::context &context, 
         require(master->broadcast(CtrlMessage{"cluster.invalid"}) == ClusterMgr::SendResult::InvalidMessage, "Reserved command was accepted");
         require(master->broadcast(CtrlMessage{std::string(CtrlMessage::max_command_length + 1, 'x')}) == ClusterMgr::SendResult::InvalidMessage,
                 "Encoding failure was reported as a successful submission");
-        require(master->broadcast(CtrlMessage{"after.invalid"}) == ClusterMgr::SendResult::Submitted, "Invalid send prevented the next submission");
+        require(master->broadcast(CtrlMessage{"after.invalid", njson{{"source", "b"}}}) ==
+                    ClusterMgr::SendResult::Submitted, "Invalid send prevented the next submission");
         co_await receive_until(b, b_inbox, [&] { return b_inbox.count("after.invalid") == 1; });
+        require(b_inbox.messages.back().first == "master" && !b_inbox.messages.back().second.params->contains("target"),
+                "Local broadcast failed to replace the supplied source or remove the target");
 
         // Leave room for conservative estimation of this message's small envelope.
         // Authentication by the largest identity must still fit the final wire budget.

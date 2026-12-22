@@ -149,12 +149,6 @@ void datagram_install_rollback(bool remote)
             return remote ? manager.install_remote_pair(RelayAttach::Consumer).uuid
                           : manager.install_local_pair().consumer.uuid;
         };
-        const auto close = [&](std::uint64_t uuid) {
-            if (remote)
-                manager.close_remote_pair(uuid);
-            else
-                manager.close_local_pair(uuid);
-        };
         std::uint64_t uuid = 0;
         bool failed = false;
         allocations_before_failure = failure;
@@ -169,7 +163,8 @@ void datagram_install_rollback(bool remote)
         allocations_before_failure = -1;
         if (!failed)
         {
-            close(uuid);
+            manager.close_pair(uuid);
+            manager.close_pair(uuid); // Repeated cleanup must leave all indices empty.
         }
         require(test_access::DatagramMgr_local_pairs_(manager).empty() &&
                     test_access::DatagramMgr_remote_pairs_(manager).empty() &&

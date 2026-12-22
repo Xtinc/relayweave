@@ -149,21 +149,68 @@ AttachInfo DatagramMgr::install_remote_pair(int role)
     return {uuid, endpoint->ticket, listen_endpoint_.port(), endpoint->session_id};
 }
 
-asio::awaitable<void> DatagramMgr::prepare_remote_pair(std::uint64_t uuid, Authorizations &, FlowProtocol &channel,
-                                                       std::uint64_t epoch, std::uint64_t flow_id,
-                                                       SRVTrafficPtr traffic, std::string accessor)
+AttachPair DatagramMgr::install_local_pair()
 {
-    const auto it = remote_pairs_.find(uuid);
-    if (it == remote_pairs_.end())
+    if (stopped_ || local_pairs_.size() + remote_pairs_.size() >= capacity_)
     {
-        throw std::runtime_error("relay endpoint closed before attach");
+        throw std::runtime_error(stopped_ ? "server stopping" : "relay capacity reached");
     }
-    auto endpoint = it->second;
-    co_await endpoint->prepare(channel, epoch, flow_id, executor_, config_, std::move(traffic), std::move(accessor));
+    auto pair = std::make_shared<LocalPair>(executor_);
+    const auto uuid = id_allocator_->allocate();
+    ScopeGuard rollback([&] {
+        bindings_.erase(pair->producer_session_id);
+        bindings_.erase(pair->consumer_session_id);
+        local_pairs_.erase(uuid);
+        id_allocator_->release(uuid);
+    });
+    pair->producer_session_id = allocate_session_id();
+    bindings_.emplace(pair->producer_session_id, Binding{uuid, Side::Producer});
+    pair->consumer_session_id = allocate_session_id();
+    pair->producer_session_header = DatagramHeader::encode(pair->producer_session_id);
+    pair->consumer_session_header = DatagramHeader::encode(pair->consumer_session_id);
+    local_pairs_.emplace(uuid, pair);
+    bindings_.emplace(pair->consumer_session_id, Binding{uuid, Side::Consumer});
+    rollback.dismiss();
+    return {{uuid, pair->producer_ticket, listen_endpoint_.port(), pair->producer_session_id},
+            {uuid, pair->consumer_ticket, listen_endpoint_.port(), pair->consumer_session_id}};
 }
 
-asio::awaitable<void> DatagramMgr::run_remote_pair(std::uint64_t uuid)
+asio::awaitable<UdpLimits> DatagramMgr::prepare_pair(std::uint64_t uuid, Authorizations &, Setup &setup)
 {
+    if (setup.flow_protocol)
+    {
+        auto endpoint = remote_pairs_.at(uuid);
+        co_await endpoint->prepare(*setup.flow_protocol, setup.epoch, setup.flow_id, executor_, config_,
+                                   std::move(setup.traffic), std::move(setup.accessor));
+        co_return endpoint->limits;
+    }
+    auto pair = local_pairs_.at(uuid);
+    co_await pair->prepare(config_, std::move(setup.traffic), std::move(setup.accessor));
+    co_return pair->producer_limits.intersect(pair->consumer_limits);
+}
+
+void DatagramMgr::activate_pair(std::uint64_t uuid)
+{
+    if (const auto it = local_pairs_.find(uuid); it != local_pairs_.end())
+    {
+        it->second->activate();
+        return;
+    }
+    auto &endpoint = *remote_pairs_.at(uuid);
+    endpoint.activate(endpoint.source.has_value() && endpoint.flow);
+}
+
+asio::awaitable<void> DatagramMgr::run_pair(std::uint64_t uuid)
+{
+    if (const auto it = local_pairs_.find(uuid); it != local_pairs_.end())
+    {
+        auto pair = it->second;
+        if (!co_await pair->finished.wait())
+        {
+            throw asio::system_error(asio::error::operation_aborted);
+        }
+        co_return;
+    }
     auto endpoint = remote_pairs_.at(uuid);
     const auto accessor = endpoint->track_accessor();
     const auto header = DatagramHeader::encode(endpoint->session_id);
@@ -193,95 +240,25 @@ asio::awaitable<void> DatagramMgr::run_remote_pair(std::uint64_t uuid)
     }
 }
 
-void DatagramMgr::activate_remote_pair(std::uint64_t uuid)
+void DatagramMgr::close_pair(std::uint64_t uuid)
 {
-    auto &endpoint = *remote_pairs_.at(uuid);
-    endpoint.activate(endpoint.source.has_value() && endpoint.flow);
-}
-
-void DatagramMgr::close_remote_pair(std::uint64_t uuid)
-{
-    const auto it = remote_pairs_.find(uuid);
-    if (it == remote_pairs_.end())
+    if (auto local = local_pairs_.extract(uuid))
+    {
+        auto &pair = *local.mapped();
+        bindings_.erase(pair.producer_session_id);
+        bindings_.erase(pair.consumer_session_id);
+        pair.close();
+    }
+    else if (auto remote = remote_pairs_.extract(uuid))
+    {
+        auto &endpoint = *remote.mapped();
+        bindings_.erase(endpoint.session_id);
+        endpoint.close();
+    }
+    else
     {
         return;
     }
-    auto endpoint = std::move(it->second);
-    remote_pairs_.erase(it);
-    bindings_.erase(endpoint->session_id);
-    endpoint->close();
-    id_allocator_->release(uuid);
-}
-
-AttachPair DatagramMgr::install_local_pair()
-{
-    if (stopped_ || local_pairs_.size() + remote_pairs_.size() >= capacity_)
-    {
-        throw std::runtime_error(stopped_ ? "server stopping" : "relay capacity reached");
-    }
-    auto pair = std::make_shared<LocalPair>(executor_);
-    const auto uuid = id_allocator_->allocate();
-    ScopeGuard rollback([&] {
-        bindings_.erase(pair->producer_session_id);
-        bindings_.erase(pair->consumer_session_id);
-        local_pairs_.erase(uuid);
-        id_allocator_->release(uuid);
-    });
-    pair->producer_session_id = allocate_session_id();
-    bindings_.emplace(pair->producer_session_id, Binding{uuid, Side::Producer});
-    pair->consumer_session_id = allocate_session_id();
-    pair->producer_session_header = DatagramHeader::encode(pair->producer_session_id);
-    pair->consumer_session_header = DatagramHeader::encode(pair->consumer_session_id);
-    local_pairs_.emplace(uuid, pair);
-    bindings_.emplace(pair->consumer_session_id, Binding{uuid, Side::Consumer});
-    rollback.dismiss();
-    return {{uuid, pair->producer_ticket, listen_endpoint_.port(), pair->producer_session_id},
-            {uuid, pair->consumer_ticket, listen_endpoint_.port(), pair->consumer_session_id}};
-}
-
-asio::awaitable<void> DatagramMgr::prepare_local_pair(std::uint64_t uuid, Authorizations &, SRVTrafficPtr traffic,
-                                                      std::string accessor)
-{
-    auto pair = local_pairs_.at(uuid);
-    co_await pair->prepare(config_, std::move(traffic), std::move(accessor));
-}
-
-UdpLimits DatagramMgr::udp_limits(std::uint64_t uuid) const
-{
-    if (const auto it = remote_pairs_.find(uuid); it != remote_pairs_.end())
-    {
-        return it->second->limits;
-    }
-    const auto &pair = *local_pairs_.at(uuid);
-    return pair.producer_limits.intersect(pair.consumer_limits);
-}
-
-void DatagramMgr::activate_local_pair(std::uint64_t uuid)
-{
-    local_pairs_.at(uuid)->activate();
-}
-
-asio::awaitable<void> DatagramMgr::run_local_pair(std::uint64_t uuid)
-{
-    auto pair = local_pairs_.at(uuid);
-    if (!co_await pair->finished.wait())
-    {
-        throw asio::system_error(asio::error::operation_aborted);
-    }
-}
-
-void DatagramMgr::close_local_pair(std::uint64_t uuid)
-{
-    const auto it = local_pairs_.find(uuid);
-    if (it == local_pairs_.end())
-    {
-        return;
-    }
-    auto pair = std::move(it->second);
-    local_pairs_.erase(it);
-    bindings_.erase(pair->producer_session_id);
-    bindings_.erase(pair->consumer_session_id);
-    pair->close();
     id_allocator_->release(uuid);
 }
 
@@ -290,13 +267,13 @@ void DatagramMgr::stop()
     stopped_ = true;
     while (!remote_pairs_.empty())
     {
-        close_remote_pair(remote_pairs_.begin()->first);
+        close_pair(remote_pairs_.begin()->first);
     }
     asio::error_code ignored;
     socket_.close(ignored);
     while (!local_pairs_.empty())
     {
-        close_local_pair(local_pairs_.begin()->first);
+        close_pair(local_pairs_.begin()->first);
     }
 }
 

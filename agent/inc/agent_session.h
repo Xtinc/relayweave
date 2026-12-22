@@ -20,7 +20,7 @@ class AgentSession
      * @return Completes after transfer tasks and sockets drain. Forwarder removes the session on completion.
      * @pre The caller retains the session until the task completes.
      */
-    asio::awaitable<void> run(std::vector<std::string> configured_path = {});
+    asio::awaitable<void> run(std::vector<std::string> configured_path);
     // Returns true when this call supplies the first cancellation cause.
     bool cancel(std::string cause);
 
@@ -71,7 +71,15 @@ class AgentSession
     void handle(CtrlCommand command, const njson &params);
     void fail(std::string cause);
     void close_io();
+    void throw_if_cancelled() const;
     asio::awaitable<void> attach();
+    asio::awaitable<void> attach_stream(RelayAttach attachment, asio::any_io_executor probes);
+    asio::awaitable<BytesBuf> attach_udp(RelayAttach attachment, asio::any_io_executor probes);
+    DatagramData *active_datagram();
+    /** @brief Forwarder holds the session and payload until the listener's send completes. */
+    asio::awaitable<void> send_local_datagram(std::span<const std::uint8_t> payload);
+    void expire_datagram(std::chrono::steady_clock::time_point cutoff);
+    asio::awaitable<void> relay_datagrams();
     /** @brief Authenticate the peer and confirm the service before touching the TLS Producer target. */
     asio::awaitable<void> establish_tls();
     /** @brief Complete TLS shutdown and carrier EOF on transfer_io within one disconnect deadline. */

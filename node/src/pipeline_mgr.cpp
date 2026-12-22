@@ -277,37 +277,6 @@ asio::awaitable<void> StreamPipeline::attach_streams(Authorizations &authorizati
     }
 }
 
-asio::awaitable<void> StreamPipeline::prepare_local_pair(std::uint64_t uuid, Authorizations &authorizations,
-                                                         SRVTrafficPtr traffic, std::string accessor)
-{
-    auto pair = local_pairs_.at(uuid);
-    co_await attach_streams(authorizations, 2);
-    co_await pair->prepare(config_, std::move(traffic), std::move(accessor));
-}
-
-void StreamPipeline::activate_local_pair(std::uint64_t uuid)
-{
-    local_pairs_.at(uuid)->activate();
-}
-
-asio::awaitable<void> StreamPipeline::run_local_pair(std::uint64_t uuid)
-{
-    auto pair = local_pairs_.at(uuid);
-    co_await relay_tcp(*pair->producer_stream, *pair->consumer_stream, &pair->rx_limiter, &pair->tx_limiter,
-                       &pair->traffic->rx, &pair->traffic->tx);
-}
-
-void StreamPipeline::close_local_pair(std::uint64_t uuid)
-{
-    const auto it = local_pairs_.find(uuid);
-    if (it == local_pairs_.end())
-        return;
-    auto pair = std::move(it->second);
-    local_pairs_.erase(it);
-    pair->close();
-    id_allocator_->release(uuid);
-}
-
 AttachInfo StreamPipeline::install_remote_pair(int role)
 {
     if (role != RelayAttach::Consumer && role != RelayAttach::Producer)
@@ -326,19 +295,22 @@ AttachInfo StreamPipeline::install_remote_pair(int role)
     return {uuid, endpoint->ticket, data_port_};
 }
 
-asio::awaitable<void> StreamPipeline::prepare_remote_pair(std::uint64_t uuid, Authorizations &authorizations,
-                                                          FlowProtocol &channel, std::uint64_t epoch,
-                                                          std::uint64_t flow_id, SRVTrafficPtr traffic,
-                                                          std::string accessor)
+asio::awaitable<UdpLimits> StreamPipeline::prepare_pair(std::uint64_t uuid, Authorizations &authorizations, Setup &setup)
 {
-    const auto it = remote_pairs_.find(uuid);
-    if (it == remote_pairs_.end())
+    if (setup.flow_protocol)
     {
-        throw std::runtime_error("relay endpoint closed before attach");
+        auto endpoint = remote_pairs_.at(uuid);
+        co_await attach_streams(authorizations, 1);
+        co_await endpoint->prepare(*setup.flow_protocol, setup.epoch, setup.flow_id, executor_, config_,
+                                   std::move(setup.traffic), std::move(setup.accessor));
     }
-    auto endpoint = it->second;
-    co_await attach_streams(authorizations, 1);
-    co_await endpoint->prepare(channel, epoch, flow_id, executor_, config_, std::move(traffic), std::move(accessor));
+    else
+    {
+        auto pair = local_pairs_.at(uuid);
+        co_await attach_streams(authorizations, 2);
+        co_await pair->prepare(config_, std::move(setup.traffic), std::move(setup.accessor));
+    }
+    co_return UdpLimits{};
 }
 
 asio::awaitable<void> StreamPipeline::read_remote_pair(RemotePair &endpoint, StreamActivity &activity)
@@ -393,14 +365,26 @@ asio::awaitable<void> StreamPipeline::write_remote_pair(RemotePair &endpoint, St
     }
 }
 
-void StreamPipeline::activate_remote_pair(std::uint64_t uuid)
+void StreamPipeline::activate_pair(std::uint64_t uuid)
 {
+    if (const auto it = local_pairs_.find(uuid); it != local_pairs_.end())
+    {
+        it->second->activate();
+        return;
+    }
     auto &endpoint = *remote_pairs_.at(uuid);
     endpoint.activate(endpoint.stream.has_value() && endpoint.flow);
 }
 
-asio::awaitable<void> StreamPipeline::run_remote_pair(std::uint64_t uuid)
+asio::awaitable<void> StreamPipeline::run_pair(std::uint64_t uuid)
 {
+    if (const auto it = local_pairs_.find(uuid); it != local_pairs_.end())
+    {
+        auto pair = it->second;
+        co_await relay_tcp(*pair->producer_stream, *pair->consumer_stream, &pair->rx_limiter, &pair->tx_limiter,
+                           &pair->traffic->rx, &pair->traffic->tx);
+        co_return;
+    }
     auto endpoint = remote_pairs_.at(uuid);
     const auto accessor = endpoint->track_accessor();
     const auto cancellation = co_await asio::this_coro::cancellation_state;
@@ -426,16 +410,20 @@ asio::awaitable<void> StreamPipeline::run_remote_pair(std::uint64_t uuid)
     }
 }
 
-void StreamPipeline::close_remote_pair(std::uint64_t uuid)
+void StreamPipeline::close_pair(std::uint64_t uuid)
 {
-    const auto it = remote_pairs_.find(uuid);
-    if (it == remote_pairs_.end())
+    if (auto local = local_pairs_.extract(uuid))
+    {
+        local.mapped()->close();
+    }
+    else if (auto remote = remote_pairs_.extract(uuid))
+    {
+        remote.mapped()->close();
+    }
+    else
     {
         return;
     }
-    auto endpoint = std::move(it->second);
-    remote_pairs_.erase(it);
-    endpoint->close();
     id_allocator_->release(uuid);
 }
 
@@ -450,11 +438,11 @@ void StreamPipeline::stop()
     }
     while (!remote_pairs_.empty())
     {
-        close_remote_pair(remote_pairs_.begin()->first);
+        close_pair(remote_pairs_.begin()->first);
     }
     while (!local_pairs_.empty())
     {
-        close_local_pair(local_pairs_.begin()->first);
+        close_pair(local_pairs_.begin()->first);
     }
 }
 

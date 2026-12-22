@@ -54,69 +54,17 @@ class StreamPipeline : public RelayTransport, public std::enable_shared_from_thi
      */
     AttachInfo install_remote_pair(int role) override;
     /**
-     * @brief Await Agent attachment and bind its Flow in one transfer-executor operation.
-     * @param uuid Node-local relay ID returned by install_remote_pair().
-     * @param channel Protocol service owning the committed Flow, borrowed through preparation.
-     * @param epoch Cluster authorization epoch of the Flow.
-     * @param flow_id Nonzero committed Flow ID.
-     * @param traffic Optional local service accounting record.
-     * @param accessor Consumer peer label used for accounting.
-     * @return Completes after attachment and Flow binding; failures and cancellation propagate as exceptions.
-     * @details Runs on transfer_tcp_io and retains the endpoint through attachment and Flow binding.
-     */
-    asio::awaitable<void> prepare_remote_pair(std::uint64_t uuid, Authorizations &authorizations, FlowProtocol &channel,
-                                              std::uint64_t epoch, std::uint64_t flow_id, SRVTrafficPtr traffic,
-                                              std::string accessor) override;
-    /**
-     * @brief Require an attached, bound remote endpoint and enable forwarding before relay.ready.
-     * @param uuid Node-local nonzero relay ID returned by the corresponding install operation.
-     */
-    void activate_remote_pair(std::uint64_t uuid) override;
-    /**
-     * @brief Await remote forwarding until completion or cancellation; the controller drains this task.
-     * @param uuid Node-local nonzero relay ID returned by the corresponding install operation.
-     * @pre The endpoint has been activated on transfer_tcp_io.
-     * @details Normal EOF finishes only its own direction; I/O failures or cancellation drain the opposite
-     * direction before propagation.
-     */
-    asio::awaitable<void> run_remote_pair(std::uint64_t uuid) override;
-    /**
-     * @brief Idempotently erase the remote endpoint, close its Flow port, and release the relay ID.
-     * @param uuid Node-local nonzero relay ID returned by the corresponding install operation.
-     * @details Pending attachment waits are woken after lookup removal; tasks retaining the resource
-     * can finish safely. Keep the manager alive until those tasks have drained.
-     */
-    void close_remote_pair(std::uint64_t uuid) override;
-    /**
      * @brief Reserve one relay ID and return separate Producer and Consumer attachment credentials.
      * @return Producer and Consumer attachment descriptors sharing one uuid and using distinct tickets.
      * @throws std::runtime_error If the manager is stopped or its combined relay capacity is exhausted.
      */
     AttachPair install_local_pair() override;
-    /**
-     * @brief Await both Agent attachments and prepare service accounting on the transfer executor.
-     * @param uuid Node-local relay ID returned by install_local_pair().
-     * @param traffic Nonempty local service accounting record.
-     * @param accessor Consumer peer label used for accounting.
-     * @return Completes after preparation; throws if attachment closes or its wait is cancelled.
-     * @details Runs on transfer_tcp_io and retains the pair through attachment and preparation.
-     */
-    asio::awaitable<void> prepare_local_pair(std::uint64_t uuid, Authorizations &authorizations, SRVTrafficPtr traffic,
-                                             std::string accessor) override;
-    /** @brief Activate the prepared local pair before relay.ready. */
-    void activate_local_pair(std::uint64_t uuid) override;
-    /**
-     * @brief Await local transfer lifetime; the controller must drain this task before closing the pair.
-     * @param uuid Node-local nonzero relay ID returned by the corresponding install operation.
-     */
-    asio::awaitable<void> run_local_pair(std::uint64_t uuid) override;
-    /**
-     * @brief Idempotently erase the local pair, wake waiters, and release its relay ID.
-     * @param uuid Node-local nonzero relay ID returned by the corresponding install operation.
-     * @details Pending attachment waits are woken after lookup removal; tasks retaining the resource
-     * can finish safely. Keep the manager alive until those tasks have drained.
-     */
-    void close_local_pair(std::uint64_t uuid) override;
+
+    asio::awaitable<UdpLimits> prepare_pair(std::uint64_t uuid, Authorizations &authorizations, Setup &setup) override;
+    void activate_pair(std::uint64_t uuid) override;
+    asio::awaitable<void> run_pair(std::uint64_t uuid) override;
+    void close_pair(std::uint64_t uuid) override;
+
     /** @brief Reject admission and close the listener and all pairs on the owning transfer executor. */
     void stop();
     /** @brief Block outside transfer_tcp_io until accepted setup tasks finish; workers must remain live. */
@@ -131,7 +79,7 @@ class StreamPipeline : public RelayTransport, public std::enable_shared_from_thi
     struct PendingConnection;
     asio::awaitable<void> run_transfer_session(ConnectionId id, std::shared_ptr<PendingConnection> pending,
                                                asio::ip::address_v4 source);
-    // run_remote_pair retains the endpoint and drains both directions before releasing it.
+    // run_pair retains the endpoint and drains both directions before releasing it.
     asio::awaitable<void> read_remote_pair(RemotePair &endpoint, StreamActivity &activity);
     asio::awaitable<void> write_remote_pair(RemotePair &endpoint, StreamActivity &activity);
 

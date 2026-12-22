@@ -271,7 +271,9 @@ classDiagram
 
 图中的 Stream/Datagram 类型分别是两个管理器在各自 .cpp 中定义的私有 `LocalPair` / `RemotePair`；头文件只保留前置声明。`RelayPair` 统一接入事件、closed/active、限速和计数绑定，提供虚析构与 `close()`；`LocalRelayPair` 实现双端接入等待、准备、独立激活及访问者回收，prepare 不开启转发或登记访问者；`RemoteRelayPair` 实现单端接入等待、驱动 Flow 绑定、绑定后关闭检查、计数绑定、激活与方向计数。具体派生类持有 socket、UDP session/source 和各自的 Flow 端口，覆盖 `close()`，远端类型另覆盖受保护的 `bind_flow()`。公共准备流程不依赖具体 Flow 类型，也不使用模板或统一 Flow 适配接口。
 
-管理器负责容量、ID、容器及 UDP session/bindings。StreamPipeline 与 DatagramMgr 实现纯虚接口 `RelayTransport`。每个 NodeSession 只启动一次 `SessionTransfer`，数据任务借用 `RelayTransport&`，从接口取得执行器，并顺序执行 install、prepare、activate、transfer、close，不再通过管理器 variant/visit 分派或判断具体传输类型。TCP 的 prepare 内部消费控制授权并完成 socket 绑定，UDP 的 prepare 等待共享监听器的来源绑定。管理器准备协程保留局部 pair `shared_ptr`，多跳 Flow 绑定仍只跨一次 `cluster_data_io` 协议域。NodeSession 不为每个数据阶段启动跨域子协程，也不为 attach 安排独立绑定任务。
+StreamPipeline 与 DatagramMgr 实现 `RelayTransport`，负责容量、ID、配对表及 UDP 来源绑定。每个 NodeSession 只启动一个 SessionTransfer 数据任务。该任务借用管理器，按单节点或多节点调用 `install_local_pair()` 或 `install_remote_pair()` 获取凭据，再以同一个 UUID 依次调用 `prepare_pair()`、`activate_pair()`、`run_pair()` 和 `close_pair()`。
+
+准备时，TCP/TLS 消费控制授权并绑定 socket，UDP 等待共享监听器确认来源。多节点端点在这一阶段跨一次 `cluster_data_io` 绑定 Flow。管理器在挂起的准备和转发操作期间持有配对对象。准备完成后直接返回 UDP 双向载荷预算，单节点取两端交集，多节点返回本端预算，流式连接返回零值。
 
 控制面与数据任务通过有界 `concurrent_channel` 交换接入授权、继续通知与阶段事件。SessionTransfer 的 Event 表示通道通知类型，State 记录控制执行器上的任务生命周期，两者不重复保存业务进度。NodeSession 等待 Installed 后通知 Agent；TCP/TLS attach 经身份与 ticket 校验后提交给同一数据任务的授权入口，每个角色只授权一次，相同连接编号的重放幂等，冲突接入拒绝。流式管理器在该任务的 prepare 调用内等待授权、greeting 写完成及 socket 绑定；UDP 继续由共享接收循环验证 attach 并通知配对。Prepared 后 NodeSession 完成 peer 协调，发送继续通知并等待 Activated，随后才发送 `relay.ready`。ready 提交后再发送下一次继续通知以启动转发。数据任务按固定顺序执行，不另用命令载荷决定下一步；激活前在数据域再次检查原始建立期限。Finished 表示转发结束，端点仍保留到 NodeSession 完成 peer finished 协调并发起关闭。
 
@@ -279,7 +281,7 @@ classDiagram
 
 关闭时管理器先移除查找关联及 UDP bindings，再调用具体配对对象的 `close()`，最后释放 ID。具体类关闭 Flow/socket 或唤醒 UDP 结束事件，公共类负责关闭标记、接入唤醒与本地访问者回收。绑定期间关闭时，管理器协程仍持有对象；晚返回的 Flow 先交给具体配对对象持有，公共 prepare 检查 closed 后再次通过虚 close 回收它并抛出异常。因此具体 close 即使已标记 closed 也会关闭新交付的资源，本地访问者则通过清除已有 active 状态保证只回收一次。
 
-安装、准备与激活事件的等待沿用会话原始绝对建立期限，重复消息不刷新期限。超时、控制断线或 peer/Flow 关闭使 NodeSession 退出阶段等待，随后关闭路径在数据域发出取消信号，能中断授权等待、greeting 等待、Flow 绑定或转发 I/O。数据任务不借用 NodeSession；管理器以引用、FlowProtocol 以可空指针借用，Node 保证先排空会话再停止它们。晚到的完成与停止处理保留任务自身，且不访问这两个借用资源。资源清理和 run() 返回后，由唯一的标准 co_spawn 完成处理器在控制域确认 Stopped，任务入口前取消也会收到确认；不使用手工完成闩锁或额外结束事件。NodeSession 在根任务的统一收尾路径禁用取消并等待完成，才能释放业务实例；不再维护独立的 binding_roles_/bindings_done_。异常通过通道原生 `std::exception_ptr` 完成参数传递，由 use_awaitable 自动抛出；管理器准备接口仍为 `awaitable<void>`。SessionTransfer 的 prepared/activate/transfer 是直接返回 wait 的普通函数，真正的阶段等待只保留一层业务协程；继续通知在该协程被等待后才发送，避免创建等待对象时产生激活或转发副作用。安装凭据由 installed 直接接收，stop 仍独立负责取消与排空。Node 将接入、绑定与 peer 就绪协调统一记为 `prepare` 阶段，独立的 Flow、控制断线等诊断阶段继续保留。
+安装、准备与激活事件的等待沿用会话原始绝对建立期限，重复消息不刷新期限。超时、控制断线或 peer/Flow 关闭使 NodeSession 退出阶段等待，随后关闭路径在数据域发出取消信号，能中断授权等待、greeting 等待、Flow 绑定或转发 I/O。数据任务不借用 NodeSession；管理器以引用、FlowProtocol 以可空指针借用，Node 保证先排空会话再停止它们。晚到的完成与停止处理保留任务自身，且不访问这两个借用资源。资源清理和 run() 返回后，由唯一的标准 co_spawn 完成处理器在控制域确认 Stopped，任务入口前取消也会收到确认；不使用手工完成闩锁或额外结束事件。NodeSession 在根任务的统一收尾路径禁用取消并等待完成，才能释放业务实例；不再维护独立的 binding_roles_/bindings_done_。异常通过通道原生 `std::exception_ptr` 完成参数传递，由 use_awaitable 自动抛出。Installed 事件用 `AttachResult` 携带单端或双端凭据，Prepared 事件用独立的 `UdpLimits` 字段携带预算。控制侧实际等待 activate 或 transfer 时才发送对应的继续通知。流式 socket 可能已有数据，因此必须等控制侧提交 Ready 后再开始转发。stop 独立负责取消与排空。Node 将接入、绑定与 peer 就绪协调统一记为 `prepare` 阶段，独立的 Flow、控制断线等诊断阶段继续保留。
 
 单跳和多跳每个端点的数据生命周期均只有一个启动点。控制面仍需接收必要的阶段确认，跨线程通知并未消失；改造消除的是分散的跨域协程调用、attach 完成回调和控制面绑定任务记账。实际逐包转发不经过这些阶段通道。状态归属与验收依据分别见附录 C.1、E.1。
 
@@ -325,16 +327,17 @@ Agent 和 Node 工作线程保留普通调度策略，仅通过 `set_current_thr
 #### 跨域协作：`select_relay` 异步调用链
 
 当本地客户端连接进入 `Forwarder`（运行在 `transfer_io`）时，选路与接入流程如下：
-1. `Forwarder` 截获连接，提取目标服务名称与类型，在 `transfer_io` 上发起异步协程调用：
-   `co_await agent_.select_relay(service_key, destination, deadline)`
+1. `Forwarder` 为客户端创建 `AgentSession`。会话在 `transfer_io` 上调用 `Forwarder::select_relay()`，传入服务、目的节点、建立期限和配置路径，由 `RelayAgent` 调度选路。
 2. 协程内部切换至 `control_io`：
    - `AgentControl` 检查服务位置（`service_locations_`）与请求期限；服务位置由服务发现循环预先查询并更新。
    - 确定目的 Node 后，调用 `AgentRouting::select_path()` 在图模型中计算到达目标 Node 的最佳路径及逻辑入口节点。
    - 使用直接持有的 `NodeConnection`，将逻辑入口记录在回复路由中，由主控 Node 代转控制请求。
 3. 选路结果（包含路径列表、Epoch、逻辑入口与主控路由）打包返回给 `transfer_io`。
-4. `Forwarder` 在 `transfer_io` 上启动目标数据端口的连接建立，完成握手后开始桥接。
+4. `AgentSession` 在 `transfer_io` 上提交开流请求，收到接入凭据后建立数据连接，等待业务就绪。
 
 ---
+
+Consumer 提交 `relay.open` 后，AgentSession 每次被唤醒都检查端点、取消原因和原始截止时间。只有获得端点且未取消、未超时才能进入接入阶段。`attach_stream()` 完成 TCP/TLS 载体连接、读取连接编号并提交控制授权，`attach_udp()` 完成 UDP 连接、路径 MTU 探测并生成接入报文。`attach()` 统一等待 Ready，UDP 在等待期间每隔 500 毫秒重发接入报文，始终受原始截止时间限制。
 
 AgentSession 用 `optional<RelayEndpoint>` 表示尚未获得或已获得的接入端点。端点保存地址、端口、uuid 和 ticket。安装前校验可选的 `flow_id`，UDP 另校验 `session_id`，直接生成报文头并按是否经过多跳设置载荷上限。会话只保留转发需要的结果。Forwarder 使用端点完成消息分派和去重，ServiceKey 和 RelaySelection 保存服务协议、选路及 epoch。
 
@@ -342,13 +345,13 @@ AgentSession 用 `optional<RelayEndpoint>` 表示尚未获得或已获得的接�
 
 TLS 复制结束后，`finish_tls()` 用一个 `channel.disconnect_timeout_ms` 截止时间完成 close_notify、载体写半关闭和 EOF 校验，各步不续期。传输阶段不套用建立期限；Consumer UDP 的双向空闲回收、控制通道的心跳失联判定、Node 未绑定 socket 的准入期限和多跳 Finished 收尾分别保护不同资源，独立保留。
 
-UDP 本地 forward 按 `(forward_id, 客户端 IP, 客户端端口)` 查找独立关联。每个监听器只保存 endpoint → request ID 索引，`relays_` 持有会话；客户端 endpoint 固定保存在该会话的 DatagramData 中。不同客户端复用现有协议分别建立 Node session / Flow，Producer 为每个会话创建独立目标 socket；回包不会再根据最后一次本地发送者选择地址。
+UDP 本地 forward 按 `(forward_id, 客户端 IP, 客户端端口)` 查找独立关联。每个监听器的 `clients` 把客户端 endpoint 映射到 `relays_` 有序表中对应条目的只读迭代器。插入其他会话不影响该迭代器。注销时先删除客户端索引，再删除会话条目。监听器在调用 `AgentSession::send_local_datagram()` 前复制会话的 `shared_ptr`，使挂起的发送可以安全完成。会话负责维护首包和活动时间，回包通过 `Forwarder::send_local_reply()` 使用原监听器和会话固定的客户端地址。不同客户端复用现有协议分别建立 Node session / Flow，Producer 为每个会话创建独立目标 socket；回包不会再根据最后一次本地发送者选择地址。
 
 首包到来且服务可用、共享容量与建立并发允许时，先保存一份实际长度的 `optional<BytesBuf>` 首包并同步安装索引，再异步开始选路和 attach。建立过程中后续报文直接丢弃，不覆盖首包或延长绝对建立期限；零长度首包也会被保存。attach 返回并收到 ready 后按最终路径的载荷上限检查首包，超长则丢弃，否则发送；缓存保持到异步发送完成，随后清空并开放正常本地转发。原始报文不拼接、不拆分、不自动重放，未准入客户端没有额外等待表。没有预建会话池、自动重建或逐客户端重试定时器；新报文可在旧关联排空后重新触发建立。
 
 Agent 在创建会话前检查 1000 个共享会话额度。建立、运行和关闭中的会话都占用额度，直到任务排空。所有 UDP forward 另共享 100 个 Consumer UDP 建立额度，达到上限时丢弃新客户端报文，不排队。Forwarder 在传输域启动这类会话时增加计数，在标记 Ready 时同步释放，建立失败则在排空时释放。每个会话至多保存一份首包（最大 65499 字节），释放任务时清空首包与 endpoint 索引。
 
-一个由 Forwarder 持有并排空的 idle 任务扫描已完成首包处理的 Consumer UDP 会话，检查周期为 idle timeout 与 1 秒的较小值。合法出站业务报文成功发送、通过长度/session 校验的入站业务报文更新活动时间，空包也算活动；建立期间丢弃、超长或无效报文不续期。默认空闲 60 秒后通过现有 cancel 链路释放两端会话、目标 socket、Node 配对和 Flow。服务下线、服务所在 Node 改变或主控断开时取消原关联；重复的同位置通知不重建会话。关联索引在任务排空后按 endpoint 和 request ID 同时匹配删除，迟到通知不会复活已关闭会话，也不把用过的会话换绑给其他客户端。
+Forwarder 的空闲回收任务只遍历各 UDP 监听器的 `clients`，检查周期为 idle timeout 与 1 秒的较小值。每次扫描耗时为 O(F + U)，F 为 UDP 监听器数，U 为 Consumer UDP 关联数。只有就绪、未取消且已完成首包处理的关联才参与超时判断。合法出站业务报文成功发送、通过长度/session 校验的入站业务报文更新活动时间，空包也算活动；建立期间丢弃、超长或无效报文不续期。默认空闲 60 秒后通过现有 cancel 链路释放两端会话、目标 socket、Node 配对和 Flow。服务下线、服务所在 Node 改变或主控断开时取消原关联；重复的同位置通知不重建会话。关联索引在任务排空后按 endpoint 和 request ID 同时匹配删除，迟到通知不会复活已关闭会话，也不把用过的会话换绑给其他客户端。
 
 ### 2.3 核心辅助与状态管理组件
 
@@ -419,7 +422,7 @@ flowchart TB
 
 #### 3.1.3 集群消息定向路由与广播
 
-Master 的 `ClusterRoom` 作为集群内部的控制交换矩阵，提供两类消息投递模式：
+Master 本地出站消息由 `ClusterMgr::send()` 在入队前检查命令、参数、目标及消息大小，`ClusterRoom::deliver_local()` 消费该队列时直接路由。远端连接经 `deliver_remote()` 独立检查保留命令和路由预算。两条路径共用路由逻辑，移除 `target`，并以 Master 本机身份或已认证的远端身份覆盖 `source`。
 - **定向交付（Unicast）**：源节点在消息参数中指定 `target`。Master 查表，移除 `target` 并按连接身份写入 `source`，将消息投递至目标节点的专用控制连接，用于首末节点握手（`RelayPeerOpen` / `RelayPeerReady`）等。目标可为发送者自身，包括 Master 本机。
 - **全网广播（Broadcast）**：通过 `target: "all"` 分发服务/状态查询、会话解绑和成员通知。Master 一律向已加入的其他参与者投递，排除认证 source，不按业务命令分类。发布方自行完成需要的本地处理。
 - **成员发布**　`ClusterRoom` 按 `node_id` 索引已入会成员，未入会连接仍计入连接容量。`publish_members()` 按索引顺序生成一份成员表，先交付本机 Master，再广播给其余成员。
@@ -580,7 +583,7 @@ sequenceDiagram
     Note over M: committed = 0x07，完成事务
 ```
 
-NodeLinkMgr 在 control_io 用普通 `LinkParams`、`FlowParams` 保存已解析的授权参数；MasterPath 持有阶段、阶段内复用的确认位图、结果、期限和可选远端回复目标，LocalFlow 持有本节点 committed 状态。路径、地址和 transport 在输入边界解析，成员变化校验及事务推进直接访问类型字段，不保存 JSON 镜像。跨域仍使用现有 `LinkSpec`、`FlowSpec`。Link/Flow 的入口统一校验事务信封，再分别交给本地端点命令处理或 Master 应答处理；两种角色的状态推进不交错嵌套。Prepare 是内存预留，不包含持久化。
+NodeLinkMgr 在 control_io 用普通 `LinkParams`、`FlowParams` 保存已解析的授权参数；MasterPath 持有阶段、阶段内复用的确认位图、结果、期限和可选远端回复目标，LocalFlow 记录本节点的 Preparing、Committed 或 Closing 状态。只有 Committed 允许出口受理新的 PeerOpen。路径、地址和 transport 在输入边界解析，成员变化校验及事务推进直接访问类型字段，不保存 JSON 镜像。跨域仍使用现有 `LinkSpec`、`FlowSpec`。Link/Flow 的入口统一校验事务信封，再分别交给本地端点命令处理或 Master 应答处理；两种角色的状态推进不交错嵌套。Prepare 是内存预留，不包含持久化。
 
 数据面通过 `FlowProtocol::Event` 向控制面传递 Link/Flow 通知；command 直接使用已有 CtrlCommand 的对应通知值，不另设通知枚举及映射。通知负载持有 epoch、id、stage 和 reason，控制域收到后结合本地授权构造 CtrlMessage 并发送，跨域通知不构造 JSON。
 
@@ -596,7 +599,7 @@ NodeLinkMgr 在 control_io 用普通 `LinkParams`、`FlowParams` 保存已解析
 
 open_flow 在控制域检查状态并按角色直接推进：非 Master 分支先在 pending_opens_ 原位构造请求，再发送请求，以 30 秒上限等待应答，并在退出前移除条目；发送失败也撤销条目，只有已提交但未接受的请求才补发远端关闭请求。接受结果与结果已写入分开判断：等待返回后先检查取消状态，取消后即使成功应答先于等待恢复到达，仍请求远端清理。Master 分支同步登记路径并启动或复用全部相邻 Link，随后只等待 opened；取消等待时关闭该路径，共享 Link 继续由管理器持有。构造 open_flow 的 awaitable 不读取运行状态或发起事务，实际工作在等待时开始。远端 FlowOpen 同样同步登记和启动路径，MasterPath.reply_to 保存回复目标；进入 Active 或建立失败时发布结果并取走回复目标，保证每个远端请求只应答一次。没有独立远端应答任务或应答任务计数，events_done_ 仅等待通知接收任务退出。
 
-MasterPath 正常依次经历 Linking → Preparing → Committing → Active → Closing → Released。Linking 阶段失败或取消时尚未发送 Prepare，直接答复开流失败并释放路径。进入 Preparing 后失败则经过 Closing 清理全路径。SharedLink 直接保存阶段、失败原因和完成标志，Link 身份只在 params.id 保存；生产代码不再提供单独的 Link 等待协程或完成广播事件。 共享 Link 的创建保留管理器存活、Master 角色和容量约束；路径入口已同步校验的端点、协议、epoch 和成员条件不再逐边重验。Linking 中 acknowledged 的位对应相邻边；Link 完成后在现有路径表中查找仍处于 Linking 的相关事务，直接记就绪位或关闭失败路径。所有边就绪后进入 Preparing 并清零位图，之后复用它记录各节点的 Prepare、Commit 或 Close 应答。 prepare_path 只接受调用方已确认的 Linking 事务：新建启动全程同步执行，Link 完成处理先筛选阶段，成员变化/控制失败在发布 Link 结果前已关闭路径，因此不再重复检查全局运行状态与成员快照。阶段决定接受哪种确认，诊断字符串 result.stage 不参与状态判断；没有每条边的等待协程、Edge 结果对象、聚合 channel 或完成回调。Link 完成的扫描只访问建立中的控制记录，每条路径最多七条边，不新增订阅表或反向索引。opened 通知建立结果，released 通知路径释放完成；重复关闭不刷新期限，迟到的 LinkReady、Prepare/Commit 确认均不推进 Closing。关闭超时归还身份并通过 close_error 通知主动关闭者。停机或控制失效时直接释放路径，已发出的关闭请求不再重发，也不等待确认。成员变化或控制失败时先以原始原因结束路径，再结束相关共享 Link，避免即时链路结果传播覆盖 membership/control 首因。
+MasterPath 正常依次经历 Linking → Preparing → Committing → Active → Closing → Released。Linking 阶段失败或取消时尚未发送 Prepare，直接答复开流失败并释放路径。进入 Preparing 后失败则经过 Closing 清理全路径。SharedLink 直接保存阶段、失败原因和完成标志，Link 身份只在 params.id 保存；生产代码不再提供单独的 Link 等待协程或完成广播事件。 共享 Link 的创建保留管理器存活、Master 角色和容量约束；路径入口已同步校验的端点、协议、epoch 和成员条件不再逐边重验。Linking 中 acknowledged 的位对应相邻边；Link 完成后在现有路径表中查找仍处于 Linking 的相关事务，直接记就绪位或关闭失败路径。所有边就绪后进入 Preparing 并清零位图，之后复用它记录各节点的 Prepare、Commit 或 Close 应答。 prepare_path 只接受调用方已确认的 Linking 事务：新建启动全程同步执行，Link 完成处理先筛选阶段，成员变化/控制失败在发布 Link 结果前已关闭路径，因此不再重复检查全局运行状态与成员快照。阶段决定接受哪种确认，诊断字符串 result.stage 不参与状态判断；没有每条边的等待协程、Edge 结果对象、聚合 channel 或完成回调。Link 完成的扫描只访问建立中的控制记录，每条路径最多七条边，不新增订阅表或反向索引。本机开流通过 opened 唤醒等待者，远端开流通过 `flow.opened` 返回结果。released 通知路径释放完成；重复关闭不刷新期限，迟到的 LinkReady、Prepare/Commit 确认均不推进 Closing。关闭超时归还身份并通过 close_error 通知主动关闭者。停机或控制失效时直接释放路径，已发出的关闭请求不再重发，也不等待确认。成员变化或控制失败时先以原始原因结束路径，再结束相关共享 Link，避免即时链路结果传播覆盖 membership/control 首因。
 
 LocalFlow 的 CloseNotice 只保存原因及广播事件。最后一份本地授权可先删除，等待协程持有的小通知对象继续存活到恢复结束；取消某个等待不会关闭 Flow 或唤醒其他等待者。wait_flow_closed 在所有 Node（包括 Master）上统一观察本地关闭/授权失效，不等待其他节点的关闭确认。本地授权不存在或 epoch 不匹配时立即返回 flow closed，不保存历史原因。Master 的 close_flow 另行等待 MasterPath.released；本地失效、全路径释放与会话数据任务排空是三个独立完成点。
 
@@ -609,12 +612,14 @@ LocalFlow 的 CloseNotice 只保存原因及广播事件。最后一份本地授
 2. **第二阶段：提交（`FlowCommit`）**：
    - Master 向路径上的各节点发送 `flow.commit` 报文，只携带 `master`、`epoch`、`flow_id`、`request_id`；认证 `source` 由集群层填入。节点按本地预留参数核对身份，不再接收或比较整条路径。
    - 各节点在数据执行域上将 `FlowState` 的状态切换为 `Active`，激活物理 NodeLink 与 Flow 之间的数据分发路由。
-   - Prepared、Committed、Closed、Error 回复只携带同一事务身份和相应 stage/reason。Master 按已保存的路径核对认证来源及阶段，再通过位图 `committed` 校验所有节点均已激活，随后向发起请求的 Ingress 节点返回成功结果。
+   - 各阶段回复携带同一事务身份，可附带 stage/reason。UDP 的 `flow.prepared` 还携带双向预算。Master 核对事务身份、认证来源及当前阶段，每个节点的有效回执在该阶段只计一次。提交确认收齐后向 Ingress 返回成功结果。若远端 `flow.opened` 成功通知在本地提交失败，Master 立即关闭路径。提交成功仅代表已进入发送流程。
 
 #### 3.4.3 事务超时、回滚与主动释放机制
 
 - **超时回滚**：Link 建立、Flow 建立、Flow 关闭和远端开流等待分别使用具名的 10/10/10/30 秒期限，Prepare 报文 TTL 上限从 Flow 建立期限推导。Session 保持自己的绝对建立期限，共享 Link 保持独立期限。创建事务时设置 10 秒期限，邻接建链完成、发送 prepare 前重设 10 秒期限，准备与提交共用后一个期限。进入 Preparing 后，任一节点超时或返回错误，Master 都向全路径节点发送 `flow.close` 触发回滚，并向发起端报错。
-- **主动释放（`FlowClose`）**：业务结束或客户端断开时，远程入口发送 `flow.close.request`，由 Master 下发 `flow.close`。Master 收集路径上所有节点的 `flow.closed` 确认，完成全路径清理确认；关闭确认最多等待 10 秒，超时记录错误并释放协调状态；非 Master 的 close_flow 在关闭请求提交失败时抛出带提交状态的异常，提交成功后最多等待 10 秒确认本地失效，**但物理共享的 NodeLink 保持长连接常驻，不随单条 Flow 的关闭而断开**。
+- **全路径关闭**。业务结束或客户端断开时，远程入口发送 `flow.close.request`。主动关闭和回滚共用同一流程。Master 首次向所有路径节点逐一提交 `flow.close`，某个目标提交失败仍继续处理其余节点。Prepare 和 Commit 的确认位不计入关闭进度。若诊断超出消息预算，Master 保留本地首因，在关闭和开流失败通知中改用简短错误说明。此时保留不超过 64 字节的原始阶段名，超过时才改用 `close`。关闭单条 Flow 保留共享 NodeLink。
+- **本地回收**。节点核对关闭命令的事务身份后立即进入 Closing，拒绝新的 PeerOpen，忽略迟到的提交和非终态通知。数据域完成清理后才通知本地观察者。已无本地记录时，重复 Close 直接返回 Closed。
+- **关闭确认**。Master 收齐 `flow.closed` 后释放路径。若回滚与数据域拒绝 Prepare 同时发生，节点可能已收到 Close，却只返回 `flow.error`。该错误不算关闭确认。等待满 5 秒仍未收齐时，Master 仅向在线且未确认的节点补发一次，沿用原事务身份和关闭原因。已清理本地记录的节点可直接确认。10 秒总期限不延长。到期仍缺确认则记录错误并释放协调状态，远端回收结果仍未确认。停机或控制失效时取消剩余等待与补发。非 Master 的 close_flow 在关闭请求提交失败时抛出带提交状态的异常，提交成功后最多等待 10 秒确认本地失效。
 
 ---
 
@@ -2253,9 +2258,9 @@ Node 回显 `request_id` 并返回 `errors` 数组。全部成功时数组为空
 | `Progress` | `NodeSession` | Opening / PeerOpened / AgentNotified / Ready 记录已经到达的业务里程碑；部分通知提交后失败仍需按该历史进度收尾。 |
 | `close_reason_` 与诊断 stage | `NodeSession` | 原因存在即表示进入结束流程，允许空字符串；首次原因不被后续取消错误覆盖。Ready 与正在关闭可以同时成立。 |
 | Created / Running / Stopping / Stopped | `SessionTransfer` 控制侧 | 表示唯一数据任务的寿命，不表示 Agent 已就绪；停止请求与真实完成分开。 |
-| Installed / Prepared / Activated / Finished / Stopped | 数据任务阶段通道 | 是按序交付的完成确认；Installed 返回凭据，Stopped 由原生任务完成处理器确认。 |
+| Installed / Prepared / Activated / Finished / Stopped | 数据任务阶段通道 | 是按序交付的完成确认；Installed 返回凭据，Prepared 返回双向预算，Stopped 由原生任务完成处理器确认。 |
 | pair、socket、UUID、UDP bindings、Flow 端口 | 具体传输执行域 | 数据任务管理业务寿命，管理器维护查找和容量；Finished 后仍保留端点，直到控制流程明确停止。 |
-| 计费对象 | 会话 → `SessionTransfer::Setup` → pair | 启动和准备时逐步移交；准备后任务不再额外保留同一份共享计费引用。 |
+| 计费对象 | 会话 → `RelayTransport::Setup` → pair | 启动和准备时逐步移交；准备后任务不再额外保留同一份共享计费引用。 |
 | 临时地址、报文、角色与通知结果 | 实际使用它的同步片段或协程帧 | 跨 await 使用的地址必须拥有字符串内容，不将借用的 `string_view` 留到来源失效后；只供单阶段使用的值不提升为成员镜像。 |
 
 控制流程由 `SingleSession::run()`、`MultiSession::run()` 各自完整表达。基类保存真正公共的状态与操作，不通过控制器回指、模式 variant 或逐阶段虚钩子调度生命周期。SessionTransfer 只借用传输资源契约，不回调 NodeSession。
@@ -2428,7 +2433,7 @@ Node 共享接收任务使用 65508 字节的缓冲区。公共 UDP 复制的本
 | J6 | RelayProtocol 同时表示服务协议与链路传输 | 保留现有枚举和本地 UDP/非 UDP 归一化；远端声明的 TLS Link 仍拒绝。未新增 flow_transport 映射函数。 |
 | J7 | 建流容量检查 | 已随 08 在 RelayNode 维护协议和多跳计数，在 Forwarder 维护 UDP 建立计数。 |
 | J8 | bindings_done_ 用 timer 表示绑定任务归零 | 随 SessionTransfer 删除逐 attach 任务、位图和该等待对象，原替换建议失去对象，不再单独待办。 |
-| J9 | Agent attach 协程职责较多 | 保留观察，触及该流程时再决定拆分；TLS 目标连接必须晚于认证，UDP 重发与 Ready 等待受同一建立期限约束。 |
+| J9 | Agent attach 协程职责较多 | 已拆分流式和 UDP 接入。TLS 在认证并确认服务后连接目标，UDP 重发与 Ready 等待受同一建立期限约束，见 2.2。 |
 | J10 | TLS 关闭四步串联 | 已提取 finish_tls，共用固定收尾 deadline；close_notify、载体半关闭、EOF 和 SSL 缓冲校验保留，见 2.2。 |
 
 控制 mTLS、32 字节连接编号、数据域提交复核、Agent RPK、加密服务确认、业务 FIN 与载体关闭分别保护不同的边界。流程精简以减少重复表示和实现为目标，不因层次相邻就合并其认证或完整性责任。

@@ -26,29 +26,12 @@ class SessionTransfer : public std::enable_shared_from_this<SessionTransfer>
 {
   public:
     /**
-     * @brief Carry one-time initialization and borrowed Flow identity into the data task.
-     * @details deadline is an absolute steady-clock setup deadline; traffic and accessor move into
-     * the pair during preparation. A null flow_protocol selects a local pair. Otherwise the borrowed
-     * protocol must outlive the task, epoch/flow_id identify an installed Flow, and role is Consumer or Producer.
-     */
-    struct Setup
-    {
-        std::chrono::steady_clock::time_point deadline;
-        SRVTrafficPtr traffic;
-        std::string accessor;
-        FlowProtocol *flow_protocol = nullptr;
-        std::uint64_t epoch = 0;
-        std::uint64_t flow_id = 0;
-        int role = RelayAttach::Consumer;
-    };
-
-    /**
      * @brief Construct a transfer task without starting resource installation.
      * @param control Executor for public operations and data-task completion notifications.
      * @param transport Node-owned transport borrowed until the data task completes.
      * @param setup Initialization moved into the task; contains an optional borrowed protocol.
      */
-    SessionTransfer(asio::any_io_executor control, RelayTransport &transport, Setup setup);
+    SessionTransfer(asio::any_io_executor control, RelayTransport &transport, RelayTransport::Setup setup);
     /**
      * @brief Launch the only data task from control_io.
      * @details Native completion confirms exit even when cancellation prevents entry into run().
@@ -94,13 +77,12 @@ class SessionTransfer : public std::enable_shared_from_this<SessionTransfer>
 
   private:
     /** @brief Identify data-to-control notifications independently of stored task lifetime. */
-    enum class Event
+    struct Event
     {
-        Installed,
-        Prepared,
-        Activated,
-        Finished,
-        Stopped
+        enum Type { Installed, Prepared, Activated, Finished, Stopped };
+        Type type = Stopped;
+        AttachResult attachment{};
+        UdpLimits limits{};
     };
     /** @brief Track task lifetime exclusively on control_io. */
     enum class State
@@ -112,18 +94,14 @@ class SessionTransfer : public std::enable_shared_from_this<SessionTransfer>
     };
     asio::awaitable<void> run();
     /** @brief Send any continuation only when awaited, then receive the expected event or failure on control_io. */
-    asio::awaitable<AttachResult> wait(Event expected);
+    asio::awaitable<Event> wait(Event::Type expected);
     /** @brief Publish each event at most once from the transfer executor to control_io. */
-    void publish(Event event, AttachResult attachment = {});
-    bool remote() const noexcept
-    {
-        return setup_.flow_protocol != nullptr;
-    }
+    void publish(Event event);
 
     asio::any_io_executor executor_;
     RelayTransport &transport_;
-    Setup setup_;
-    asio::experimental::concurrent_channel<void(std::exception_ptr, Event, AttachResult)> events_;
+    RelayTransport::Setup setup_;
+    asio::experimental::concurrent_channel<void(std::exception_ptr, Event)> events_;
     RelayTransport::Authorizations authorizations_;
     asio::experimental::concurrent_channel<void(asio::error_code)> proceed_;
 
@@ -219,7 +197,7 @@ class NodeSession
      * @brief Create and start the only data task on control_io.
      * @param setup One-time initialization moved into the task; borrowed services remain Node-owned.
      */
-    void start_transfer(SessionTransfer::Setup setup);
+    void start_transfer(RelayTransport::Setup setup);
     /**
      * @brief Check stream authorization on control_io; conflicting role authorization cancels the session.
      * @param request Parsed attachment whose role, Agent identity and UUID were matched by the concrete session.

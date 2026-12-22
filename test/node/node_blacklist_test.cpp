@@ -262,7 +262,7 @@ asio::awaitable<void> authorized_data(Fixture &fixture)
     const std::array<std::uint8_t, 1> byte{42};
     co_await asio::async_write(socket, asio::buffer(byte), asio::use_awaitable);
     auto release = [&fixture, uuid = info.uuid]() -> asio::awaitable<void> {
-        fixture.pipeline().close_remote_pair(uuid);
+        fixture.pipeline().close_pair(uuid);
         co_return;
     };
     co_await asio::co_spawn(fixture.transfer, release(), asio::use_awaitable);

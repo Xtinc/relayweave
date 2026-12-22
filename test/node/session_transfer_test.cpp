@@ -99,7 +99,7 @@ using Scenario = std::function<asio::awaitable<void>(std::shared_ptr<SessionTran
 asio::awaitable<void> run_case(Fixture &fixture, Scenario scenario, bool udp = false,
                               std::chrono::milliseconds timeout = 2s)
 {
-    SessionTransfer::Setup options{std::chrono::steady_clock::now() + timeout, fixture.traffic, "consumer"};
+    RelayTransport::Setup options{std::chrono::steady_clock::now() + timeout, fixture.traffic, "consumer"};
     RelayTransport &transport = udp ? static_cast<RelayTransport &>(*fixture.datagrams) : *fixture.streams;
     auto task = std::make_shared<SessionTransfer>(fixture.control.get_executor(), transport, std::move(options));
     task->start();
@@ -157,9 +157,11 @@ asio::awaitable<void> exchange(tcp::socket &producer, tcp::socket &consumer)
     require(reverse_eof == asio::error::eof && reverse_size == 0, "Consumer FIN was not forwarded");
 }
 
-asio::awaitable<void> attach_datagram(udp::socket &socket, AttachInfo info, int role)
+asio::awaitable<void> attach_datagram(udp::socket &socket, AttachInfo info, int role, UdpLimits limits)
 {
-    auto frame = WireMessage::pack(RelayAttach::to_msg({role, info.uuid, info.ticket}));
+    auto message = RelayAttach::to_msg({role, info.uuid, info.ticket});
+    limits.write(*message.params);
+    auto frame = WireMessage::pack(std::move(message));
     co_await socket.async_send_to(asio::buffer(frame), {asio::ip::address_v4::loopback(), info.data_port},
                                   asio::use_awaitable);
 }
@@ -177,7 +179,7 @@ asio::awaitable<void> scenarios(Fixture &fixture)
         });
         paused.get_future().wait();
         ScopeGuard release([&] { resume.set_value(); });
-        SessionTransfer::Setup options{std::chrono::steady_clock::now() + 2s, fixture.traffic, "consumer"};
+        RelayTransport::Setup options{std::chrono::steady_clock::now() + 2s, fixture.traffic, "consumer"};
         const auto owners = fixture.streams.use_count();
         auto task = std::make_shared<SessionTransfer>(fixture.control.get_executor(), *fixture.streams, std::move(options));
         require(fixture.streams.use_count() == owners, "Data task extended manager ownership");
@@ -197,7 +199,7 @@ asio::awaitable<void> scenarios(Fixture &fixture)
 
     // Stop may reach the transfer executor before installation has run or been observed by control.
     {
-        SessionTransfer::Setup options{std::chrono::steady_clock::now() + 2s, fixture.traffic, "consumer"};
+        RelayTransport::Setup options{std::chrono::steady_clock::now() + 2s, fixture.traffic, "consumer"};
         auto task = std::make_shared<SessionTransfer>(fixture.control.get_executor(), *fixture.streams, std::move(options));
         task->start();
         co_await task->stop();
@@ -207,7 +209,8 @@ asio::awaitable<void> scenarios(Fixture &fixture)
     co_await run_case(fixture, [&](auto task, AttachPair pair) -> asio::awaitable<void> {
         auto producer = co_await attach_stream(fixture, task, pair.producer, RelayAttach::Producer);
         auto consumer = co_await attach_stream(fixture, task, pair.consumer, RelayAttach::Consumer);
-        co_await task->prepared();
+        const auto limits = co_await task->prepared();
+        require(!limits.forward && !limits.reverse, "Stream preparation reported UDP limits");
         require(fixture.traffic.use_count() == 2, "Prepared task retained accounting outside its pair");
         require(fixture.traffic->accessors().empty(), "Prepared data became active before activation");
         auto activation = task->activate();
@@ -339,9 +342,10 @@ asio::awaitable<void> scenarios(Fixture &fixture)
     co_await run_case(fixture, [&](auto task, AttachPair pair) -> asio::awaitable<void> {
         udp::socket producer(fixture.control, {asio::ip::address_v4::loopback(), 0});
         udp::socket consumer(fixture.control, {asio::ip::address_v4::loopback(), 0});
-        co_await attach_datagram(producer, pair.producer, RelayAttach::Producer);
-        co_await attach_datagram(consumer, pair.consumer, RelayAttach::Consumer);
-        co_await task->prepared();
+        co_await attach_datagram(producer, pair.producer, RelayAttach::Producer, {900, 1200});
+        co_await attach_datagram(consumer, pair.consumer, RelayAttach::Consumer, {1100, 1000});
+        const auto limits = co_await task->prepared();
+        require(limits.forward == 900 && limits.reverse == 1000, "Prepared lost directional UDP limits");
         require(fixture.traffic.use_count() == 2, "Prepared UDP task retained accounting outside its pair");
         const std::string payload = "udp payload";
         const auto header = DatagramHeader::encode(pair.producer.session_id);
@@ -375,7 +379,7 @@ asio::awaitable<void> scenarios(Fixture &fixture)
         fixture.streams->stop();
         co_return;
     }, asio::use_awaitable);
-    SessionTransfer::Setup options{std::chrono::steady_clock::now() + 2s, fixture.traffic, "consumer"};
+    RelayTransport::Setup options{std::chrono::steady_clock::now() + 2s, fixture.traffic, "consumer"};
     auto failed = std::make_shared<SessionTransfer>(fixture.control.get_executor(), *fixture.streams, std::move(options));
     failed->start();
     std::string failure;

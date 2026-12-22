@@ -195,11 +195,15 @@ asio::awaitable<void> NodeLinkMgr::receive_events()
                 {
                     continue;
                 }
+                const bool terminal = event.command == CtrlCommand::FlowError || event.command == CtrlCommand::FlowClosed;
+                if (!terminal && endpoint->second.phase == LocalFlow::Phase::Closing)
+                {
+                    continue;
+                }
                 if (event.command == CtrlCommand::FlowCommitted)
                 {
-                    endpoint->second.committed = true;
+                    endpoint->second.phase = LocalFlow::Phase::Committed;
                 }
-                const bool terminal = event.command == CtrlCommand::FlowError || event.command == CtrlCommand::FlowClosed;
                 if (terminal)
                 {
                     notify_flow_closed(id, event.reason);
@@ -618,7 +622,8 @@ void NodeLinkMgr::members_changed()
         }
         const auto id = it->first;
         notify_flow_closed(id, "flow path membership changed");
-        asio::post(protocol_->executor(), [this, id] { protocol_->close_flow(id, "flow path membership changed"); });
+        asio::post(protocol_->executor(),
+                   [data = protocol_, id] { data->close_flow(id, "flow path membership changed"); });
         it = local_flows_.erase(it);
     }
 }
@@ -825,53 +830,75 @@ void NodeLinkMgr::prepare_path(const std::shared_ptr<MasterPath> &request)
     {
         return;
     }
-    request->phase = PathPhase::Preparing;
-    request->acknowledged = 0;
-    request->result.stage = "prepare";
     arm_path_timeout(request);
-    if (!send_all(*request, CtrlCommand::FlowPrepare))
+    send_setup(request, CtrlCommand::FlowPrepare);
+}
+
+void NodeLinkMgr::send_setup(const std::shared_ptr<MasterPath> &r, CtrlCommand command)
+{
+    const bool preparing = command == CtrlCommand::FlowPrepare;
+    r->phase = preparing ? PathPhase::Preparing : PathPhase::Committing;
+    r->acknowledged = 0;
+    r->result.stage = preparing ? "prepare" : "commit";
+    auto params = preparing ? r->params.to_params() : r->params.identity_params();
+    if (preparing)
     {
-        close_path(request, "control", "cluster control submission failed");
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(r->timeout.expiry() - Clock::now());
+        params["ttl_ms"] = std::uint64_t(std::clamp<std::int64_t>(remaining.count(), 1, max_flow_ttl_ms));
+    }
+    for (const auto &node : r->params.path)
+    {
+        if (cluster_.send(node, CtrlMessage(command, params)) != ClusterMgr::SendResult::Submitted)
+        {
+            close_path(r, "control", "cluster control submission failed");
+            return;
+        }
     }
 }
 
-void NodeLinkMgr::finish_open(const std::shared_ptr<MasterPath> &request)
+// A peer's diagnostic may fit its original message but overflow a different target's routing envelope.
+static void write_flow_status(njson &params, const FlowResult &result)
 {
-    request->opened.notify_all();
+    if (result.stage.size() + result.reason.size() > cluster_max_message_length - cluster_message_headroom)
+    {
+        params["stage"] = result.stage.size() > 64 ? "close" : result.stage;
+        params["reason"] = "flow diagnostic exceeds control message budget";
+        return;
+    }
+    params["stage"] = result.stage;
+    params["reason"] = result.reason;
+}
+
+bool NodeLinkMgr::finish_open(const std::shared_ptr<MasterPath> &request)
+{
     if (request->reply_to.empty())
     {
-        return;
+        request->opened.notify_all();
+        return true;
     }
     auto target = std::exchange(request->reply_to, {});
     const auto &result = request->result;
-    njson values{{"epoch", result.epoch}, {"flow_id", result.id},
-                 {"stage", result.stage}, {"reason", result.reason}};
+    njson values{{"epoch", result.epoch}, {"flow_id", result.id}};
+    write_flow_status(values, result);
     result.limits.write(values);
-    cluster_.send(std::move(target), CtrlMessage(CtrlCommand::FlowOpened, std::move(values)));
+    return cluster_.send(std::move(target), CtrlMessage(CtrlCommand::FlowOpened, std::move(values))) ==
+           ClusterMgr::SendResult::Submitted;
 }
 
-bool NodeLinkMgr::send_all(const MasterPath &r, CtrlCommand command)
+void NodeLinkMgr::send_close(const MasterPath &r)
 {
-    auto p = command == CtrlCommand::FlowPrepare ? r.params.to_params() : r.params.identity_params();
-    if (command == CtrlCommand::FlowPrepare)
+    auto params = r.params.identity_params();
+    write_flow_status(params, r.result);
+    for (std::size_t i = 0; i < r.params.path.size(); ++i)
     {
-        p["ttl_ms"] = std::uint64_t(std::clamp<std::int64_t>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(r.timeout.expiry() - Clock::now()).count(), 1,
-            max_flow_ttl_ms));
-    }
-    if (command == CtrlCommand::FlowClose)
-    {
-        p["stage"] = r.result.stage;
-        p["reason"] = r.result.reason;
-    }
-    for (const auto &node : r.params.path)
-    {
-        if (cluster_.send(node, CtrlMessage(command, p)) != ClusterMgr::SendResult::Submitted)
+        const auto &node = r.params.path[i];
+        // Only the retry can use the Close bitmap. Initial rollback must reach the entire path.
+        if (r.phase == PathPhase::Closing && ((r.acknowledged & (1u << i)) || !topology_.members().contains(node)))
         {
-            return false;
+            continue;
         }
+        cluster_.send(node, CtrlMessage(CtrlCommand::FlowClose, params));
     }
-    return true;
 }
 
 void NodeLinkMgr::notify_path_close(const std::shared_ptr<MasterPath> &r, std::string stage, std::string reason)
@@ -880,7 +907,7 @@ void NodeLinkMgr::notify_path_close(const std::shared_ptr<MasterPath> &r, std::s
     r->result.reason = std::move(reason);
     if (r->phase != PathPhase::Linking)
     {
-        send_all(*r, CtrlCommand::FlowClose);
+        send_close(*r);
     }
     if (r->phase < PathPhase::Active)
     {
@@ -902,12 +929,26 @@ void NodeLinkMgr::close_path(std::shared_ptr<MasterPath> r, std::string stage, s
     }
     r->phase = PathPhase::Closing;
     r->acknowledged = 0;
-    r->timeout.expires_after(flow_close_timeout);
-    r->timeout.async_wait([this, r](asio::error_code error) {
-        if (!error && r->phase == PathPhase::Closing)
+    const auto deadline = Clock::now() + flow_close_timeout;
+    r->timeout.expires_at(deadline - flow_close_timeout / 2);
+    r->timeout.async_wait([this, r, deadline](asio::error_code error) {
+        if (error || r->phase != PathPhase::Closing)
         {
-            release_path(r, "flow close acknowledgements exceeded 10 seconds");
+            return;
         }
+        // A concurrent data failure can report Error instead of Closed. Once the endpoint is gone,
+        // another Close gets an idempotent acknowledgement within the original deadline.
+        if (Clock::now() < deadline)
+        {
+            send_close(*r);
+        }
+        r->timeout.expires_at(deadline);
+        r->timeout.async_wait([this, r](asio::error_code error) {
+            if (!error && r->phase == PathPhase::Closing)
+            {
+                release_path(r, "flow close acknowledgements exceeded 10 seconds");
+            }
+        });
     });
 }
 
@@ -1007,7 +1048,7 @@ void NodeLinkMgr::handle_flow_command(CtrlCommand type, const njson &p, std::uin
         }
         if (auto it = local_flows_.find(id); it != local_flows_.end())
         {
-            if (it->second.params != params)
+            if (it->second.params != params || it->second.phase == LocalFlow::Phase::Closing)
             {
                 reject("conflicting flow prepare");
                 return;
@@ -1071,20 +1112,21 @@ void NodeLinkMgr::handle_flow_command(CtrlCommand type, const njson &p, std::uin
             }
             return;
         }
-        const auto &authorized = it->second.params;
-        if (authorized.epoch != epoch || authorized.request_id != request_id)
+        auto &local = it->second;
+        if (local.params.epoch != epoch || local.params.request_id != request_id ||
+            local.phase == LocalFlow::Phase::Closing)
         {
             return;
         }
-        asio::post(protocol_->executor(), [this, id, type, reason = p.value("reason", "")] {
-            if (type == CtrlCommand::FlowCommit)
-            {
-                protocol_->commit_flow(id);
-            }
-            else
-            {
-                protocol_->close_flow(id, reason);
-            }
+        if (type == CtrlCommand::FlowCommit)
+        {
+            asio::post(protocol_->executor(), [data = protocol_, id] { data->commit_flow(id); });
+            return;
+        }
+        auto reason = p.value("reason", "");
+        local.phase = LocalFlow::Phase::Closing;
+        asio::post(protocol_->executor(), [data = protocol_, id, reason = std::move(reason)]() mutable {
+            data->close_flow(id, std::move(reason));
         });
     }
 }
@@ -1110,52 +1152,46 @@ void NodeLinkMgr::handle_flow_reply(CtrlCommand type, const njson &p, std::uint6
     }
     const auto bit = static_cast<std::uint8_t>(1u << std::distance(path.begin(), node));
     const auto all = static_cast<std::uint8_t>((1u << path.size()) - 1);
-    if (r->phase == PathPhase::Closing)
-    {
-        if (type == CtrlCommand::FlowClosed)
-        {
-            r->acknowledged |= bit;
-            if (r->acknowledged == all)
-            {
-                release_path(r);
-            }
-        }
-        return;
-    }
-    if (type == CtrlCommand::FlowError || type == CtrlCommand::FlowClosed)
+    if (r->phase != PathPhase::Closing && (type == CtrlCommand::FlowError || type == CtrlCommand::FlowClosed))
     {
         auto reason = p.value("reason", "remote error");
         close_path(r, p.value("stage", "remote"), reason.empty() ? "flow closed" : std::move(reason));
+        return;
     }
-    else if (r->phase == PathPhase::Preparing && type == CtrlCommand::FlowPrepared)
+    const bool expected = (r->phase == PathPhase::Preparing && type == CtrlCommand::FlowPrepared) ||
+                          (r->phase == PathPhase::Committing && type == CtrlCommand::FlowCommitted) ||
+                          (r->phase == PathPhase::Closing && type == CtrlCommand::FlowClosed);
+    if (!expected || (r->acknowledged & bit))
     {
-        if (r->params.transport == RelayProtocol::Udp && !(r->acknowledged & bit))
+        return;
+    }
+    if (type == CtrlCommand::FlowPrepared && r->params.transport == RelayProtocol::Udp)
+    {
+        const auto limits = UdpLimits::read(p);
+        r->result.limits = r->result.limits.intersect(limits.forward ? limits : UdpLimits::unknown_link());
+    }
+    r->acknowledged |= bit;
+    if (r->acknowledged != all)
+    {
+        return;
+    }
+    if (type == CtrlCommand::FlowPrepared)
+    {
+        send_setup(r, CtrlCommand::FlowCommit);
+    }
+    else if (type == CtrlCommand::FlowCommitted)
+    {
+        r->phase = PathPhase::Active;
+        r->result.stage = "ready";
+        r->timeout.cancel();
+        if (!finish_open(r))
         {
-            const auto limits = UdpLimits::read(p);
-            r->result.limits = r->result.limits.intersect(limits.forward ? limits : UdpLimits::unknown_link());
-        }
-        r->acknowledged |= bit;
-        if (r->acknowledged == all)
-        {
-            r->phase = PathPhase::Committing;
-            r->acknowledged = 0;
-            r->result.stage = "commit";
-            if (!send_all(*r, CtrlCommand::FlowCommit))
-            {
-                close_path(r, "control", "cluster control submission failed");
-            }
+            close_path(r, "control", "flow open result submission failed");
         }
     }
-    else if (r->phase == PathPhase::Committing && type == CtrlCommand::FlowCommitted)
+    else
     {
-        r->acknowledged |= bit;
-        if (r->acknowledged == all)
-        {
-            r->phase = PathPhase::Active;
-            r->result.stage = "ready";
-            r->timeout.cancel();
-            finish_open(r);
-        }
+        release_path(r);
     }
 }
 
@@ -1293,8 +1329,8 @@ bool NodeLinkMgr::egress_ready(std::uint64_t epoch, std::uint64_t id, const std:
     }
     const auto &endpoint = it->second;
     const auto &p = endpoint.params;
-    return p.epoch == epoch && endpoint.committed && p.path.back() == config_.node_id && p.path.front() == ingress &&
-           p.transport == transport;
+    return p.epoch == epoch && endpoint.phase == LocalFlow::Phase::Committed && p.path.back() == config_.node_id &&
+           p.path.front() == ingress && p.transport == transport;
 }
 
 void NodeLinkMgr::notify_flow_closed(std::uint64_t id, std::string reason)

@@ -86,8 +86,8 @@ class ClusterRoom
         return participants_.size();
     }
 
-    /** @brief Route unicast by target and broadcast to joined members other than the authenticated source. */
-    void deliver(std::string_view source, CtrlMessage message)
+    /** @brief Check the routing budget and reserved commands for an authenticated remote member. */
+    void deliver_remote(std::string_view source, CtrlMessage message)
     {
         if (message.command.starts_with("cluster."))
         {
@@ -105,24 +105,13 @@ class ClusterRoom
             return;
         }
 
-        const auto target = config::required_string(config::message_params(message), "target", message.command);
-        message.params->erase("target");
-        (*message.params)["source"] = source;
+        route(source, std::move(message));
+    }
 
-        if (target != cluster_broadcast_target)
-        {
-            if (const auto it = members_.find(target); it != members_.end())
-            {
-                it->second->deliver(std::move(message));
-            }
-            else
-            {
-                PROXY_DEBUG_PRINT("Cluster target unavailable target=%s command=%s", target.c_str(),
-                                  message.command.c_str());
-            }
-            return;
-        }
-        broadcast(source, std::move(message));
+    /** @brief Only the master's outbound queue supplies messages already validated by ClusterMgr::send. */
+    void deliver_local(CtrlMessage message)
+    {
+        route(master_id_, std::move(message));
     }
 
     /** @brief Stop remote participants and await their removal before releasing the room. */
@@ -143,6 +132,27 @@ class ClusterRoom
     }
 
   private:
+    void route(std::string_view source, CtrlMessage message)
+    {
+        const auto target = config::required_string(config::message_params(message), "target", message.command);
+        message.params->erase("target");
+        (*message.params)["source"] = source;
+
+        if (target == cluster_broadcast_target)
+        {
+            broadcast(source, std::move(message));
+        }
+        else if (const auto it = members_.find(target); it != members_.end())
+        {
+            it->second->deliver(std::move(message));
+        }
+        else
+        {
+            PROXY_DEBUG_PRINT("Cluster target unavailable target=%s command=%s", target.c_str(),
+                              message.command.c_str());
+        }
+    }
+
     void broadcast(std::string_view source, CtrlMessage message)
     {
         // The last recipient can take ownership without a deep copy.
@@ -276,7 +286,7 @@ class ClusterSession : public ClusterParticipant
                                  address_.address_for("default").c_str());
                 while (!stopping_)
                 {
-                    room_.deliver(node_id_, co_await channel_->async_receive());
+                    room_.deliver_remote(node_id_, co_await channel_->async_receive());
                 }
             }
         }
@@ -652,7 +662,7 @@ asio::awaitable<void> ClusterMgr::deliver_messages(ClusterRoom &room)
         const auto command = message.command;
         try
         {
-            room.deliver(config_.node_id, std::move(message));
+            room.deliver_local(std::move(message));
         }
         catch (const std::exception &exception)
         {

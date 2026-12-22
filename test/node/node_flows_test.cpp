@@ -5,7 +5,7 @@ TEST_MEMBER(RelayNode, topology_)
 TEST_MEMBER(RelayNode, control_)
 TEST_MEMBER(NodeControl, broadcast_client_query)
 TEST_MEMBER(NodeLinkMgr, create_path)
-TEST_MEMBER(NodeLinkMgr, send_all)
+TEST_MEMBER(NodeLinkMgr, prepare_path)
 TEST_MEMBER(NodeLinkMgr, close_path)
 TEST_MEMBER(NodeLinkMgr, paths_)
 TEST_MEMBER(NodeLinkMgr, local_flows_)
@@ -95,6 +95,11 @@ static void verify_flow_transactions()
     require_flow(query().empty(), "single-node queries consumed master queue slots");
     topology.update_members({{"source", names.front()}, {"master", names.front()}, {"epoch", topology.epoch()},
                              {"version", 3U}, {"members", members}});
+    const auto acknowledge = [&](const auto &request, CtrlCommand command, const std::string &source) {
+        auto reply = request->params.identity_params();
+        reply["source"] = source;
+        manager.handle(command, CtrlMessage(command, std::move(reply)));
+    };
     const auto compact = [&](const CtrlMessage &message) {
         const auto &p = *message.params;
         for (const auto &[key, value] : p.items())
@@ -109,19 +114,70 @@ static void verify_flow_transactions()
         }
     };
     poll();
+    // Rollback can reach an online node before its data executor rejects a no-longer-ready Link.
+    // The first Close then finds no data Flow to close, and the only terminal event is Error.
+    {
+        auto path = test_access::NodeLinkMgr_create_path(manager, std::vector<std::string>{names[0], names[1]},
+                                                        RelayProtocol::Tcp, 0);
+        path->params.links[0] = 1;
+        path->acknowledged = 1;
+        const auto deliver_local = [&](CtrlMessage message) {
+            require_flow(message.params->at("target") == names[0], "unexpected local control target");
+            message.params->erase("target");
+            (*message.params)["source"] = names[0];
+            const auto command = message.type();
+            manager.handle(command, std::move(message));
+        };
+        test_access::NodeLinkMgr_prepare_path(manager, path);
+        auto messages = take();
+        require_flow(messages.size() == 2 && messages.front().type() == CtrlCommand::FlowPrepare,
+                     "missing Prepare before rollback");
+        deliver_local(std::move(messages.front()));
+        acknowledge(path, CtrlCommand::FlowError, names[1]);
+        messages = take();
+        require_flow(messages.size() == 2 && messages.front().type() == CtrlCommand::FlowClose,
+                     "remote rejection did not roll back the local node");
+        deliver_local(std::move(messages.front()));
+        acknowledge(path, CtrlCommand::FlowClosed, names[1]);
+        data.poll();
+        data.restart();
+        poll();
+        messages = take();
+        require_flow(messages.size() == 1 && messages.front().type() == CtrlCommand::FlowError &&
+                         messages.front().params->at("stage") == "prepare" &&
+                         !test_access::NodeLinkMgr_local_flows_(manager).contains(path->params.id),
+                     "data rejection did not retire the closing endpoint");
+        deliver_local(std::move(messages.front()));
+        require_flow(path->acknowledged == 2, "Error was mistaken for a Close acknowledgement");
+        const auto until = std::chrono::steady_clock::now() + 8s;
+        do
+        {
+            control.restart();
+            control.run_one_until(until);
+            messages = take();
+        } while (messages.empty() && std::chrono::steady_clock::now() < until);
+        require_flow(messages.size() == 1 && messages.front().type() == CtrlCommand::FlowClose,
+                     "missing retry after concurrent Prepare rejection");
+        deliver_local(std::move(messages.front()));
+        messages = take();
+        require_flow(messages.size() == 1 && messages.front().type() == CtrlCommand::FlowClosed,
+                     "retired endpoint did not acknowledge the retried Close");
+        deliver_local(std::move(messages.front()));
+        require_flow(path->phase == decltype(path->phase)::Released && path->close_error.empty(),
+                     "retry did not release the path after concurrent rejection");
+    }
     for (const std::size_t count : {2U, 3U, 8U})
     {
         const std::vector<std::string> path(names.begin(), names.begin() + count);
         auto request = test_access::NodeLinkMgr_create_path(manager, path, RelayProtocol::Tcp,
                                                             0x0102030405060708ULL + count);
         using Phase = decltype(request->phase);
-        request->phase = Phase::Preparing;
+        request->acknowledged = static_cast<std::uint8_t>((1u << request->params.links.size()) - 1);
         request->params.request_id = 0x1112131415161718ULL;
         for (std::size_t i = 0; i < request->params.links.size(); ++i)
         {
             request->params.links[i] = 0x3132333435363738ULL + i;
         }
-        request->result.stage = "prepare";
         auto full = request->params.to_params();
         full["ttl_ms"] = 10000U;
         full["source"] = names.front();
@@ -154,13 +210,9 @@ static void verify_flow_transactions()
             std::cout << "[WIRE] nodes=" << count << " command=" << message.command
                       << " old=" << old_size << " new=" << new_size << '\n';
         };
-        const auto acknowledge = [&](CtrlCommand command, std::string source) {
-            auto p = request->params.identity_params();
-            p["source"] = std::move(source);
-            manager.handle(command, CtrlMessage(command, std::move(p)));
-        };
-        require_flow(test_access::NodeLinkMgr_send_all(manager, *request, CtrlCommand::FlowPrepare),
-                     "Prepare submission failed");
+        test_access::NodeLinkMgr_prepare_path(manager, request);
+        require_flow(request->phase == Phase::Preparing && request->acknowledged == 0,
+                     "Prepare did not reset the Link acknowledgement bitmap");
         auto messages = take();
         require_flow(messages.size() == count && messages.front().params->at("path") == path,
                      "Prepare lost its full path or recipients");
@@ -174,7 +226,7 @@ static void verify_flow_transactions()
             manager.handle(CtrlCommand::FlowPrepared, CtrlMessage(CtrlCommand::FlowPrepared, std::move(wrong)));
             require_flow(request->acknowledged == 0, "wrong identity or source advanced Prepare");
         }
-        acknowledge(CtrlCommand::FlowCommitted, names.front());
+        acknowledge(request, CtrlCommand::FlowCommitted, names.front());
         require_flow(request->acknowledged == 0, "Commit confirmation advanced before Prepare");
         manager.handle(CtrlCommand::FlowPrepare, CtrlMessage(CtrlCommand::FlowPrepare, full));
         auto duplicate = full;
@@ -200,12 +252,12 @@ static void verify_flow_transactions()
             measure(replies.front());
         };
         notification(CtrlCommand::FlowPrepared, "prepare");
-        acknowledge(CtrlCommand::FlowPrepared, names.front());
-        acknowledge(CtrlCommand::FlowPrepared, names.front());
+        acknowledge(request, CtrlCommand::FlowPrepared, names.front());
+        acknowledge(request, CtrlCommand::FlowPrepared, names.front());
         require_flow(request->acknowledged == 1, "duplicate acknowledgement advanced another node");
         for (std::size_t i = 1; i < count; ++i)
         {
-            acknowledge(CtrlCommand::FlowPrepared, path[i]);
+            acknowledge(request, CtrlCommand::FlowPrepared, path[i]);
         }
         messages = take();
         require_flow(messages.size() == count && messages.front().type() == CtrlCommand::FlowCommit,
@@ -215,12 +267,12 @@ static void verify_flow_transactions()
             compact(message);
         }
         measure(messages.front());
-        acknowledge(CtrlCommand::FlowPrepared, names.front());
+        acknowledge(request, CtrlCommand::FlowPrepared, names.front());
         require_flow(take().empty(), "late Prepare acknowledgement repeated Commit");
         notification(CtrlCommand::FlowCommitted, "commit");
         for (const auto &source : path)
         {
-            acknowledge(CtrlCommand::FlowCommitted, source);
+            acknowledge(request, CtrlCommand::FlowCommitted, source);
         }
         require_flow(request->phase == Phase::Active && bool(request->result), "compact Commit did not finish establishment");
         test_access::NodeLinkMgr_close_path(manager, request, "close", "closed by caller");
@@ -245,14 +297,14 @@ static void verify_flow_transactions()
         {
         }
         require_flow(!reused, "closing path identity was reused");
-        acknowledge(CtrlCommand::FlowPrepared, names.front());
-        acknowledge(CtrlCommand::FlowCommitted, names.front());
+        acknowledge(request, CtrlCommand::FlowPrepared, names.front());
+        acknowledge(request, CtrlCommand::FlowCommitted, names.front());
         test_access::NodeLinkMgr_close_path(manager, request, "close", "duplicate close");
         require_flow(request->phase == Phase::Closing && request->acknowledged == 0 &&
                          request->timeout.expiry() == close_deadline && request->result.reason == "closed by caller" &&
                          take().empty(),
                      "late setup acknowledgement or duplicate close changed closing state");
-        acknowledge(CtrlCommand::FlowClosed, "outsider");
+        acknowledge(request, CtrlCommand::FlowClosed, "outsider");
         auto wrong = request->params.identity_params();
         wrong["request_id"] = 2U;
         wrong["source"] = names.front();
@@ -261,7 +313,7 @@ static void verify_flow_transactions()
         notification(CtrlCommand::FlowClosed, "close");
         for (const auto &source : path)
         {
-            acknowledge(CtrlCommand::FlowClosed, source);
+            acknowledge(request, CtrlCommand::FlowClosed, source);
         }
         require_flow(request->phase == Phase::Released && test_access::NodeLinkMgr_paths_(manager).empty(),
                      "compact Closed did not release coordination state");
@@ -278,8 +330,8 @@ static void verify_flow_transactions()
         identity.erase("request_id");
         manager.handle(CtrlCommand::FlowClose, CtrlMessage(CtrlCommand::FlowClose, identity));
         require_flow(take().empty(), "Close without transaction identity was acknowledged");
-        acknowledge(CtrlCommand::FlowPrepared, names.front());
-        acknowledge(CtrlCommand::FlowCommitted, names.front());
+        acknowledge(request, CtrlCommand::FlowPrepared, names.front());
+        acknowledge(request, CtrlCommand::FlowCommitted, names.front());
         require_flow(test_access::NodeLinkMgr_paths_(manager).empty() && take().empty(),
                      "late acknowledgement revived a released transaction");
     }
@@ -307,24 +359,59 @@ static void verify_flow_transactions()
         take();
         for (const auto &name : path->params.path)
         {
-            auto values = path->params.identity_params();
-            values["source"] = name;
-            manager.handle(CtrlCommand::FlowClosed, CtrlMessage(CtrlCommand::FlowClosed, std::move(values)));
+            acknowledge(path, CtrlCommand::FlowClosed, name);
         }
     }
+    // Force a submission error in the middle of a path while rolling back a partial Commit.
+    {
+        auto path = test_access::NodeLinkMgr_create_path(manager, std::vector<std::string>{names[0], names[1], names[2]},
+                                                        RelayProtocol::Tcp, 0);
+        path->phase = decltype(path->phase)::Committing;
+        path->acknowledged = 1;
+        path->params.path[1].clear(); // ClusterMgr rejects an empty target without stopping the outbox.
+        test_access::NodeLinkMgr_close_path(manager, path, "commit", "partial submission");
+        path->params.path[1] = names[1];
+        auto messages = take();
+        require_flow(messages.size() == 2 && messages[0].type() == CtrlCommand::FlowClose &&
+                         messages[0].params->at("target") == names[0] && messages[1].type() == CtrlCommand::FlowClose &&
+                         messages[1].params->at("target") == names[2] && path->acknowledged == 0,
+                     "Close skipped a committed endpoint or stopped at a rejected target");
+        acknowledge(path, CtrlCommand::FlowClosed, names[0]);
+        acknowledge(path, CtrlCommand::FlowClosed, names[2]);
+        acknowledge(path, CtrlCommand::FlowClosed, names[1]);
+    }
     // Local invalidation must wake observers before remote close acknowledgements arrive.
-    auto timed = test_access::NodeLinkMgr_create_path(manager, std::vector<std::string>{names[0], names[1]}, RelayProtocol::Tcp, 0);
+    auto timed = test_access::NodeLinkMgr_create_path(manager, std::vector<std::string>{names[1], names[0]}, RelayProtocol::Tcp, 0);
     timed->phase = decltype(timed->phase)::Active;
     auto absent = asio::co_spawn(control, manager.wait_flow_closed(timed->params.epoch, timed->params.id), asio::use_future);
     poll();
     require_flow(absent.wait_for(0s) == std::future_status::ready && absent.get() == "flow closed",
                  "master observed a path without local authorization");
     test_access::NodeLinkMgr_local_flows_(manager)[timed->params.id].params = timed->params;
+    const auto committed = [&] {
+        test_access::FlowProtocol_emit(manager.protocol(),
+            FlowProtocol::Event{CtrlCommand::FlowCommitted, timed->params.epoch, timed->params.id, "commit", ""});
+        poll();
+    };
+    const auto ready = [&] {
+        return manager.egress_ready(timed->params.epoch, timed->params.id, names[1], RelayProtocol::Tcp);
+    };
+    committed();
+    require_flow(ready() && take().size() == 1, "committed egress did not become available");
     auto observing = asio::co_spawn(control, manager.wait_flow_closed(timed->params.epoch, timed->params.id), asio::use_future);
     poll();
     require_flow(observing.wait_for(0s) != std::future_status::ready, "live local Flow did not retain its observer");
     test_access::NodeLinkMgr_close_path(manager, timed, "close", "test close timeout");
-    take();
+    auto initial = take();
+    require_flow(initial.size() == 2 && initial.back().params->at("target") == names[0],
+                 "initial close missed the local egress");
+    auto close = *initial.back().params;
+    close["source"] = names[0];
+    manager.handle(CtrlCommand::FlowClose, CtrlMessage(CtrlCommand::FlowClose, close));
+    require_flow(!ready(), "egress still accepted new sessions during asynchronous close");
+    committed();
+    require_flow(!ready() && take().empty() && observing.wait_for(0s) != std::future_status::ready,
+                 "late Commit reopened the egress or acknowledged cleanup before the terminal event");
     auto closing = asio::co_spawn(control, manager.close_flow(timed->params.epoch, timed->params.id), asio::use_future);
     test_access::FlowProtocol_emit(manager.protocol(),
         FlowProtocol::Event{CtrlCommand::FlowError, timed->params.epoch, timed->params.id, "receive", "test local invalidation"});
@@ -338,7 +425,9 @@ static void verify_flow_transactions()
                  "local invalidation waited for path release or released the path early");
     const auto observed_reason = observing.get();
     require_flow(observed_reason == "test local invalidation", "local invalidation lost its cause");
-    take(); // Deliberately withhold all path acknowledgements.
+    take();
+    // Acknowledge only the local node. Leave the other endpoint silent through the original deadline.
+    acknowledge(timed, CtrlCommand::FlowClosed, names[0]);
     const auto release_deadline = std::chrono::steady_clock::now() + 15s;
     while (closing.wait_for(0s) != std::future_status::ready && std::chrono::steady_clock::now() < release_deadline)
     {
@@ -348,6 +437,10 @@ static void verify_flow_transactions()
     require_flow(closing.wait_for(0s) == std::future_status::ready &&
                      test_access::NodeLinkMgr_paths_(manager).empty(),
                  "close timeout retained a path or a suspended close caller");
+    const auto retries = take();
+    require_flow(retries.size() == 1 && retries.front().type() == CtrlCommand::FlowClose &&
+                     *retries.front().params == *initial.front().params,
+                 "Close did not retry exactly the missing endpoint with the original identity and reason");
     std::string close_error;
     try
     {
@@ -707,6 +800,42 @@ static void verify_path_progression()
                  "cancelling Prepare did not roll back the entire path");
     flow_ack(106, CtrlCommand::FlowClosed);
     require_flow(test_access::NodeLinkMgr_paths_(manager).empty(), "closed path retained transaction state");
+
+    // A remote open whose success could not be submitted must not leave an unowned Active path.
+    remote(CtrlCommand::FlowOpen, 109, path);
+    take();
+    flow_ack(109, CtrlCommand::FlowPrepared);
+    take();
+    test_access::ClusterMgr_running_(cluster) = false;
+    flow_ack(109, CtrlCommand::FlowCommitted);
+    test_access::ClusterMgr_running_(cluster) = true;
+    const auto unpublished = test_access::NodeLinkMgr_paths_(manager).at(109);
+    require_flow(unpublished->phase == decltype(unpublished->phase)::Closing &&
+                     unpublished->result.stage == "control" && !unpublished->result && take().empty(),
+                 "failed FlowOpened submission left the path active");
+    flow_ack(109, CtrlCommand::FlowClosed);
+
+    // Compact only oversized diagnostics. Keep the failing phase when it fits.
+    for (const std::string stage : {std::string("prepare"), std::string(64, 's'), std::string(65, 's')})
+    {
+        const auto id = 150 + stage.size();
+        remote(CtrlCommand::FlowOpen, id, path);
+        take();
+        const auto oversized = test_access::NodeLinkMgr_paths_(manager).at(id);
+        test_access::NodeLinkMgr_close_path(manager, oversized, stage, std::string(cluster_max_message_length, 'x'));
+        messages = take();
+        require_flow(count(messages, CtrlCommand::FlowClose) == path.size() &&
+                         count(messages, CtrlCommand::FlowOpened) == 1 &&
+                         oversized->result.reason.size() == cluster_max_message_length && oversized->result.stage == stage,
+                     "oversized diagnostic blocked rollback or replaced the original error");
+        for (const auto &message : messages)
+        {
+            require_flow(message.params->at("flow_id") == id && message.params->at("reason") != "" &&
+                             message.params->at("stage") == (stage.size() <= 64 ? stage : "close"),
+                         "compact rollback lost the Flow identity, stage or failure");
+        }
+        flow_ack(id, CtrlCommand::FlowClosed);
+    }
 
     const std::vector<std::string> failing_path{names[2], names[4], names[5]};
     remote(CtrlCommand::FlowOpen, 103, failing_path);

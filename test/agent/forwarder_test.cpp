@@ -24,6 +24,7 @@ TEST_MEMBER(Forwarder, udp_opening_)
 TEST_MEMBER(Forwarder, active_tasks_)
 TEST_MEMBER(AgentSession, data)
 TEST_MEMBER(AgentSession, reason)
+TEST_MEMBER(AgentSession, changed)
 
 namespace
 {
@@ -169,6 +170,29 @@ asio::awaitable<void> exercise(std::shared_ptr<RelayAgent> &agent, asio::io_cont
     c.connect(a.remote_endpoint());
     const BytesBuf first{1, 2, 3};
     const BytesBuf dropped{4, 5};
+    // Waking the timer alone must not start attachment. Cancellation before Opened uses the request ID.
+    co_await a.async_send(asio::buffer(first), asio::use_awaitable);
+    const auto pending = co_await command(*peer, CtrlCommand::RelayOpen);
+    const auto request = pending.params->at("request_id").get<std::uint64_t>();
+    auto waiting = sessions.at(request);
+    auto &changed = test_access::AgentSession_changed(*waiting);
+    const auto deadline = changed.expiry();
+    require(changed.cancel() == 1, "Consumer was not awaiting relay.opened");
+    while (changed.cancel() == 0)
+    {
+        require(sessions.contains(request) && std::chrono::steady_clock::now() < deadline,
+                "Spurious wakeup ended relay.open");
+        co_await pause(1ms);
+    }
+    require(changed.expiry() == deadline, "Spurious wakeup renewed relay.open");
+    waiting->cancel("cancel during open");
+    const auto cancelled = co_await command(*peer, CtrlCommand::RelayCancel);
+    require(cancelled.params->at("request_id") == request && !cancelled.params->contains("uuid") &&
+                cancelled.params->at("reason") == "cancel during open",
+            "Cancellation before relay.opened lost its identity or cause");
+    require(!sessions.contains(request) && forwards[0].clients.empty() &&
+                test_access::Forwarder_udp_opening_(owner) == 0, "Cancelled opening retained a client or setup slot");
+
     co_await a.async_send(asio::buffer(first), asio::use_awaitable);
     const auto sa = co_await attach(owner, *peer, route, node, 100);
     auto held = sessions.at(sa.request);
