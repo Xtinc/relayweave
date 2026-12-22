@@ -95,6 +95,7 @@ class TokenBucket
 
 struct StreamActivity
 {
+    static constexpr auto idle_timeout = std::chrono::minutes(1);
     // await_transfers sets this after the first direction forwards FIN.
     std::optional<std::chrono::steady_clock::time_point> last_progress;
 

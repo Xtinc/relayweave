@@ -226,7 +226,7 @@ int main()
         asio::io_context transfer_tcp_io(1);
         asio::io_context transfer_udp_io(1);
         TestClusterDataIO cluster_data;
-        asio::io_context proxy_io(1);
+        asio::io_context proxy_io{asio::config_from_string{proxy_io_config}};
         const auto control_port = unused_port(control_io);
         const auto tcp_port = unique_port(transfer_tcp_io, {control_port});
         const auto proxy_socks_port = unique_port(proxy_io, {control_port, tcp_port});

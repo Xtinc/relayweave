@@ -1,5 +1,10 @@
 add_library(relayweave_proxy_lib
     src/proxy_server.cpp
+    src/proxy_session.cpp
+    src/proxy_resolver.cpp
+    src/proxy_config.cpp
+    src/http_proxy.cpp
+    src/socks5.cpp
     src/socks5_udp.cpp
 )
 target_link_libraries(relayweave_proxy_lib PUBLIC relayweave_protocol)

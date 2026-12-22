@@ -387,7 +387,6 @@ asio::awaitable<void> relay_udp_connected(udp::socket &local_socket, udp::socket
 asio::awaitable<void> await_transfers(asio::awaitable<void> outgoing, asio::awaitable<void> incoming,
                                       StreamActivity *activity)
 {
-    constexpr auto idle_timeout = std::chrono::minutes(1);
     const auto executor = co_await asio::this_coro::executor;
     std::optional<asio::steady_timer> idle_timer;
     auto wait_after_fin = [&](asio::awaitable<void> transfer) -> asio::awaitable<void> {
@@ -405,7 +404,7 @@ asio::awaitable<void> await_transfers(asio::awaitable<void> outgoing, asio::awai
         last_progress = std::chrono::steady_clock::now();
         for (;;)
         {
-            timer.expires_at(*last_progress + idle_timeout);
+            timer.expires_at(*last_progress + StreamActivity::idle_timeout);
             const auto [error] = co_await timer.async_wait(use_nothrow_awaitable);
             if (!last_progress)
             {
@@ -416,7 +415,7 @@ asio::awaitable<void> await_transfers(asio::awaitable<void> outgoing, asio::awai
                 throw asio::system_error(error);
             }
             // Progress updates the timestamp without rearming the timer on every write.
-            if (std::chrono::steady_clock::now() >= *last_progress + idle_timeout)
+            if (std::chrono::steady_clock::now() >= *last_progress + StreamActivity::idle_timeout)
             {
                 throw asio::system_error(asio::error::timed_out, "stream half-close idle timeout");
             }

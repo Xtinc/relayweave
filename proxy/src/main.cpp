@@ -36,7 +36,7 @@ int main(int argc, char *argv[])
         const std::filesystem::path config_path = argv[1];
         auto config = load_proxy_config(config_path);
 
-        asio::io_context io(1);
+        asio::io_context io{asio::config_from_string{proxy_io_config}};
         ProxyServer proxy(io, std::move(config));
         proxy.start();
 

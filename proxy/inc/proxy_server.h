@@ -1,17 +1,19 @@
 #ifndef RELAYWEAVE_PROXY_SERVER_H
 #define RELAYWEAVE_PROXY_SERVER_H
 
-#include "asio.hpp"
+#include "proxy_resolver.h"
 #include <chrono>
 #include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
 
+inline constexpr char proxy_io_config[] = "scheduler.concurrency_hint=1\nresolver.threads=2\n";
+
 struct ProxyListenerConfig
 {
     std::string address;
-    std::uint16_t port = 0;
+    std::uint16_t port = 0; // An omitted listener stays disabled.
 };
 
 struct HttpProxyListenerConfig : ProxyListenerConfig
@@ -52,13 +54,19 @@ class ProxyServer
     void stop();
 
   private:
-    asio::awaitable<void> accept_loop(asio::ip::tcp::acceptor &acceptor, ProxyProtocol protocol);
+    struct Listener
+    {
+        asio::ip::tcp::acceptor acceptor;
+        asio::steady_timer retry;
+        ProxyProtocol protocol;
+    };
+    asio::awaitable<void> accept_loop(Listener &listener);
     void session_finished(ProxySession &session, std::exception_ptr failure);
 
     asio::any_io_executor executor_;
     ProxyConfig config_;
-    asio::ip::tcp::acceptor http_acceptor_;
-    asio::ip::tcp::acceptor socks5_acceptor_;
+    ProxyResolver resolver_;
+    std::vector<Listener> listeners_;
     // Own each session through its coroutine completion; stop() only cancels its I/O.
     std::vector<std::unique_ptr<ProxySession>> sessions_;
     bool started_ = false;
