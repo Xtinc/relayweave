@@ -97,7 +97,7 @@ python3 test/integration/path_mtu_chain.py build
 
 - 链路质量与拓扑（`link_quality`、`topology`、`agent_routing`）覆盖零 RTT、全丢包、EMA 重置后保留成功时间、不可用链路保留诊断成本、RTT 和抖动成对传输，以及带宽信息缺失和过期。Dashboard 的 `test_dashboard.py` 另测成对解析与 API 输出。
 
-- Agent 主连接（`node_connection`）：真实 mTLS 后仍等待节点识别；十个逻辑入口共用直接持有的 primary；重连重新识别节点身份、未识别连接停止排空及所有者释放。注册用例覆盖错误码分类、5 秒发现周期重试、过期请求、冲突窗口和断开清理，缺少错误码时不按诊断文本重试。
+- Agent 主连接（`node_connection`）在真实 mTLS 握手后等待节点识别，十个逻辑入口共用一条主控连接。测试验证无序批量注册、回复超时、过期和重复回复、按错误码筛选重试项、冲突窗口，以及等待回复和退避时断线后的全量重注册。另验证未识别连接停止排空和所有者释放。`agent_path_cache` 检查本机服务先注册再查询，`relay_integration` 验证混合成功与冲突、容量上限及幂等重发。
 - Agent 停止（`agent_lifecycle`）：所有者线程顺序调用阻塞 stop，等待控制侧与业务侧排空；完成后重复调用直接返回；排空失败保持 Stopping、保留元数据，解决失败后可再次调用完成排空，最终释放 Agent。
 - Agent 进程（`agent_process`）：真实可执行文件处理 SIGTERM/SIGINT 后阻塞停止并释放监听；启动失败时仍排空、join worker 并返回原异常。
 - Agent 会话（`agent_session`）：正常关闭保留本地双向排空，数据完成后无需等待额外控制关闭；错误原因、终结通知字段及原建立期限保持正确。

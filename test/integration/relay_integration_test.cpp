@@ -1,3 +1,4 @@
+#include "service_registration.h"
 #include "node_address_fixture.h"
 #include "stream_attach.h"
 #include "agent_network_check.h"
@@ -195,16 +196,7 @@ asio::awaitable<void> verify_incomplete_relay_lifecycle(asio::ssl::context &prod
     require(params_of(empty_traffic).at("request_id") == 30U, "Traffic response returned the wrong request ID");
     require(params_of(empty_traffic).at("services").empty(), "Unregistered services appeared in traffic response");
 
-    producer->send(CtrlMessage{
-        "service.register", njson{{"request_id", 1U}, {"service", "lifecycle"}, {"protocol", "tcp"}}});
-    const auto registered = co_await receive_command(producer, "service.ok");
-    require(params_of(registered).at("service") == "lifecycle", "Lifecycle service registration failed");
-    consumer->send(CtrlMessage{
-        "service.register", njson{{"request_id", 30U}, {"service", "lifecycle"}, {"protocol", "tcp"}}});
-    const auto conflict = co_await receive_command(consumer, "service.error");
-    require(params_of(conflict).at("code") == "name_conflict" && params_of(conflict).at("request_id") == 30U,
-            "Conflicting Producer did not receive a correlated registration error");
-
+    co_await test_service::register_one(*producer, 1, "lifecycle", "tcp");
     consumer->send(CtrlMessage{"server.traffic", njson{{"request_id", 31U}}});
     const auto initial_traffic = co_await receive_command(consumer, "server.traffic.reported");
     const auto &initial_services = params_of(initial_traffic).at("services");
@@ -225,12 +217,15 @@ asio::awaitable<void> verify_incomplete_relay_lifecycle(asio::ssl::context &prod
     require(params_of(protocol_mismatch).at("reason") == "service protocol mismatch",
             "Service protocol mismatch was not rejected");
 
-    producer->send(CtrlMessage{
-        "service.register", njson{{"request_id", 2U}, {"service", "extra"}, {"protocol", "tcp"}}});
-    const auto service_limit = co_await receive_command(producer, "service.error");
-    require(params_of(service_limit).at("code") == "session_limit" &&
-                params_of(service_limit).at("reason") == "session service capacity reached",
-            "Per-session service capacity was not enforced");
+    const auto full = njson::array({test_service::item("extra", "tcp"), test_service::item("lifecycle", "tcp"),
+                                    test_service::item("another", "tls")});
+    producer->send(test_service::batch(2, full));
+    const auto service_limit = co_await receive_command(producer, "service.result");
+    const auto &errors = params_of(service_limit).at("errors");
+    require(errors.size() == 2, "A full session must still accept idempotent registrations");
+    for (const auto &error : errors)
+        require(error.at("code") == "session_limit" && error.at("service") != "lifecycle" &&
+                    error.at("reason") == "session service capacity reached", "Missing per-service capacity error");
 
     // One Agent may own both roles. Each setup failure has exactly one correlation key.
     producer->send(CtrlMessage{
@@ -444,9 +439,7 @@ asio::awaitable<void> verify_incomplete_relay_lifecycle(asio::ssl::context &prod
     co_await probe_wait.async_wait(asio::use_awaitable);
     require((co_await relay_status(consumer, 1003)).empty(), "Closed Single relay remained in status");
     auto replacement = co_await connect_control(producer_context, control_port);
-    replacement->send(CtrlMessage{
-        "service.register", njson{{"request_id", 34U}, {"service", "lifecycle"}, {"protocol", "tcp"}}});
-    co_await receive_command(replacement, "service.ok");
+    co_await test_service::register_one(*replacement, 34, "lifecycle", "tcp");
     consumer->send(CtrlMessage{"server.traffic", njson{{"request_id", 35U}}});
     const auto reset_traffic = co_await receive_command(consumer, "server.traffic.reported");
     const auto &reset_stats = params_of(reset_traffic).at("services").at(0);
@@ -455,6 +448,18 @@ asio::awaitable<void> verify_incomplete_relay_lifecycle(asio::ssl::context &prod
     require(reset_stats.at("rx_bytes_per_second") == 0 && reset_stats.at("tx_bytes_per_second") == 0,
             "Re-registered service retained old bandwidth EMA");
     require(reset_stats.at("accessors").empty(), "Re-registered service retained old accessors");
+
+    // One conflict must leave the other service usable, even on a one-slot session.
+    const auto mixed = njson::array({test_service::item("lifecycle", "tcp"), test_service::item("other", "udp")});
+    consumer->send(test_service::batch(30, mixed));
+    const auto conflict = co_await receive_command(consumer, "service.result");
+    const auto &rejections = params_of(conflict).at("errors");
+    require(params_of(conflict).at("request_id") == 30U && rejections.size() == 1 &&
+                rejections.front().at("code") == "name_conflict" && rejections.front().at("service") == "lifecycle" &&
+                rejections.front().at("protocol") == "tcp", "Partial registration failed");
+    consumer->send(CtrlMessage{"service.lookup", njson{{"request_id", 301U}, {"service", "other"}, {"protocol", "udp"}}});
+    const auto located = co_await receive_command(consumer, "service.located");
+    require(params_of(located).at("service") == "other", "Conflict suppressed another service");
     co_await replacement->async_disconnect();
     co_await consumer->async_disconnect();
 }

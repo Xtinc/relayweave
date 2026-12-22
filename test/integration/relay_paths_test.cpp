@@ -1,3 +1,4 @@
+#include "service_registration.h"
 #include "node_address_fixture.h"
 #include "stream_attach.h"
 #include "tls_channel.h"
@@ -766,13 +767,11 @@ void integration()
             {
                 channels.push_back(co_await connect_control(client_ssl, config));
             }
-            for (const auto protocol : {RelayProtocol::Tcp, RelayProtocol::Tls, RelayProtocol::Udp})
-            {
-                channels[3]->send(CtrlMessage(CtrlCommand::ServiceRegister,
-                    njson{{"request_id", 4}, {"service", "manual-" + std::string(relay_protocol_name(protocol))},
-                          {"protocol", relay_protocol_name(protocol)}}));
-                co_await receive(channels[3], CtrlCommand::ServiceOk);
-            }
+            channels[3]->send(test_service::batch(4, njson::array({test_service::item("manual-tcp", "tcp"),
+                                                                    test_service::item("manual-tls", "tls"),
+                                                                    test_service::item("manual-udp", "udp")})));
+            const auto registered = co_await receive(channels[3], CtrlCommand::ServiceResult);
+            require(registered.params->at("errors").empty(), "Multi-protocol batch registration failed");
             channels[0]->send(CtrlMessage(CtrlCommand::ServiceLookup,
                 njson{{"request_id", 5}, {"service", "manual-tcp"}, {"protocol", "tcp"}}));
             const auto location = co_await receive(channels[0], CtrlCommand::ServiceLocated);
@@ -824,9 +823,7 @@ void integration()
             // A single-node Relay and a multi-node endpoint share the first Node's existing listener.
             auto local_producer = co_await connect_control(client_ssl, configs[1]);
             channels.push_back(local_producer);
-            local_producer->send(CtrlMessage(CtrlCommand::ServiceRegister,
-                njson{{"request_id", 1}, {"service", "coexist-tcp"}, {"protocol", "tcp"}}));
-            co_await receive(local_producer, CtrlCommand::ServiceOk);
+            co_await test_service::register_one(*local_producer, 1, "coexist-tcp", "tcp");
             channels[1]->send(CtrlMessage(CtrlCommand::RelayOpen,
                 njson{{"request_id", 39}, {"service", "manual-tcp"}, {"protocol", "tcp"},
                       {"path", {"a", "b", "c"}}, {"epoch", epoch}}));
@@ -896,9 +893,7 @@ void integration()
             auto parallel_producer = co_await connect_control(client_ssl, configs[3]);
             channels.push_back(parallel_consumer);
             channels.push_back(parallel_producer);
-            parallel_producer->send(CtrlMessage(CtrlCommand::ServiceRegister,
-                njson{{"request_id", 1}, {"service", "parallel-udp"}, {"protocol", "udp"}}));
-            co_await receive(parallel_producer, CtrlCommand::ServiceOk);
+            co_await test_service::register_one(*parallel_producer, 1, "parallel-udp", "udp");
             co_await await_transfers(
                 exercise(channels[1], channels[3], client_ssl, configs[1], configs[3], epoch, 12,
                     RelayProtocol::Udp, {"a", "b", "c"}),
@@ -934,9 +929,7 @@ void integration()
             require(tail_closed.params->at("stage") == "flow" && tail_closed.params->at("reason") == "closed by caller",
                     "Tail Flow monitor did not cancel pending attachment");
             // The master must observe its local Flow in both endpoint roles, before or after Ready.
-            channels[0]->send(CtrlMessage(CtrlCommand::ServiceRegister,
-                njson{{"request_id", 160}, {"service", "master-close-tcp"}, {"protocol", "tcp"}}));
-            co_await receive(channels[0], CtrlCommand::ServiceOk);
+            co_await test_service::register_one(*channels[0], 160, "master-close-tcp", "tcp");
             for (const bool master_ingress : {true, false})
             {
                 const auto entry = master_ingress ? 0U : 1U;
@@ -1065,9 +1058,7 @@ void integration()
                               RelayProtocol::Tcp, {"a", "master", "c"});
             co_await cancel_during_stream_limit(channels[1], channels[3], configs[1], configs[3], epoch);
             // Forked flows retain their shared link when one consumer disconnects.
-            channels[4]->send(CtrlMessage(CtrlCommand::ServiceRegister,
-                njson{{"request_id", 1}, {"service", "fork-tcp"}, {"protocol", "tcp"}}));
-            co_await receive(channels[4], CtrlCommand::ServiceOk);
+            co_await test_service::register_one(*channels[4], 1, "fork-tcp", "tcp");
             auto other_consumer = co_await connect_control(client_ssl, configs[1]);
             channels.push_back(other_consumer);
             channels[1]->send(CtrlMessage(CtrlCommand::RelayOpen,

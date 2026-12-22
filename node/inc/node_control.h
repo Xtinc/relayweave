@@ -140,7 +140,7 @@ class NodeControl
     void broadcast_client_query(SessionId id, CtrlMessage message);
     void attach_cluster_reply_route(CtrlMessage &reply, const njson &query);
     ControlSessionPtr prepare_client_reply(CtrlMessage &reply, std::string_view location);
-    void register_service(SessionId id, const ControlSessionPtr &session, const njson &params);
+    void register_services(SessionId id, const ControlSessionPtr &session, const njson &params);
     void locate_service(SessionId id, const ControlSessionPtr &session, const njson &params);
     void report_cluster_status(SessionId id, const ControlSessionPtr &session, const njson &params);
     void handle_cluster_lookup(const njson &params);

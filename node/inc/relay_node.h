@@ -50,7 +50,7 @@ struct DatagramNodeConfig
 /** @brief Aggregate Node listeners, cluster membership, bandwidth, and TLS credentials. */
 struct NodeConfig
 {
-    static constexpr std::size_t maximum_services = 256;
+    static constexpr std::size_t maximum_services = max_registration_services;
     std::uint64_t bandwidth_mbps = 0;
 
     ControlNodeConfig control;

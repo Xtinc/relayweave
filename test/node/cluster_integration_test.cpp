@@ -1,3 +1,4 @@
+#include "service_registration.h"
 #include "node_address_fixture.h"
 #include "test_data.h"
 #include "cluster_mgr.h"
@@ -536,9 +537,7 @@ asio::awaitable<void> verify_public_queries(const std::shared_ptr<TLSChannel> &p
 {
     auto local = co_await connect(client_context, slave_port);
     auto remote = co_await connect(client_context, master_port);
-    local->send(CtrlMessage(CtrlCommand::ServiceRegister,
-                           njson{{"request_id", 100U}, {"service", "public-query"}, {"protocol", "tcp"}}));
-    co_await client_reply(local, CtrlCommand::ServiceOk);
+    co_await test_service::register_one(*local, 100, "public-query", "tcp");
     njson snapshot;
     for (const auto &client : {local, remote})
     {
@@ -656,9 +655,7 @@ asio::awaitable<void> verify_public_queries(const std::shared_ptr<TLSChannel> &p
     const auto current = co_await client_reply(replacement, CtrlCommand::ServiceLocated);
     require(current.params->at("request_id") == 203U, "Late reply reached the replacement client");
 
-    replacement->send(CtrlMessage(CtrlCommand::ServiceRegister,
-                                 njson{{"request_id", 204U}, {"service", "master-only-query"}, {"protocol", "tcp"}}));
-    co_await client_reply(replacement, CtrlCommand::ServiceOk);
+    co_await test_service::register_one(*replacement, 204, "master-only-query", "tcp");
     njson lookup{{"request_id", 205U}, {"service", "master-only-query"}, {"protocol", "tcp"},
                  {"session_id", fresh.params->at("session_id")}};
     require(test_node::cluster(master).broadcast(CtrlMessage(CtrlCommand::ServiceLookup, lookup)) ==
@@ -671,10 +668,20 @@ asio::awaitable<void> verify_public_queries(const std::shared_ptr<TLSChannel> &p
     const auto self = co_await client_reply(replacement, CtrlCommand::ServiceLocated);
     require(self.params->at("request_id") == 206U && self.params->at("node_id") == "test-master",
             "Master echoed its own broadcast or failed to deliver a self-unicast");
+    std::vector<CtrlMessage> malformed;
     for (const auto command : {CtrlCommand::RelayCancel, CtrlCommand::RelayReject})
+        malformed.emplace_back(command, njson{{"uuid", 1U}, {"reason", false}});
+    malformed.push_back(test_service::batch(1, njson::array()));
+    malformed.push_back(test_service::batch(2, njson::array({test_service::item("same", "tcp"),
+                                                            test_service::item("same", "udp")})));
+    auto oversized = njson::array();
+    for (std::size_t i = 0; i <= max_registration_services; ++i)
+        oversized.push_back(test_service::item("extra-" + std::to_string(i), "tcp"));
+    malformed.push_back(test_service::batch(3, std::move(oversized)));
+    for (auto &message : malformed)
     {
         auto invalid = co_await connect(client_context, slave_port);
-        invalid->send(CtrlMessage(command, njson{{"uuid", 1U}, {"reason", false}}));
+        invalid->send(std::move(message));
         bool closed = false;
         try
         {
@@ -685,7 +692,7 @@ asio::awaitable<void> verify_public_queries(const std::shared_ptr<TLSChannel> &p
             closed = error.code() == asio::experimental::error::channel_closed ||
                      error.code() == asio::experimental::error::channel_cancelled;
         }
-        require(closed, "Malformed Agent cancellation did not close its control connection");
+        require(closed, "Malformed Agent message did not close its control connection");
         co_await invalid->async_disconnect();
     }
     local->send(CtrlMessage(CtrlCommand::ServiceList, njson{{"request_id", 207U}}));

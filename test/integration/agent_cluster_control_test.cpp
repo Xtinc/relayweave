@@ -1,3 +1,4 @@
+#include "service_registration.h"
 #include "node_address_fixture.h"
 #include "stream_attach.h"
 #include "agent_network_check.h"
@@ -362,9 +363,7 @@ asio::awaitable<void> verify_attach_wait(asio::ssl::context &context, std::uint1
 {
     auto consumer = co_await connect_control(context, primary_port);
     auto producer = co_await connect_control(context, producer_port);
-    producer->send(CtrlMessage{CtrlCommand::ServiceRegister, njson{{"request_id", 1},
-        {"service", "delayed-attach"}, {"protocol", "tcp"}}});
-    require((co_await producer->async_receive(1s)).type() == CtrlCommand::ServiceOk, "Delayed producer was not registered");
+    co_await test_service::register_one(*producer, 1, "delayed-attach", "tcp");
     // Complete a delayed attach, time out a missing half, then cancel an attaching request.
     for (unsigned request = 1; request <= 3; ++request)
     {

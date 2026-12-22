@@ -1,3 +1,4 @@
+#include "service_registration.h"
 #include "test_data.h"
 #include "node_test_config.h"
 #include "relay_node.h"
@@ -176,9 +177,7 @@ asio::awaitable<void> verify_routing(asio::ssl::context &producer_context, asio:
 {
     auto producer = co_await connect_control(producer_context, control_port);
     auto consumer = co_await connect_control(consumer_context, control_port);
-    producer->send(CtrlMessage{
-        "service.register", njson{{"request_id", 2U}, {"service", "tcp-session"}, {"protocol", "tcp"}}});
-    co_await receive_command(producer, "service.ok");
+    co_await test_service::register_one(*producer, 2, "tcp-session", "tcp");
 
     consumer->send(CtrlMessage{
         "relay.open", njson{{"request_id", 10U}, {"service", "tcp-session"}, {"protocol", "tcp"}}});
@@ -186,9 +185,7 @@ asio::awaitable<void> verify_routing(asio::ssl::context &producer_context, asio:
     co_await receive_command(producer, "relay.offer");
     const auto tcp_uuid = params_of(tcp_opened).at("uuid").get<std::uint64_t>();
 
-    producer->send(CtrlMessage{
-        "service.register", njson{{"request_id", 1U}, {"service", "udp-session"}, {"protocol", "udp"}}});
-    co_await receive_command(producer, "service.ok");
+    co_await test_service::register_one(*producer, 1, "udp-session", "udp");
 
     consumer->send(CtrlMessage{
         "relay.open", njson{{"request_id", 20U}, {"service", "udp-session"}, {"protocol", "udp"}}});
@@ -377,9 +374,7 @@ asio::awaitable<void> verify_routing(asio::ssl::context &producer_context, asio:
             "Offline UDP consumed relay capacity");
 
     auto late_producer = co_await connect_control(producer_context, control_port);
-    late_producer->send(CtrlMessage{
-        "service.register", njson{{"request_id", 43U}, {"service", "udp-recovery"}, {"protocol", "udp"}}});
-    co_await receive_command(late_producer, "service.ok");
+    co_await test_service::register_one(*late_producer, 43, "udp-recovery", "udp");
     co_await require_no_control_message(late_producer, "Registration revived an offline UDP request");
 
     // The new request gets a real attach budget; a half-attached pair must expire.

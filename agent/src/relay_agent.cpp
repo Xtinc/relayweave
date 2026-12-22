@@ -62,6 +62,9 @@ AgentConfig load_agent_config(const std::filesystem::path &path)
         {
             throw std::runtime_error("root.services must be an array");
         }
+        if (services->size() > max_registration_services)
+            throw std::runtime_error("root.services exceeds the registration batch limit of " +
+                                     std::to_string(max_registration_services));
         std::unordered_set<std::string> names;
         for (std::size_t index = 0; index < services->size(); ++index)
         {

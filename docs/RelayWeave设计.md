@@ -435,21 +435,22 @@ RelayWeave 采用分布式的服务发现架构，服务注册在节点本地集
 
 #### 3.2.1 本机服务注册与注销 (RegistryMgr)
 
-- **服务声明**：运行在服务端侧的 Producer Agent 启动后，向其接入的 RelayNode 发送 `service.register` 报文，包含 `request_id`、服务名（`service`）与协议（`tcp`/`tls`/`udp`）；本地目标地址仅保存在 Agent 配置中。
-- **注册存储**：RelayNode 的 `RegistryMgr` 组件管理本机服务条目，为服务分配内部识别上下文，成功后向 Agent 回复 `service.ok`。若 Registry 检测到注册冲突或容量超限，回复 `service.error`；非法消息字段会在参数校验阶段抛出错误。
-- **控制断开**　Node 注销本连接的服务，取消仍在建立或运行的业务，并将离线通知发给其他节点。
+主控完成身份确认后，`AgentControl` 先发送一条 `service.register`，再在同一连接上发起服务发现。没有服务时跳过注册。Agent 最多声明 256 个服务，名称不能重复，目标地址仅保存在本地。注册不保证配置顺序，容量不足时不能依靠数组顺序决定哪些服务优先注册。
+
+Node 先校验整批请求，再由 `RegistryMgr` 逐项裁决。每个服务可独立成功或失败，单项冲突不会中断处理。同一会话重复注册同名同协议的服务仍然成功，不重复占用容量。Node 用一条 `service.result` 列出全部失败项，未列出的服务均已注册。主控断开时 Node 注销本连接的服务并关闭相关业务。
 
 **Producer 注册恢复**
 
-AgentControl 在 control_io 上为每个待确认或待重试的服务保存一条记录。每次提交使用新的 request_id，只有服务名、协议和当前请求号全部匹配的回复才生效。service.ok 移除记录。service.error 只处理注册，不影响同一 Agent 的消费端服务位置。Node 即时裁决，不保存失败请求，也不抢占已有服务。
+`AgentControl` 在 `control_io` 上维护一份待注册集合，与发现循环共用定时器。每批使用新的非零 `request_id`。5 秒内未收到有效结果时，Agent 用新请求号重发未确认的整批。过期回复、重复回复以及包含重复或不匹配服务标识的结果不能确认注册。收到有效结果后，Agent 移除成功项，5 秒后批量重试可恢复的失败项。
 
-| service.error 的 code | 当前主控连接上的处理 |
+| 失败项的 `code` | 当前主控连接上的处理 |
 |---|---|
-| name_conflict | 从第一次冲突起等待旧连接释放，窗口长度为 `channel.heartbeat_timeout_ms`。窗口内继续安排重试，窗口到期后收到冲突回复则停止 |
-| global_limit | 在每个发现周期重试，直至成功或连接关闭 |
-| session_limit、registry_stopped 或未知错误 | 记录错误，当前连接不再重试 |
+| `name_conflict` | 从该服务第一次冲突起，以 Agent 的 `channel.heartbeat_timeout_ms` 为窗口。窗口到期后再次收到冲突时，仅停止重试该服务 |
+| `global_limit` | 等待全局容量释放，不限重试次数 |
+| `session_limit`、`registry_stopped` | 停止当前连接的注册重试，保留已经成功的服务 |
+| 未知或缺少 `code` | 记录错误，仅停止重试该项。诊断文本不参与决策 |
 
-注册重试与服务发现共用 5 秒周期和 `discovery_timer_`。已发出请求的服务等待回复，只有明确可重试的失败才重新提交。纯 Producer 只探测主节点，在主控连接断开时移除目标，不轮询拓扑或服务位置。断线和停止清空注册记录，主控重新就绪后按配置顺序重新注册。缺少 `code` 时记录错误，不解析诊断文本。
+断开或停止时清空注册状态。主控重连并重新识别后再次提交全部服务。消费端独立轮询未解析的服务位置，注册成功时无需追加查询。纯 Producer 只探测主节点，不轮询拓扑或服务位置。
 
 #### 3.2.2 节点地址发布与 Agent 服务发现全流程
 
@@ -1821,7 +1822,7 @@ RelayAgent 负责声明导出的服务（`services`）或本地监听端口映�
 | **`channel.disconnect_timeout_ms`** | 正整数，默认 5000 | TLS 业务双向结束后，共享的关闭与载体 EOF 等待预算。 |
 | **`relay.udp_idle_timeout_ms`** | 正整数，默认 60000 | Consumer UDP 关联双向业务空闲期限；回收通过既有取消链路释放 Node/Producer 资源。 |
 | **`routing.max_nodes`** | 整数 (默认 4) | 单条路径允许的最大 Node 数，含入口和目的节点。 |
-| **`services`** | 数组 (Producer 配置) | 声明本机对外提供的真实后端服务。Agent 启动后自动向 Node 发起 `ServiceRegister`。 |
+| **`services`** | 数组 (Producer 配置) | 最多 256 项，服务名唯一。Agent 启动后自动向 Node 批量注册。 |
 | **`forwards`** | 数组 (Consumer 配置) | 声明本机需要监听的本地转发端口。当本地客户端连接进入时，触发选路与中继桥接。 |
 | **`forwards[].path`** | Node ID 数组 (默认 `[]`) | 可选完整优先路径，含入口与服务目的 Node；拓扑和探测判定可用时优先采用，否则自动选路。详见 §4.3.4。 |
 
@@ -1928,9 +1929,8 @@ Node 地址元数据统一为 `network_ports: [{label, address}, ...]`，遵守 
 | `0x06000008` | `ServerStatusReported` | `"server.status.reported"` | 集群状态回复 |
 | `0x06000009` | `ServerTraffic` | `"server.traffic"` | 流量统计查询 |
 | `0x0600000A` | `ServerTrafficReported` | `"server.traffic.reported"` | 流量统计回复 |
-| `0x07000001` | `ServiceRegister` | `"service.register"` | Producer Agent 向 Node 注册服务 |
-| `0x07000002` | `ServiceOk` | `"service.ok"` | 服务注册成功回复 |
-| `0x07000003` | `ServiceError` | `"service.error"` | 服务注册失败回复 |
+| `0x07000001` | `ServiceRegister` | `"service.register"` | Producer Agent 向 Node 批量注册服务 |
+| `0x07000002` | `ServiceResult` | `"service.result"` | 批量注册结果，包含全部失败项 |
 | `0x07000004` | `ServiceLookup` | `"service.lookup"` | Consumer Agent 查询服务位置 |
 | `0x07000005` | `ServiceLocated` | `"service.located"` | 返回服务所在的宿主 Node 信息 |
 | `0x07000006` | `ServiceList` | `"service.list"` | 服务列表查询 |
@@ -2143,29 +2143,38 @@ Commit、Close 和以上回复均不携带 path、addresses、links、transport�
 
 #### A.2.4 Service 服务注册与发现消息 (Agent <-> Node)
 
-##### 1. `service.register` (Producer Agent -> Node)
+##### 1. `service.register` 与 `service.result`
+
+Agent 发送 1 至 256 个服务，每项包含唯一的服务名和协议（`tcp`、`tls` 或 `udp`）。Node 和 Agent 需同步升级。
+
 ```json
 {
   "command": "service.register",
   "params": {
     "request_id": 1,
-    "service": "prod-ssh",
-    "protocol": "tcp"
+    "services": [
+      {"service": "prod-ssh", "protocol": "tcp"},
+      {"service": "prod-dns", "protocol": "udp"}
+    ]
   }
 }
 ```
 
-注册回复回显 request_id、service、protocol。失败回复还包含稳定的 code 和诊断文本 reason，恢复策略见 §3.2.1。
+Node 回显 `request_id` 并返回 `errors` 数组。全部成功时数组为空。下例中 `prod-dns` 已注册，`prod-ssh` 名称冲突。恢复策略见 §3.2.1。
 
 ```json
 {
-  "command": "service.error",
+  "command": "service.result",
   "params": {
     "request_id": 1,
-    "service": "prod-ssh",
-    "protocol": "tcp",
-    "code": "name_conflict",
-    "reason": "service name is already registered"
+    "errors": [
+      {
+        "service": "prod-ssh",
+        "protocol": "tcp",
+        "code": "name_conflict",
+        "reason": "service name is already registered"
+      }
+    ]
   }
 }
 ```

@@ -20,6 +20,9 @@ inline constexpr char relay_service_unavailable[] = "service unavailable";
 inline constexpr char relay_protocol_mismatch[] = "service protocol mismatch";
 inline constexpr char relay_stream_complete[] = "stream complete";
 
+// A single registration batch fits the largest supported Node registry.
+inline constexpr std::size_t max_registration_services = 256;
+
 enum class RelayProtocol
 {
     Tcp,
@@ -109,9 +112,8 @@ enum class CtrlCommand : std::uint32_t
 
     Service = 0x07000000u,
     ServiceRegister,
-    ServiceOk,
-    ServiceError,
-    ServiceLookup,
+    ServiceResult,
+    ServiceLookup = 0x07000004u,
     ServiceLocated,
     ServiceList,
     ServiceListed,

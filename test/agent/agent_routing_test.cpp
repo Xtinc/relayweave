@@ -343,6 +343,16 @@ int main()
         const auto write_settings = [&] { std::ofstream file(temporary); file << settings; };
         write_settings();
         require(load_agent_config(temporary).network_label == "default", "Missing Agent network label did not default");
+        for (std::size_t i = 0; i < max_registration_services; ++i)
+            settings["services"].push_back(Json{{"name", "service-" + std::to_string(i)}, {"protocol", "tcp"},
+                                                {"target_host", "127.0.0.1"}, {"target_port", 80}});
+        write_settings();
+        require(load_agent_config(temporary).services.size() == max_registration_services, "Full batch rejected");
+        settings["services"].push_back(Json{{"name", "extra"}, {"protocol", "tcp"},
+                                            {"target_host", "127.0.0.1"}, {"target_port", 80}});
+        write_settings();
+        rejects([&] { load_agent_config(temporary); }, "Oversized registration batch accepted");
+        settings.erase("services");
         settings["network_label"] = "lo:host-a";
         write_settings();
         require(load_agent_config(temporary).network_label == "lo:host-a", "Agent network label was not parsed");

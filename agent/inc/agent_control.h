@@ -31,9 +31,9 @@ class AgentControl
      */
     AgentControl(asio::any_io_executor control_executor, asio::any_io_executor transfer_executor,
                  const AgentConfig &config, NodeConnection &connection, AgentRouting &routing, Forwarder &forwarder);
-    /** @brief Start shared registration and discovery maintenance after the primary connection starts. */
+    /** @brief Start registration, probe and discovery maintenance. */
     void start();
-    /** @brief Cancel registration retries and discovery on control_io. */
+    /** @brief Clear pending registrations and stop discovery on control_io. */
     void stop();
     /**
      * @brief Drain discovery on control_io after the owner requests control and routing shutdown.
@@ -53,11 +53,9 @@ class AgentControl
     asio::awaitable<RelaySelection> select_relay(ServiceKey service, std::string destination,
                                                  std::chrono::steady_clock::time_point deadline,
                                                  std::vector<std::string> path = {});
-    /** @brief Register services and start discovery after primary identification on control_io. */
+    /** @brief Submit the initial registration batch before discovery on the identified primary. */
     void connection_ready();
-    /**
-     * @brief Drop pending registrations and discovery state and notify Forwarder of primary disconnection.
-     */
+    /** @brief Drop registration and discovery state and notify Forwarder of primary disconnection. */
     void connection_closed();
     /**
      * @brief Match discovery/control responses or post business messages to Forwarder.
@@ -67,22 +65,24 @@ class AgentControl
 
   private:
     using Clock = std::chrono::steady_clock;
-    /** @brief Track one registration on control_io until success, terminal rejection or disconnect. */
-    struct Registration
+    /** @brief Track a pending lookup or its resolved destination. */
+    struct ServiceLocation
     {
-        std::uint64_t request = 0; // Zero schedules a retry on the next discovery tick.
-        Clock::time_point conflict_deadline = Clock::time_point::max();
+        std::uint64_t request = 0;
+        std::string node;
+        std::string address;
     };
-    /** @brief Send a fresh request over the identified primary, suspending retries until its reply. */
-    void register_service(const ServiceKey &service, Registration &registration);
-    /** @brief Match a registration response and schedule only recoverable rejections. */
-    void registration_reply(CtrlCommand command, const njson &params);
-    /** @brief Share one timer between Producer retries and optional Consumer discovery. */
+    /** @brief Submit the pending batch on the identified primary and arm its reply deadline. */
+    void send_registration(Clock::time_point now);
+    /** @brief Consume one matching result, retaining only retryable failures. */
+    void registration_result(const njson &params, Clock::time_point now);
+    void clear_registration();
+    /** @brief Share one timer between Producer retries, probe refresh and Consumer discovery. */
     asio::awaitable<void> discovery_loop();
-    /** @brief Query unresolved services through an identified primary on control_io. */
-    void query_services(bool refresh = false);
-    /** @brief Request a fresh topology snapshot unless one is already pending. */
-    void query_topology();
+    /** @brief Poll unresolved services and topology on connection and at each discovery interval. */
+    void poll_discovery();
+    /** @brief Replace a stale location or outstanding request with a fresh lookup on the identified primary. */
+    void request_location(const ServiceKey &service, ServiceLocation &location);
     /** @brief Derive required probe targets from primary and discovered service locations. */
     void update_probe_targets();
     /** @brief Apply a matching service location and publish its availability. */
@@ -96,14 +96,11 @@ class AgentControl
     Forwarder &forwarder_;
     NodeConnection &connection_;
     asio::steady_timer discovery_timer_;
-    std::unordered_map<ServiceKey, Registration> registrations_;
-    /** @brief Preserve discovery correlation and the destination endpoint independently of the primary connection. */
-    struct ServiceLocation
-    {
-        std::uint64_t request = 0;
-        std::string node;
-        std::string address;
-    };
+    // All pending services share one request. Each conflict has its own absolute deadline.
+    std::unordered_map<ServiceKey, Clock::time_point> registrations_;
+    std::uint64_t registration_request_ = 0;
+    // Only an identified primary with pending services has a finite reply or retry deadline.
+    Clock::time_point registration_due_ = Clock::time_point::max();
     std::unordered_map<ServiceKey, ServiceLocation> service_locations_;
     std::uint64_t next_request_id_ = 1;
     AsyncEvent discovery_done_;

@@ -21,7 +21,7 @@ NodeLinkMgr 直接持有 protocol/FlowProtocol；协议服务持有 lnk_channel 
 protocol/message 定义 Node 固定二进制帧，业务载荷不经过 JSON/CBOR。
 控制通知使用有界协程收发接口，数据域直接逐跳分派，不通过模块回调注册。
 Flow 提交后不做周期续租。主控断开时注销该连接的服务并关闭相关业务。Agent 自动重连，重新注册和发现服务，新业务重新建流。
-Producer 注册失败由 Agent 按 `service.error.code` 分类处理。容量不足时每 5 秒重试，名称冲突受心跳超时窗口限制。详见[控制消息与会话管理](docs/RelayWeave设计.md#d2-控制消息与会话管理)。
+Producer 在主控就绪后批量注册最多 256 个服务，Node 用一条回复列出所有失败项。Agent 每 5 秒仅重试待确认或可恢复的服务，名称冲突按各自的心跳超时窗口处理。Node 和 Agent 需同步升级。详见[服务注册与注销](docs/RelayWeave设计.md#321-本机服务注册与注销-registrymgr)。
 路径超时用于建立阶段和关闭确认。Agent 的 Consumer UDP 关联默认空闲 60 秒回收。NodeLink 与集群控制连接分别用心跳检测失联。
 NodeSession 保存共同状态、取消和数据任务所有权；SingleSession、MultiSession 在 control_io 各自以完整 run 负责业务、错误首因和收尾，多跳首尾通过集群单播通信。
 RelayNode 直接持有唯一 RegistryMgr 和 NodeSession 容器，负责全局业务创建、查找分派和停止排空；两个具体会话各自主持完整生命周期。

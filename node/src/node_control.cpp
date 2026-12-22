@@ -4,6 +4,7 @@
 #include "topology.h"
 #include <algorithm>
 #include <set>
+#include <unordered_map>
 
 static void validate_server_status(const njson &params, std::string_view location)
 {
@@ -132,7 +133,7 @@ bool NodeControl::handle_client(SessionId id, const ControlSessionPtr &session, 
     switch (command)
     {
     case CtrlCommand::ServiceRegister:
-        register_service(id, session, params);
+        register_services(id, session, params);
         break;
     case CtrlCommand::ServerIdentify: {
         auto reply = network_ports_.to_params();
@@ -228,34 +229,42 @@ ControlSessionPtr NodeControl::prepare_client_reply(CtrlMessage &reply, std::str
     return session;
 }
 
-void NodeControl::register_service(SessionId id, const ControlSessionPtr &session, const njson &params)
+void NodeControl::register_services(SessionId id, const ControlSessionPtr &session, const njson &params)
 {
-    const auto request_id = config::require_unsigned(params, "request_id");
-    const auto service = config::message_service(params);
-    const auto protocol = config::message_protocol(params);
-    const auto result = registry_.register_service(id, service, protocol);
-    if (result != RegistryMgr::Result::Registered)
+    const auto request_id = config::require_unsigned(params, "request_id", true);
+    const auto &services = params.at("services");
+    if (!services.is_array() || services.empty() || services.size() > max_registration_services)
+        throw std::invalid_argument("Invalid service.register batch size");
+
+    // Validate the complete batch before changing the registry. Ownership is keyed by name alone.
+    std::unordered_map<std::string, RelayProtocol> batch;
+    for (const auto &item : services)
     {
-        const auto [code, reason] = RegistryMgr::describe(result);
-        journal_.record(NodeJournal::Level::Warn, "service.rejected",
-                        {reason, " · ", service, "/", relay_protocol_name(protocol)});
-        PROXY_ERROR_PRINT("Service rejected service=%s/%s session_id=%llu reason=%.*s", service.c_str(),
-                          relay_protocol_name(protocol).data(), static_cast<unsigned long long>(id),
-                          static_cast<int>(reason.size()), reason.data());
-        session->send(CtrlMessage{CtrlCommand::ServiceError, njson{{"request_id", request_id},
-                                                                   {"service", service},
-                                                                   {"protocol", relay_protocol_name(protocol)},
-                                                                   {"code", code},
-                                                                   {"reason", reason}}});
-        return;
+        if (!batch.emplace(config::message_service(item), config::message_protocol(item)).second)
+            throw std::invalid_argument("Duplicate service.register name");
     }
 
-    PROXY_INFO_PRINT("Service registered service=%s/%s session_id=%llu peer=%.*s", service.c_str(),
-                     relay_protocol_name(protocol).data(), static_cast<unsigned long long>(id),
-                     static_cast<int>(session->peer().size()), session->peer().data());
-    session->send(CtrlMessage{
-        CtrlCommand::ServiceOk,
-        njson{{"request_id", request_id}, {"service", service}, {"protocol", relay_protocol_name(protocol)}}});
+    auto errors = njson::array();
+    for (const auto &[service, protocol] : batch)
+    {
+        const auto result = registry_.register_service(id, service, protocol);
+        const auto protocol_name = relay_protocol_name(protocol);
+        if (result == RegistryMgr::Result::Registered)
+        {
+            PROXY_INFO_PRINT("Service registered service=%s/%s session_id=%llu peer=%.*s", service.c_str(),
+                             protocol_name.data(), static_cast<unsigned long long>(id),
+                             static_cast<int>(session->peer().size()), session->peer().data());
+            continue;
+        }
+
+        const auto [code, reason] = RegistryMgr::describe(result);
+        journal_.record(NodeJournal::Level::Warn, "service.rejected", {reason, " · ", service, "/", protocol_name});
+        PROXY_ERROR_PRINT("Service rejected service=%s/%s session_id=%llu reason=%.*s", service.c_str(),
+                          protocol_name.data(), static_cast<unsigned long long>(id),
+                          static_cast<int>(reason.size()), reason.data());
+        errors.push_back(njson{{"service", service}, {"protocol", protocol_name}, {"code", code}, {"reason", reason}});
+    }
+    session->send(CtrlMessage{CtrlCommand::ServiceResult, njson{{"request_id", request_id}, {"errors", std::move(errors)}}});
 }
 
 void NodeControl::locate_service(SessionId id, const ControlSessionPtr &session, const njson &params)

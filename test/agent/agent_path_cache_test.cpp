@@ -169,8 +169,8 @@ class ControlPeer
 
     asio::awaitable<void> barrier(const LogCapture &logs)
     {
-        const auto marker = "cache-test-barrier-" + std::to_string(++barriers_);
-        channel->send(CtrlMessage{CtrlCommand::ServiceError, njson{{"reason", marker}}});
+        const auto marker = "Unmatched registration result request=" + std::to_string(++barriers_);
+        channel->send(CtrlMessage{CtrlCommand::ServiceResult, njson{{"request_id", barriers_}, {"errors", njson::array()}}});
         co_await wait_for([&] { return logs.read().find(marker) != std::string::npos; },
                           "Agent did not process the control-message barrier");
     }
@@ -196,6 +196,8 @@ class ControlPeer
     tcp::acceptor acceptor;
     std::string host;
     std::shared_ptr<TLSChannel> channel;
+    std::size_t registrations = 0;
+    bool lookup_before_registration = false;
     std::size_t lookups = 0;
     std::size_t identifications = 0;
     std::size_t opens = 0;
@@ -220,7 +222,14 @@ class ControlPeer
                     current->send(CtrlMessage{CtrlCommand::ServerIdentified, njson{{"node_id", "cache-node"}, {"network_ports", test_node_address("unresolved.invalid").to_params().at("network_ports")}}});
                     ++identifications;
                     break;
+                case CtrlCommand::ServiceRegister:
+                    ++registrations;
+                    current->send(CtrlMessage{CtrlCommand::ServiceResult,
+                                              njson{{"request_id", params.at("request_id")}, {"errors", njson::array()}}});
+                    break;
                 case CtrlCommand::ServiceLookup: {
+                    if (params.at("service") == "first" && registrations != identifications)
+                        lookup_before_registration = true;
                     auto located = params;
                     located["node_id"] = "cache-node";
                     located.update(test_node_address("unresolved.invalid").to_params());
@@ -289,6 +298,8 @@ asio::awaitable<void> verify_cache(ControlPeer &peer, std::shared_ptr<RelayAgent
     co_await wait_for([&] { return peer.lookups == 2 && peer.topology_request != 0; }, "Service discovery timed out");
     co_await peer.barrier(logs);
     co_await open_batch(ports);
+    require(peer.registrations == 1 && !peer.lookup_before_registration && peer.lookups == 2,
+            "Local service lookup preceded registration or was sent twice");
     require(peer.opens == 8, "Batch did not reach both service accept loops");
     logs.expect_calculations(1);
 
@@ -396,6 +407,7 @@ int main()
         config.reconnect_initial_delay = 300ms;
         config.reconnect_max_delay = 300ms;
         config.channel.disconnect_timeout = 500ms;
+        config.services = {{"first", "127.0.0.1", 1, RelayProtocol::Tcp}};
         config.forwards = {{"first", "127.0.0.1", ports[0], RelayProtocol::Tcp},
                            {"second", "127.0.0.1", ports[1], RelayProtocol::Tls}};
         auto agent = std::make_shared<RelayAgent>(control_io, transfer_io, client_context, std::move(config));
