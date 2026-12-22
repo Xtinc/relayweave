@@ -232,13 +232,13 @@ def _hop_pairs(stations):
     return [tuple(sorted(pair)) for pair in zip(stations, stations[1:])]
 
 
-def _label(name: str, max_width: float = 168) -> tuple[str, float]:
+def _label(name: str) -> tuple[str, float]:
     """Bound labels by display width, including wide Unicode Node names."""
     text, width = "", 0
     for character in name:
         advance = (12 if not character.isascii() or character in "MW@" else
                    3.6 if character in "il.,:;!'| " else 9 if character.isupper() else 7.2)
-        if width + advance > max_width:
+        if width + advance > 168:
             return text + "…", width + 12
         text += character
         width += advance
@@ -270,9 +270,9 @@ def _compact_path(points: list[tuple[float, float]]) -> list[tuple[float, float]
     return compact
 
 
-def _rounded_path(points: list[tuple[float, float]], offset: float = 0) -> str:
+def _rounded_path(points: list[tuple[float, float]]) -> str:
     """Round every actual turn after removing redundant points and tiny spurs."""
-    return _primitive_path(_path_primitives(points), offset)
+    return _primitive_path(_path_primitives(points))
 
 
 def _path_primitives(points):
@@ -471,7 +471,7 @@ def _clear_corridor(start, end, obstacles, occupied):
 
 
 def _metro_path(start: tuple[float, float], end: tuple[float, float],
-                obstacles: list[tuple[float, float, float]], *, occupied=()) -> tuple[str, list[tuple[float, float]]]:
+                obstacles: list[tuple[float, float, float]], occupied) -> list[tuple[float, float]]:
     """Prefer one simple metro track; avoid symbols without detouring around text."""
     x1, y1 = start
     x2, y2 = end
@@ -482,19 +482,20 @@ def _metro_path(start: tuple[float, float], end: tuple[float, float],
     def vertical(bend):
         return _compact_path([start, (x1, bend), (x2, bend), end])
 
-    if y1 == y2:
-        points = vertical(y1)
-    elif x1 == x2:
-        points = horizontal(x1)
-    elif abs(x2 - x1) >= abs(y2 - y1):
-        points = horizontal((x1 + x2) / 2)
-    else:
-        points = vertical((y1 + y2) / 2)
+    def best_clear(candidates):
+        clear = (path for path in candidates
+                 if not _symbol_collisions(path, obstacles) and not _corridor_overlap(path, occupied))
+        return min(clear, default=None, key=lambda path: (
+            len(path), sum(math.dist(a, b) for a, b in zip(path, path[1:]))))
 
-    candidates = [_compact_path([start, (x1, y2), end]),
-                  _compact_path([start, (x2, y1), end]), points]
-    if all(_symbol_collisions(candidate, obstacles) or _corridor_overlap(candidate, occupied)
-           for candidate in candidates):
+    if y1 == y2 or x1 == x2:
+        candidates = [_compact_path([start, end])]
+    else:
+        middle = horizontal((x1 + x2) / 2) if abs(x2 - x1) >= abs(y2 - y1) else vertical((y1 + y2) / 2)
+        candidates = [[start, (x1, y2), end], [start, (x2, y1), end], middle]
+
+    points = best_clear(candidates)
+    if points is None:
         xs = [min(x1, x2) - TURN_RADIUS * 2, (x1 + x2) / 2, max(x1, x2) + TURN_RADIUS * 2]
         ys = [min(y1, y2) - TURN_RADIUS * 2, (y1 + y2) / 2, max(y1, y2) + TURN_RADIUS * 2]
         if obstacles:
@@ -507,13 +508,8 @@ def _metro_path(start: tuple[float, float], end: tuple[float, float],
                 xs.extend((a[0] - CORRIDOR_GAP, a[0] + CORRIDOR_GAP))
             else:
                 ys.extend((a[1] - CORRIDOR_GAP, a[1] + CORRIDOR_GAP))
-        candidates.extend([horizontal(bend) for bend in xs] + [vertical(bend) for bend in ys])
-    points = min(candidates, key=lambda candidate: (_symbol_collisions(candidate, obstacles),
-                 _corridor_overlap(candidate, occupied), len(candidate),
-                 sum(math.dist(a, b) for a, b in zip(candidate, candidate[1:]))))
-    if _symbol_collisions(points, obstacles) or _corridor_overlap(points, occupied):
-        points = _clear_corridor(start, end, obstacles, occupied)
-    return _rounded_path(points), points
+        points = best_clear([horizontal(bend) for bend in xs] + [vertical(bend) for bend in ys])
+    return points or _clear_corridor(start, end, obstacles, occupied)
 
 
 def _route_hop(left, right, positions, hops):
@@ -539,14 +535,14 @@ def _route_hop(left, right, positions, hops):
     obstacles = [*unrelated, *((*positions[key], _symbol_radius(key))
                                for key in (left, right) if key.startswith("node:"))]
     try:
-        _, middle = _metro_path(entry, exit_port, obstacles, occupied=occupied)
+        middle = _metro_path(entry, exit_port, obstacles, occupied)
         points = _compact_path([start, *middle, end])
     except MetroRoutingError:
         # A long approach arm can be blocked while the station itself remains
         # reachable. Search from its center rather than emit an invalid track.
-        points = _clear_corridor(start, end, unrelated, occupied)
+        points = None
     # Validate the whole path, including approach arms outside the port search.
-    if _symbol_collisions(points, unrelated) or _corridor_overlap(points, occupied):
+    if points is None or _symbol_collisions(points, unrelated) or _corridor_overlap(points, occupied):
         points = _clear_corridor(start, end, unrelated, occupied)
     return _rounded_path(points), points
 
@@ -603,7 +599,8 @@ class FlowMapRenderer:
         self._known_agents = {}
         self._next_node_slot = 0
 
-    def render(self, snapshot: dict, service: str = "", protocol: str = "", *, topology: dict | None = None) -> dict:
+    def render(self, snapshot: dict, service: str = "", protocol: str = "", *,
+               topology: dict | None = None, centerlines: bool = False) -> dict:
         routes = [route for route in snapshot["routes"]
                   if (not service or route["service"] == service) and (not protocol or route["protocol"] == protocol)]
         members = {node["node_id"]: node for node in (topology or {}).get("nodes", [])}
@@ -655,7 +652,7 @@ class FlowMapRenderer:
                 "topology_age_s": (topology or {}).get("age_s"),
                 "shared_tracks": [{key: value for key, value in track.items() if key not in {"pieces", "path"}}
                                   for track in shared],
-                "svg": self._svg(geometry, stations, shared, routes)}
+                "svg": self._svg(geometry, stations, shared, routes, centerlines)}
 
     def _layout(self, routes: list[dict], node_ids, pairs) -> MetroGeometry:
         agents = {}
@@ -735,7 +732,7 @@ class FlowMapRenderer:
 
     @staticmethod
     def _svg(geometry: MetroGeometry, stations: list[dict], shared: list[dict],
-             routes: list[dict]) -> str:
+             routes: list[dict], centerlines: bool) -> str:
         positions, agents, hops, width, height = geometry
         nodes = {station["node_id"]: station for station in stations}
         svg = ET.Element("svg", {"xmlns": "http://www.w3.org/2000/svg", "class": "flow-svg",
@@ -752,17 +749,18 @@ class FlowMapRenderer:
                                                 "role": "button", "tabindex": "0",
                                                 "aria-label": f'{track["count"]} connections across {len(track["routes"])} routes'})
             ET.SubElement(group, "title").text = f'{track["count"]} connections across {len(track["routes"])} routes'
-            ET.SubElement(group, "path", {"d": track["path"], "class": "flow-track",
-                                           "stroke": "var(--flow-ring)", "stroke-width": f'{track["width"]:.6f}'})
-            cursor = -track["width"] / 2
-            for contribution in track["routes"]:
-                band_width = track["width"] * contribution["share"]
-                offset = cursor + band_width / 2
-                path = track["path"] if offset == 0 else _primitive_path(track["pieces"], offset)
-                ET.SubElement(group, "path", {"d": path,
-                                               "class": "flow-band", "data-route": contribution["id"],
-                                               "stroke": contribution["color"], "stroke-width": f"{band_width:.6f}"})
-                cursor += band_width
+            # The browser uses the hit path as its centerline and draws the lanes itself.
+            if not centerlines:
+                ET.SubElement(group, "path", {"d": track["path"], "class": "flow-track",
+                                              "stroke": "var(--flow-ring)", "stroke-width": f'{track["width"]:.6f}'})
+                cursor = -track["width"] / 2
+                for contribution in track["routes"]:
+                    band_width = track["width"] * contribution["share"]
+                    offset = cursor + band_width / 2
+                    path = track["path"] if offset == 0 else _primitive_path(track["pieces"], offset)
+                    ET.SubElement(group, "path", {"d": path, "class": "flow-band", "data-route": contribution["id"],
+                                                  "stroke": contribution["color"], "stroke-width": f"{band_width:.6f}"})
+                    cursor += band_width
             ET.SubElement(group, "path", {"d": track["path"], "class": "flow-hit"})
         for route in sorted(routes, key=lambda route: route["id"]):
             focus = ET.SubElement(layer, "g", {"class": "flow-route-focus", "data-focus-route": route["id"],
@@ -772,7 +770,8 @@ class FlowMapRenderer:
             visits = Counter(pairs)
             for left, pair in zip(keys, pairs):
                 path, points = hops[pair]
-                ET.SubElement(focus, "path", {"d": path, "class": "flow-focus-path"})
+                if not centerlines:
+                    ET.SubElement(focus, "path", {"d": path, "class": "flow-focus-path"})
                 ordered = points if pair[0] == left else list(reversed(points))
                 a, b = max(zip(ordered, ordered[1:]), key=lambda segment: math.dist(*segment))
                 fraction = 1 / 3 if visits[pair] > 1 else .5

@@ -82,7 +82,7 @@ asio::awaitable<void> verify_tcp_mss(asio::io_context &io)
     const auto initial = mss(first);
     require(initial > PathMTU::fallback - 40 && initial <= PathMTU::maximum - 40,
             "Cold connection did not use its first confirmed PMTU");
-    require(ICMP::measured(io, peer, ICMP::Clock::now()) == PathMTU::maximum, "Missing cold measurement");
+    require(ICMP::estimate_now(io.get_executor(), peer) == PathMTU::maximum, "Missing cold measurement");
 #if RELAYWEAVE_PLATFORM_LINUX
     require(mss(first_peer) > PathMTU::fallback - 40 && mss(first_peer) <= PathMTU::maximum - 40,
             "Cold connection did not advertise the measured MSS");
@@ -113,7 +113,6 @@ asio::awaitable<void> verify_cold_path(asio::io_context &io)
                                                  ICMP::estimate(peer, now + 2s));
     require(early == PathMTU::fallback, "An impatient waiter exceeded its setup budget");
     require(first == 1100 && second == first, "Cold waiters failed to share the working size");
-    require(ICMP::measured(io, peer, ICMP::Clock::now()) == first, "Partial measurement was not published");
     require(ICMP::estimate_now(io.get_executor(), peer) == first, "Flow did not reuse the confirmed size");
     require(ICMP::Clock::now() - now < 500ms, "Cold waiters waited for silent larger sizes");
 }
@@ -123,6 +122,13 @@ asio::awaitable<void> verify_silent_path(asio::io_context &io)
 {
     const auto peer = asio::ip::address_v4::loopback();
     const auto other = asio::ip::make_address_v4("127.0.0.2");
+    const auto start = ICMP::Clock::now();
+    require(co_await ICMP::estimate(peer, start + 3s) == PathMTU::fallback,
+            "Silent cold echo did not fall back");
+    require(co_await ICMP::estimate(peer, start + 3s) == PathMTU::fallback,
+            "Immediate retry invented a measurement");
+    require(ICMP::Clock::now() - start < 450ms, "Silent echo consumed the full two-round-trip budget");
+
     ICMP slow(io, 1100ms, 1s), fast(io, 2s, 30ms);
     slow.run({peer, other});
     fast.run({peer});

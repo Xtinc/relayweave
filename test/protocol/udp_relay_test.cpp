@@ -2,6 +2,7 @@
 #include "xfr_channel.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <future>
 #include <iostream>
@@ -91,6 +92,13 @@ struct Sockets
     }
 };
 
+// Build the expected wire bytes independently of the sender's encoder.
+auto fragment_header(std::uint32_t id, std::uint16_t offset, std::uint16_t total)
+{
+    const std::array<std::uint32_t, 2> words{htonl(id), htonl((std::uint32_t(offset) << 16) | total)};
+    return std::bit_cast<std::array<std::uint8_t, 8>>(words);
+}
+
 void fragment_wire_budget(bool producer, std::size_t budget)
 {
     asio::io_context io(1);
@@ -116,7 +124,7 @@ void fragment_wire_budget(bool producer, std::size_t budget)
         for (std::size_t offset = 0; offset < data.size(); offset += budget)
         {
             const auto size = receiver.receive(asio::buffer(wire));
-            const auto expected = UdpChannel::encode(id, offset, data.size());
+            const auto expected = fragment_header(id, offset, data.size());
             require(size == session.size() + expected.size() + std::min(budget, data.size() - offset),
                     "UDP send changed the negotiated fragment budget");
             require(std::equal(session.begin(), session.end(), wire.begin()) &&
@@ -131,7 +139,7 @@ void fragment_reassembly()
     constexpr auto budget = UdpLimits::smallest;
     Sockets sockets({budget, 800});
     const auto send = [&](std::uint32_t id, unsigned offset, unsigned length, unsigned total) {
-        const auto header = UdpChannel::encode(id, offset, total);
+        const auto header = fragment_header(id, offset, total);
         BytesBuf packet(sockets.header.begin(), sockets.header.end());
         packet.insert(packet.end(), header.begin(), header.end());
         for (unsigned i = 0; i < length; ++i)
@@ -147,7 +155,7 @@ void fragment_reassembly()
     };
 
     // Tail first, then a complete single packet while this assembly is still live.
-    constexpr auto first = UINT32_MAX - 1;
+    constexpr auto first = UINT32_MAX - 2;
     send(first, 1000, 1, 1001);
     send(first, 1000, 1, 1001);
     send(first, 0, budget, 1001);
@@ -168,16 +176,40 @@ void fragment_reassembly()
     send(1, 0, 0, 0);
     expect(1, 0);
 
-    // A newer fragmented datagram supersedes the old one, even across sequence wrap.
+    // An incomplete datagram survives a newer fragmented ID across wrap.
+    send(first + 1, 0, budget, 501);
     send(2, 0, budget, 501);
-    send(first, 500, 1, 501);
+    send(first + 1, 500, 1, 501);
+    expect(first + 1, 501);
+
+    // Two fragmented datagrams can finish in either order. Duplicates and
+    // conflicting headers must not overwrite the older assembly.
     send(3, 500, 1, 501);
+    send(2, 0, budget, 501);
+    send(2, 0, 1, 1);
+    send(2, 500, 2, 502);
     send(2, 500, 1, 501);
     send(3, 0, budget, 501);
+    expect(2, 501);
     expect(3, 501);
 
+    send(4, 500, 1, 501);
+    send(5, 0, budget, 501);
+    send(5, 500, 1, 501);
+    expect(5, 501);
+    send(4, 0, budget, 501);
+    expect(4, 501);
+
+    // A third assembly evicts only the oldest, and a late fragment cannot revive it.
+    for (unsigned id = 6; id <= 8; ++id)
+        send(id, 0, budget, 501);
+    for (unsigned id = 6; id <= 8; ++id)
+        send(id, 500, 1, 501);
+    expect(7, 501);
+    expect(8, 501);
+
     // Repeated losses must not block the next complete maximum-sized datagram.
-    for (unsigned id = 4; id < 16; ++id)
+    for (unsigned id = 9; id < 16; ++id)
         send(id, 0, budget, 501);
     constexpr auto maximum = DatagramHeader::maximum_user_payload;
     for (std::size_t offset = 0; offset < maximum; offset += budget)

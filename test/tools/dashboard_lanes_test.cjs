@@ -5,13 +5,9 @@ const {readFileSync} = require("node:fs");
 const {join} = require("node:path");
 const {runInNewContext} = require("node:vm");
 
-const html = readFileSync(join(__dirname, "../../dashboard/templates/dashboard.html"), "utf8");
-const start = html.indexOf("function parseTrackPieces(");
-const end = html.indexOf("function enhanceFlowSvg(", start);
-assert.ok(start >= 0 && end > start);
-const {parseTrackPieces, layoutFlowLanes, flowLanePoint, flowLanePath, planFlowLanes} = runInNewContext(
-  html.slice(start, end) + "\n({parseTrackPieces, layoutFlowLanes, flowLanePoint, flowLanePath, planFlowLanes})"
-);
+const lanes = {};
+runInNewContext(readFileSync(join(__dirname, "../../dashboard/templates/flow_lanes.js"), "utf8"), lanes);
+const {parseTrackPieces, layoutFlowLanes, flowLanePoint, flowLanePath, planFlowLanes} = lanes;
 
 function track(d, ...ids) {
   return {pieces: parseTrackPieces(d), ids};
@@ -26,8 +22,8 @@ test("two lanes to one keeps the straight route centered for either turn", () =>
     const straight = track("M0,40 L0,100", "a");
     const fork = track(`M0,40 Q0,60 ${20 * side},60 L${70 * side},60`, "b");
     layoutFlowLanes([stem, straight, fork], new Set());
-    assert.equal(flowLanePath(stem.pieces, "a"), "M0,0 L0,40");
-    assert.equal(flowLanePath(straight.pieces, "a"), "M0,40 L0,100");
+    assert.equal(flowLanePath(stem.pieces, "a", []), "M0,0 L0,40");
+    assert.equal(flowLanePath(straight.pieces, "a", []), "M0,40 L0,100");
     const x = offset(stem.pieces[0].b, "b");
     assert.ok(x * side > 0);
     assert.equal(offset(fork.pieces[0].a, "b"), x);
@@ -85,7 +81,7 @@ test("consecutive short bends preserve positive tangent lengths in both directio
   const shape = track("M0,0 L0,40 Q0,42 2,42 Q4,42 4,44 L4,80", "a", "b", "c", "d");
   layoutFlowLanes([shape], new Set());
   for (const id of shape.ids) {
-    const pieces = parseTrackPieces(flowLanePath(shape.pieces, id));
+    const pieces = parseTrackPieces(flowLanePath(shape.pieces, id, []));
     const [first, second] = pieces.slice(1, 3);
     assert.equal(first.start[0], first.ctrl[0]);
     assert.equal(first.ctrl[1], first.end[1]);
@@ -117,7 +113,7 @@ test("four lanes stay orthogonal through both station turns of a merged track", 
     layoutFlowLanes([trunk], new Set(["0,0", "100,0", "200,0"]));
     const rows = new Set();
     for (const id of trunk.ids) {
-      const path = parseTrackPieces(flowLanePath(trunk.pieces, id));
+      const path = parseTrackPieces(flowLanePath(trunk.pieces, id, []));
       assert.equal(path.length, 4);
       for (const [i, piece] of path.entries()) {
         const cross = i === 0 || i === 3 ? 0 : 1;

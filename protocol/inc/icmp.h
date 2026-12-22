@@ -48,9 +48,6 @@ class ICMP
     using Clock = std::chrono::steady_clock;
     using Duration = Clock::duration;
 
-    /** @brief Read a confirmed IPv4 MTU without starting I/O. Zero means unknown. */
-    static std::uint16_t measured(asio::execution_context &io, asio::ip::address_v4 peer, Clock::time_point now);
-
     /** @brief Use the cached MTU or start a shared cold lookup and immediately return the fallback. */
     static std::uint16_t estimate_now(asio::any_io_executor executor, asio::ip::address_v4 peer);
 

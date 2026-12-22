@@ -69,6 +69,7 @@ namespace
 using Clock = ICMP::Clock;
 using asio::ip::icmp;
 using asio::ip::address_v4;
+constexpr auto cold_lookup_budget = 500ms;
 
 // Quality sampling and connection setup share this entry on the probe executor.
 struct Peer
@@ -396,12 +397,22 @@ struct ICMP::Probes : asio::execution_context::service
         return peer;
     }
 
-    // A cached or in-flight result needs no dispatch, even for a burst of new Flows.
-    std::shared_ptr<Peer> ensure(asio::any_io_executor executor, address_v4 address, Clock::time_point now)
+    struct Estimate
+    {
+        std::uint16_t mtu = PathMTU::fallback;
+        std::shared_ptr<Peer> pending;
+    };
+
+    // Both callers use the same immediate answer. Only a bounded lookup waits for pending work.
+    Estimate ensure(asio::any_io_executor executor, address_v4 address, Clock::time_point now)
     {
         auto peer = lookup(address);
-        if (!peer || peer->mtu.measured(now) || peer->sampling || peer->mtu.pending())
-            return peer;
+        if (!peer)
+            return {};
+        if (const auto mtu = peer->mtu.measured(now))
+            return {mtu, {}};
+        if (peer->sampling || peer->mtu.pending())
+            return {.pending = std::move(peer)};
         if (now < peer->retry)
             return {};
         peer->retry = now + 5s;
@@ -413,40 +424,27 @@ struct ICMP::Probes : asio::execution_context::service
         {
             return {}; // Raw ICMP is optional for relay connections.
         }
-        ping(address, peer, 800ms);
-        return peer;
+        // Reserve the second round trip for size probes after the first echo.
+        ping(address, peer, cold_lookup_budget / 2);
+        return {.pending = peer->sampling ? std::move(peer) : nullptr};
     }
 };
 
-std::uint16_t ICMP::measured(asio::execution_context &io, address_v4 address, Clock::time_point now)
-{
-    const auto &peers = asio::use_service<Probes>(io).peers;
-    const auto it = peers.find(address);
-    return it == peers.end() ? 0 : it->second->mtu.measured(now);
-}
-
 std::uint16_t ICMP::estimate_now(asio::any_io_executor executor, address_v4 address)
 {
-    const auto now = Clock::now();
-    auto peer = asio::use_service<Probes>(executor.context()).ensure(executor, address, now);
-    const auto mtu = peer ? peer->mtu.measured(now) : 0;
-    return mtu ? mtu : PathMTU::fallback;
+    return asio::use_service<Probes>(executor.context()).ensure(executor, address, Clock::now()).mtu;
 }
 
 asio::awaitable<std::uint16_t> ICMP::estimate(address_v4 address, Clock::time_point deadline)
 {
     auto executor = co_await asio::this_coro::executor;
     const auto now = Clock::now();
-    auto peer = asio::use_service<Probes>(executor.context()).ensure(executor, address, now);
+    auto [initial, peer] = asio::use_service<Probes>(executor.context()).ensure(executor, address, now);
     if (!peer)
-        co_return PathMTU::fallback;
-    if (auto mtu = peer->mtu.measured(now))
-        co_return mtu;
-    if (!peer->sampling && !peer->mtu.pending())
-        co_return PathMTU::fallback;
+        co_return initial;
 
     // Allow two round trips. A short caller budget never cancels another waiter.
-    const auto until = std::min(now + 500ms, now + (deadline - now) / 3);
+    const auto until = std::min(now + cold_lookup_budget, now + (deadline - now) / 3);
     if (now < until)
     {
         const auto timer = peer->waiters.emplace(peer->waiters.end(), executor, until);
@@ -461,7 +459,7 @@ asio::awaitable<std::uint16_t> ICMP::estimate(address_v4 address, Clock::time_po
         }
     }
     const auto mtu = peer->mtu.measured(Clock::now());
-    co_return mtu ? mtu : PathMTU::fallback;
+    co_return mtu ? mtu : initial;
 }
 
 ICMP::ICMP(asio::io_context &io_context, Duration interval, Duration timeout)
@@ -571,7 +569,10 @@ std::optional<ICMP::Metrics> ICMP::metric(asio::ip::address_v4 destination, Cloc
         return std::nullopt;
     }
     const auto &state = found->second.state;
-    return Metrics{state.transmitted, state.quality.assess(now), measured(io_context_, destination, now)};
+    const auto &peers = asio::use_service<Probes>(io_context_).peers;
+    const auto peer = peers.find(destination);
+    const std::uint16_t mtu = peer == peers.end() ? 0 : peer->second->mtu.measured(now);
+    return Metrics{state.transmitted, state.quality.assess(now), mtu};
 }
 
 ICMP::History ICMP::history() const

@@ -17,7 +17,9 @@ browser dashboard.
 | `history_store.py`  | SQLite persistence and time-range/downsampled chart queries. |
 | `ip_location.py`    | Background public-IP geolocation, UNECE UN/LOCODE matching, and persistent caches. |
 | `dashboard.py`      | Single-process Waitress/Flask service: serves the page and `/api/snapshot`. |
-| `templates/dashboard.html` | Single-page dashboard: service traffic table, Node health metrics, queue-delay and per-service bandwidth charts. |
+| `templates/dashboard.html` | Page markup and initial theme selection. Flask includes the stylesheet and scripts in the same response. |
+| `templates/dashboard.css`, `templates/dashboard.js` | Page styles, polling, charts and interactive views. |
+| `templates/flow_lanes.js` | Parallel route geometry shared by the browser and lane tests. |
 
 Browser responses negotiate gzip through the standard `Accept-Encoding`
 header.  The first `/api/snapshot` request returns the selected history
@@ -266,9 +268,10 @@ SVG. [`test_flow_map.py`](test_flow_map.py) checks the following contracts:
 
 #### Interactive route lanes
 
-The browser uses the server's centerlines and route IDs to lay out parallel
-lanes in [dashboard.html](templates/dashboard.html). The widths and shares in
-steps 5 and 6 describe the original SVG and remain available in the API.
+The browser requests `flow_centerlines=1` and uses the server's centerlines and
+route IDs to lay out parallel lanes in [flow_lanes.js](templates/flow_lanes.js).
+This skips server rendering of color bands and selection paths. The default
+API response still includes the full SVG with the widths and shares in steps 5 and 6.
 
 - Join matching routes on the same axis at all vertices, including interior
   branches and stations. Each route keeps one transverse coordinate for the

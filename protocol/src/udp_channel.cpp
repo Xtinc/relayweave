@@ -16,6 +16,13 @@ std::uint32_t read32(Bytes frame)
 {
     return (std::uint32_t(read16(frame, 0)) << 16) | read16(frame, 2);
 }
+
+std::array<std::uint8_t, UdpLimits::header> encode_fragment(std::uint32_t id, std::uint16_t offset, std::uint16_t total)
+{
+    using Byte = std::uint8_t;
+    return {Byte(id >> 24), Byte(id >> 16), Byte(id >> 8), Byte(id),
+            Byte(offset >> 8), Byte(offset), Byte(total >> 8), Byte(total)};
+}
 }
 
 void UdpChannel::configure(DatagramHeader::Buffer header, std::size_t limit)
@@ -44,14 +51,6 @@ void UdpChannel::activate(Socket &socket, const UdpLimits &limits, bool producer
     PROXY_DEBUG_PRINT("UDP fragment budgets forward=%u reverse=%u", unsigned(limits.forward), unsigned(limits.reverse));
 }
 
-std::array<std::uint8_t, UdpLimits::header> UdpChannel::encode(std::uint32_t id, std::uint16_t offset,
-                                                               std::uint16_t total)
-{
-    using Byte = std::uint8_t;
-    return {Byte(id >> 24), Byte(id >> 16), Byte(id >> 8), Byte(id),
-            Byte(offset >> 8), Byte(offset), Byte(total >> 8), Byte(total)};
-}
-
 asio::awaitable<bool> UdpChannel::send(Socket &socket, Bytes payload)
 {
     if (payload.size() > limit_)
@@ -74,7 +73,7 @@ asio::awaitable<bool> UdpChannel::send(Socket &socket, Bytes payload)
     {
         const auto length = std::min(budget, payload.size() - offset);
         if (send_budget_)
-            fragment = encode(sequence_, offset, payload.size());
+            fragment = encode_fragment(sequence_, offset, payload.size());
         buffers[2] = asio::buffer(payload.subspan(offset).data(), length);
         auto [error, sent] = co_await socket.async_send(buffers, use_nothrow_awaitable);
         if (error == asio::error::message_size)
@@ -108,15 +107,16 @@ std::optional<asio::const_buffer> UdpChannel::Receiver::accept(Bytes frame)
     if (!id || last == id || total > channel_.limit_)
         return {};
 
-    // Serial comparisons are valid within half the 32-bit sequence space.
-    const auto distance = static_cast<std::int32_t>(id - id_);
+    // Only an already active ID may use the previous slot. New IDs always start in current_.
+    auto &slot = id == previous_.id ? previous_ : current_;
+    const auto distance = static_cast<std::int32_t>(id - current_.id);
     if (total <= budget)
     {
-        if (offset || payload.size() != total || id == id_)
+        if (offset || payload.size() != total || id == slot.id)
             return {};
         // Retire a stale fragment ID well before a long run of single packets crosses that boundary.
         if (distance > INT32_MAX / 2)
-            id_ = 0;
+            current_.id = previous_.id = 0;
         last = id;
         return asio::buffer(payload.data(), payload.size());
     }
@@ -124,34 +124,41 @@ std::optional<asio::const_buffer> UdpChannel::Receiver::accept(Bytes frame)
     // Validate the entire fragment before allowing it to displace an incomplete datagram.
     if (offset >= total || offset % budget || payload.size() != std::min<std::size_t>(budget, total - offset))
         return {};
-    if (id != id_)
+    if (id != slot.id)
     {
-        if (id_ && distance < 0)
+        if (current_.id && distance < 0)
             return {};
-        id_ = id;
-        total_ = total;
-        received_ = 0;
-        fragments_.reset();
+        // Keep the preceding fragmented datagram only while it is incomplete.
+        // Swap ownership, never the payload. In-order traffic reuses one buffer.
+        if (current_.id && current_.received != current_.total)
+            std::swap(current_, previous_);
+        else
+            previous_.id = 0;
+        current_.id = id;
+        current_.total = total;
+        current_.received = 0;
+        current_.fragments.reset();
     }
 
     const auto index = offset / budget;
-    if (total != total_ || fragments_[index])
+    if (total != slot.total || slot.fragments[index])
         return {};
-    fragments_[index] = true;
-    std::copy(payload.begin(), payload.end(), datagram_.begin() + offset);
-    received_ += payload.size();
-    if (received_ != total)
+    slot.fragments[index] = true;
+    auto &datagram = slot.buffer();
+    std::copy(payload.begin(), payload.end(), datagram.begin() + offset);
+    slot.received += payload.size();
+    if (slot.received != total)
         return {};
 
     last = id;
-    return asio::buffer(datagram_, total);
+    return asio::buffer(datagram, total);
 }
 
 asio::awaitable<asio::const_buffer> UdpChannel::Receiver::receive(Socket &socket)
 {
     const auto &header = channel_.header_;
     const bool framed = channel_.receive_budget_ != 0;
-    auto *data = framed ? packet_.data() : datagram_.data();
+    auto *data = framed ? packet_.data() : current_.buffer().data();
     const auto limit = header.size() + (framed ? UdpLimits::header + channel_.receive_budget_ : channel_.limit_);
     const auto buffer = asio::buffer(data, limit + 1);
     for (;;)

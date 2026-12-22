@@ -284,6 +284,14 @@ class DashboardConfigTest(unittest.TestCase):
         disabled = client.get("/", headers={"Accept-Encoding": "gzip;q=0"})
         self.assertNotIn("Content-Encoding", disabled.headers)
 
+    def test_dashboard_page_inlines_assets_without_jinja_parsing(self) -> None:
+        client = dashboard_module.app.test_client()
+        marker = "/* {{ literal }} {% if %} {# comment #} */"
+        with patch.object(dashboard_module, "_template_asset", return_value=dashboard_module.Markup(marker)):
+            response = client.get("/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data.decode("utf-8").count(marker), 3)
+
     def test_invalid_flow_filters_are_rejected_before_snapshot(self) -> None:
         with patch.object(dashboard_module, "_client") as collector:
             http = dashboard_module.app.test_client()

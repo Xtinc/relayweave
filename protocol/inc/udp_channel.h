@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <asio.hpp>
 #include <bitset>
+#include <memory>
 
 /** @brief Carry directional fragment payload budgets on the existing attachment and ready messages.
  * Zero in both directions selects legacy unframed datagrams. Values always use Consumer perspective. */
@@ -106,21 +107,25 @@ class UdpChannel
         const UdpChannel &channel_;
         // Receive one extra byte to distinguish oversized datagrams from a full buffer.
         std::array<std::uint8_t, DatagramHeader::length + UdpLimits::header + UdpLimits::largest + 1> packet_;
-        std::array<std::uint8_t, DatagramHeader::maximum_wire_payload + 1> datagram_;
+        struct Assembly
+        {
+            using Buffer = std::array<std::uint8_t, DatagramHeader::maximum_wire_payload + 1>;
+            std::unique_ptr<Buffer> data;
+            std::uint32_t id = 0;
+            std::uint16_t total = 0;
+            std::uint16_t received = 0;
+            std::bitset<UdpLimits::routed_burst> fragments;
 
-        // A single-packet datagram can pass through without disturbing the current assembly.
-        std::uint32_t id_ = 0;
-        std::uint16_t total_ = 0;
-        std::uint16_t received_ = 0;
-        std::bitset<UdpLimits::routed_burst> fragments_;
+            Buffer &buffer()
+            {
+                if (!data)
+                    data = std::make_unique_for_overwrite<Buffer>();
+                return *data;
+            }
+        };
+        Assembly current_, previous_;
         std::array<std::uint32_t, 64> completed_{};
     };
-
-    /** @brief Encode one fragment header in network order.
-     * @param id Nonzero datagram sequence. @param offset First user byte. @param total Original user bytes.
-     * @return Eight wire bytes. */
-    static std::array<std::uint8_t, UdpLimits::header> encode(std::uint32_t id, std::uint16_t offset,
-                                                             std::uint16_t total);
 
   private:
     DatagramHeader::Buffer header_{};
