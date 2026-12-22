@@ -7,6 +7,7 @@
 #include "relay_agent.h"
 #include "relay_node.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -16,6 +17,7 @@
 #include <limits>
 #include <memory>
 #include <openssl/ssl.h>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -135,12 +137,24 @@ asio::awaitable<tcp::socket> connect_relay_half(const std::shared_ptr<TLSChannel
     co_return std::move(socket);
 }
 
-asio::awaitable<njson> relay_status(const std::shared_ptr<TLSChannel> &channel, std::uint64_t request)
+asio::awaitable<njson> relay_status(const std::shared_ptr<TLSChannel> &channel, std::uint64_t request,
+                                   std::optional<int> expected_rejections = std::nullopt)
 {
-    channel->send(CtrlMessage{"server.cluster", njson{{"request_id", request}}});
-    const auto response = co_await receive_command(channel, "server.status.reported");
+    njson query{{"request_id", request}};
+    if (expected_rejections)
+        query["journal_after"] = njson::object();
+    channel->send(CtrlMessage{"server.cluster", std::move(query)});
+    auto response = co_await receive_command(channel, "server.status.reported");
     require(params_of(response).at("request_id") == request, "Status request correlation lost");
-    co_return params_of(response).at("relays");
+    if (expected_rejections)
+    {
+        const auto &events = response.params->at("journal").at("entries");
+        const auto rejected = std::ranges::count_if(events, [](const auto &event) {
+            return event.at("code") == "service.rejected";
+        });
+        require(rejected == *expected_rejections, "Expected one rejection event per failed registration batch");
+    }
+    co_return std::move(response.params->at("relays"));
 }
 
 asio::awaitable<tcp::socket> connect_transfer_socket(std::uint16_t transfer_port)
@@ -437,7 +451,8 @@ asio::awaitable<void> verify_incomplete_relay_lifecycle(asio::ssl::context &prod
 
     probe_wait.expires_after(100ms);
     co_await probe_wait.async_wait(asio::use_awaitable);
-    require((co_await relay_status(consumer, 1003)).empty(), "Closed Single relay remained in status");
+    // Both capacity errors came from one registration batch.
+    require((co_await relay_status(consumer, 1003, 1)).empty(), "Closed Single relay remained in status");
     auto replacement = co_await connect_control(producer_context, control_port);
     co_await test_service::register_one(*replacement, 34, "lifecycle", "tcp");
     consumer->send(CtrlMessage{"server.traffic", njson{{"request_id", 35U}}});
@@ -460,6 +475,8 @@ asio::awaitable<void> verify_incomplete_relay_lifecycle(asio::ssl::context &prod
     consumer->send(CtrlMessage{"service.lookup", njson{{"request_id", 301U}, {"service", "other"}, {"protocol", "udp"}}});
     const auto located = co_await receive_command(consumer, "service.located");
     require(params_of(located).at("service") == "other", "Conflict suppressed another service");
+
+    co_await relay_status(consumer, 302, 2);
     co_await replacement->async_disconnect();
     co_await consumer->async_disconnect();
 }

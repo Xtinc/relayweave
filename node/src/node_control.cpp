@@ -258,10 +258,14 @@ void NodeControl::register_services(SessionId id, const ControlSessionPtr &sessi
         }
 
         const auto [code, reason] = RegistryMgr::describe(result);
-        journal_.record(NodeJournal::Level::Warn, "service.rejected", {reason, " · ", service, "/", protocol_name});
-        PROXY_ERROR_PRINT("Service rejected service=%s/%s session_id=%llu reason=%.*s", service.c_str(),
-                          protocol_name.data(), static_cast<unsigned long long>(id),
-                          static_cast<int>(reason.size()), reason.data());
+        // Report the first rejection locally and return every failure to the Agent.
+        if (errors.empty())
+        {
+            journal_.record(NodeJournal::Level::Warn, "service.rejected", {reason, " · ", service, "/", protocol_name});
+            PROXY_ERROR_PRINT("Service rejected service=%s/%s session_id=%llu reason=%.*s", service.c_str(),
+                              protocol_name.data(), static_cast<unsigned long long>(id),
+                              static_cast<int>(reason.size()), reason.data());
+        }
         errors.push_back(njson{{"service", service}, {"protocol", protocol_name}, {"code", code}, {"reason", reason}});
     }
     session->send(CtrlMessage{CtrlCommand::ServiceResult, njson{{"request_id", request_id}, {"errors", std::move(errors)}}});

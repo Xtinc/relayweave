@@ -120,6 +120,8 @@ Each RelayNode owns a [NodeJournal](../node/inc/node_journal.h) on its control
 executor. Its fixed 256-entry memory ring is independent of the normal log level.
 It records startup, cluster connection and membership changes, service registration,
 rejection and removal, control failures, relay admission and execution errors.
+Each registration batch with failures produces one `service.rejected` event for the
+first rejection encountered. The Agent receives every failure in `service.result`.
 Local topology reports sample bandwidth, queue and ICMP health every five seconds.
 These metrics generate events when severity changes, including recovery.
 Routine transfers and polling generate no journal entries.
