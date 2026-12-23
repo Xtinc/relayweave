@@ -169,8 +169,14 @@ asio::awaitable<void> ProxySession::run()
     std::optional<ProxyRequest> request;
     try
     {
-        request = co_await (http ? http_proxy::negotiate(client_, config_.http.max_header_bytes, deadline)
-                                 : socks5::negotiate(client_, deadline));
+        if (http)
+        {
+            request = co_await http_proxy::negotiate(client_, config_.http.max_header_bytes, deadline);
+        }
+        else
+        {
+            request = co_await socks5::negotiate(client_, deadline);
+        }
     }
     catch (const asio::system_error &failure)
     {

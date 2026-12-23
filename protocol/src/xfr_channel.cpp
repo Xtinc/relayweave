@@ -39,9 +39,15 @@ asio::awaitable<asio::error_code> connect_relay_endpoint(tcp::socket &socket, tc
     if (peer.address().is_v4())
     {
         const auto address = peer.address().to_v4();
-        const auto initial = co_await (probes ? asio::co_spawn(probes, ICMP::estimate(address, deadline),
-                                                                asio::use_awaitable)
-                                               : ICMP::estimate(address, deadline));
+        std::uint16_t initial;
+        if (probes)
+        {
+            initial = co_await asio::co_spawn(probes, ICMP::estimate(address, deadline), asio::use_awaitable);
+        }
+        else
+        {
+            initial = co_await ICMP::estimate(address, deadline);
+        }
         if (!socket.is_open()) // Cancelled while switching executors.
         {
             co_return asio::error::operation_aborted;

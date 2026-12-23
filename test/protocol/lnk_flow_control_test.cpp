@@ -823,7 +823,15 @@ static void wire_tests()
         }
         for (int index = count; index < count + 3; ++index)
         {
-            auto frame = index == count ? pending.get() : co_await next_data();
+            LnkFrame frame;
+            if (index == count)
+            {
+                frame = pending.get();
+            }
+            else
+            {
+                frame = co_await next_data();
+            }
             check(frame.header.id == 1 && frame.payload.data()[0] == index, "delayed credit lost pending data");
         }
         install(3);
