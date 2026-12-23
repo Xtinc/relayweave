@@ -392,7 +392,7 @@ sudo apt install ./build-package/packages/relayweave-dashboard_*_all.deb
 cpack --config build/CPackConfig.cmake -G DEB -D CPACK_COMPONENTS_ALL=dashboard
 ```
 
-此包安装 `relayweave-dashboard.service`、专用系统用户 `relayweave-dashboard` 和 Python 代码，运行时使用系统的 `/usr/bin/python3` 和发行版提供的 Flask、cbor2、Waitress，不绑定构建机器上的 Python 版本；不安装或修改 Node/Agent 配置。首次安装会启用开机启动，但不会立即启动；先完成配置和证书准备。升级或重复安装不启动或重启看板服务，也不改变原有开机启动设置。软件文件在安装时更新；需要加载新程序时执行 `sudo systemctl restart relayweave-dashboard`，或等待下次开机启动服务。
+此包安装 `relayweave-dashboard.service`、专用系统用户 `relayweave-dashboard` 和 Python 代码，运行时使用系统的 `/usr/bin/python3` 和发行版提供的 Flask、cbor2、Waitress，不绑定构建机器上的 Python 版本；不安装或修改 Node/Agent 配置。首次安装不启用开机启动，也不启动服务。先完成配置和证书准备。升级或重复安装不启动或重启看板服务，也不改变原有开机启动设置。软件文件在安装时更新；需要加载新程序时执行 `sudo systemctl restart relayweave-dashboard`，或等待下次开机启动服务。
 
 | 内容 | 路径 |
 |---|---|
@@ -407,18 +407,18 @@ cpack --config build/CPackConfig.cmake -G DEB -D CPACK_COMPONENTS_ALL=dashboard
 
 采集连接和 TLS 握手超时均默认为 5 秒，示例省略对应字段。证书用于采集连接的 mTLS 认证，即使连接同机 Node 也需要保留。
 
-Dashboard 与 Node、Agent 共用 `scripts/provision_relayweave.sh`，Deb 将同一脚本安装为 `relayweave-provision-dashboard`，不增加专用脚本或证书格式。直接复用签发脚本生成的 `client.tar.gz`，包内仅含 `server-ca.pem`、`shared-client.pem`、`shared-client.key`，不需要解压或额外提供 `client-ca.pem`。也可安装由同一 Client CA 签发、采用相同三文件格式的专用客户端证书包；Dashboard 只建立控制 mTLS 采集连接，无需与发布网页的 Agent 使用相同私钥。
+Dashboard 与 Node、Agent 共用 `scripts/provision_relayweave.sh`，Deb 将同一脚本安装为 `relayweave-provision-dashboard`，不增加专用脚本或证书格式。与 Agent 共用签发脚本生成的 `deploy/client.zip`（兼容旧版 `client.tar.gz`），包内仅含 `server-ca.pem`、`shared-client.pem`、`shared-client.key`，不需要解压或额外提供 `client-ca.pem`。也可安装由同一 Client CA 签发、采用相同三文件格式的专用客户端证书包；Dashboard 只建立控制 mTLS 采集连接，无需与发布网页的 Agent 使用相同私钥。
 
 与其他 Deb 随附的部署工具一致，必须通过参数指定操作，不读取交互输入或请求确认。缺少操作参数时显示用法并退出，`--help` 查看参数。校验并安装证书，然后手动启动服务：
 
 ```bash
-relayweave-provision-dashboard --install-certs ./client.tar.gz --dry-run
-sudo relayweave-provision-dashboard --install-certs ./client.tar.gz
-sudo systemctl start relayweave-dashboard
+relayweave-provision-dashboard --install-certs ./client.zip --dry-run
+sudo relayweave-provision-dashboard --install-certs ./client.zip
+sudo systemctl enable --now relayweave-dashboard
 curl http://127.0.0.1:5000/api/health
 ```
 
-安装和更新使用同一条命令；更新后执行 `sudo systemctl restart relayweave-dashboard` 加载。证书操作不修改 JSON，也不启动、停止或重启服务。`--remove-certs` 备份并移除证书，`--cert-dir DEST` 可自定义目标目录，配置中的路径须同步调整。默认安装到独立的 `/etc/relayweave/dashboard-certs/`，目录为 `root:relayweave-dashboard`、`0750`，公钥证书为 `0644`，私钥为 `0640`。同机 Agent 仍使用自己的证书目录和权限。
+安装和更新使用同一条命令；更新后执行 `sudo systemctl restart relayweave-dashboard` 加载。证书操作不修改 JSON，也不启动、停止或重启服务。`--remove-certs` 备份并移除证书，`--cert-dir DEST` 可自定义目标目录，配置中的路径须同步调整。默认安装到独立的 `/etc/relayweave/dashboard-certs/`，目录为 `root:relayweave-dashboard`、`0750`，公钥证书为 `0644`，私钥为 `0640`。同机 Agent 仍使用自己的证书目录和权限。示例 JSON 中的 `dashboard-certs/` 相对于 `dashboard.json` 所在目录，原有绝对路径也可使用。
 
 工具默认只检查文件清单、非空和目标路径，不依赖系统 `openssl`；客户端证书内容由签发端验证。显式添加 `--verify-certs` 可使用系统 `openssl` 检查有效期、用途和私钥匹配，与 Agent 一致。覆盖或移除前备份到 `/var/backups/relayweave/dashboard-<UTC时间>-<随机后缀>/`，失败时尝试恢复。源码中用 `bash scripts/provision_relayweave.sh dashboard ...` 调用相同流程；新参数需使用更新后的脚本或 Deb。`--dry-run` 不修改文件或服务，也不检查安装后的权限和采集连接。
 

@@ -189,6 +189,9 @@ class DashboardConfigTest(unittest.TestCase):
             config = _load_agent_config(path)
             self.assertEqual(config["host"], "entry.example")
             self.assertEqual(config["port"], 18443)
+            self.assertEqual(config["ca_file"], str(path.parent / "ca.pem"))
+            self.assertEqual(config["cert_file"], str(path.parent / "client.pem"))
+            self.assertEqual(config["key_file"], str(path.parent / "client.key"))
             self.assertNotIn("expected_node_id", config)
 
     def test_endpoint_formatting_is_unambiguous(self) -> None:

@@ -40,10 +40,10 @@
     "tx_max_burst_bytes": 262144
   },
   "certificate": {
-    "server_ca_file": "/etc/relayweave/certs/server-ca.pem",
-    "ca_file": "/etc/relayweave/certs/client-ca.pem",
-    "certificate_chain": "/etc/relayweave/certs/server.pem",
-    "private_key": "/etc/relayweave/certs/server.key"
+    "server_ca_file": "certs/server-ca.pem",
+    "ca_file": "certs/client-ca.pem",
+    "certificate_chain": "certs/server.pem",
+    "private_key": "certs/server.key"
   },
   "channel": {
     "handshake_timeout_ms": 5000,

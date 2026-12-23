@@ -1,5 +1,7 @@
 # RelayWeave
 
+Linux 使用 [Deb 包](docs/RelayWeave打包与安装.md#5-首次安装)，Windows 使用 [ZIP 便携包](docs/RelayWeave打包与安装.md#windows-便携包)。软件与[证书](docs/证书制作与部署.md)分开交付。每个 Node 使用自己的 `node-<ID>.zip`，Agent 和 Dashboard 共用 `client.zip`，Proxy 无需证书。首次安装 Deb 后需手动启用并启动服务，升级程序保留证书。
+
 本文是项目的编码风格约束，适用于贡献者和 AI 编码工具。新增与修改代码应遵循本文，异步代码参考
 `protocol/src/xfr_channel.cpp` 和 `protocol/src/tls_channel.cpp` 的既有风格。
 

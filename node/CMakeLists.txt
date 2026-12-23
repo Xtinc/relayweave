@@ -23,22 +23,24 @@ target_link_libraries(relayweave_node PRIVATE relayweave_node_lib)
 target_include_directories(relayweave_node PRIVATE "${PROJECT_BINARY_DIR}/generated")
 set_target_properties(relayweave_node PROPERTIES OUTPUT_NAME relayweave-node)
 
-install(TARGETS relayweave_node
-    RUNTIME DESTINATION usr/bin
-    COMPONENT node
-)
-install(FILES "${PROJECT_SOURCE_DIR}/packaging/node/relayweave-node.service"
-    DESTINATION lib/systemd/system
-    COMPONENT node
-)
-install(FILES node.example.json
-    DESTINATION etc/relayweave
-    RENAME node.json
-    COMPONENT node
-)
-install(DIRECTORY DESTINATION etc/relayweave/certs COMPONENT node)
-install(PROGRAMS "${PROJECT_SOURCE_DIR}/scripts/provision_relayweave.sh"
-    DESTINATION usr/sbin
-    RENAME relayweave-provision-node
-    COMPONENT node
-)
+if(NOT WIN32)
+    install(TARGETS relayweave_node
+        RUNTIME DESTINATION usr/bin
+        COMPONENT node
+    )
+    install(FILES "${PROJECT_SOURCE_DIR}/packaging/node/relayweave-node.service"
+        DESTINATION lib/systemd/system
+        COMPONENT node
+    )
+    install(FILES node.example.json
+        DESTINATION etc/relayweave
+        RENAME node.json
+        COMPONENT node
+    )
+    install(DIRECTORY DESTINATION etc/relayweave/certs COMPONENT node)
+    install(PROGRAMS "${PROJECT_SOURCE_DIR}/scripts/provision_relayweave.sh"
+        DESTINATION usr/sbin
+        RENAME relayweave-provision-node
+        COMPONENT node
+    )
+endif()

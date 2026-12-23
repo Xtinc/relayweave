@@ -3,7 +3,7 @@
 端到端 TLS 编译需要支持 RPK 的 OpenSSL **3.2 或更高版本**，默认静态链接，程序运行时不依赖系统 libssl/libcrypto；可通过 `OPENSSL_USE_STATIC_LIBS=OFF` 改用动态库。此次数据接入协议要求所有 Node/Agent 统一升级，不兼容旧版。Node 删除独立 `tls` 数据配置，TCP/TLS 共用原 `tcp` 端口、容量和限速；升级前删除 Node 配置中的 `tls` 段。Agent 凭据不变，双方对应 service/forward 的 `protocol: "tls"` 即启用端到端加密。
 
 
-本文集中说明 RelayWeave 的 CMake/CPack Debian 打包、版本和架构命名、文件布局、systemd 服务生命周期、安装、升级、卸载和排错。系统原理见 [RelayWeave 设计](RelayWeave设计.md)，证书生成和信任关系见 [证书制作与部署](证书制作与部署.md)。
+本文集中说明 RelayWeave 的 CMake/CPack Debian 与 [Windows ZIP](#windows-便携包) 打包、版本和架构命名、文件布局、systemd 服务生命周期、安装、升级、卸载和排错。系统原理见 [RelayWeave 设计](RelayWeave设计.md)，证书生成和信任关系见 [证书制作与部署](证书制作与部署.md)。
 
 升级多地址版本时，Node、Agent 和 Dashboard 必须配套更新。Node 删除 `control.advertise_address`、
 `cluster.label` 与 `cluster.label_address`，改为根级 `network_ports` 数组（1～4 个 `{label,address}` 条目，
@@ -45,7 +45,7 @@ relayweave-proxy_1.0.0-1_arm64.deb
 版本来源只有两处：
 
 - upstream version 在顶层 [`CMakeLists.txt`](../CMakeLists.txt) 的 `project(relayweave VERSION ...)` 中维护；
-- Debian revision 使用 CMake cache 变量 `RELAYWEAVE_PACKAGE_RELEASE`。直接配置新构建目录时，[Packaging.cmake](../cmake/Packaging.cmake) 默认为 `4`。[打包脚本](../scripts/build_deb.sh) 会显式传入同名环境变量，未设置或为空时传入 `1`。
+- Debian revision 使用 CMake cache 变量 `RELAYWEAVE_PACKAGE_RELEASE`。直接配置新构建目录时，[PackagingDeb.cmake](../cmake/PackagingDeb.cmake) 默认为 `4`。[打包脚本](../scripts/build_deb.sh) 会显式传入同名环境变量，未设置或为空时传入 `1`。
 
 应用输出的版本、CMake project version 和包的 upstream version 来自同一 `PROJECT_VERSION`。只修改 Debian 构建或维护脚本而应用版本不变时，可以递增 revision，例如从 `1.0.0-1` 变为 `1.0.0-2`。
 
@@ -108,7 +108,38 @@ cmake -S . -B build -DOPENSSL_USE_STATIC_LIBS=OFF
 
 动态模式配置时会重新查找系统 OpenSSL 头文件和库，避免沿用旧缓存的静态库路径；切换方式无需手动清理缓存。Deb 不硬依赖系统 `openssl` 命令行工具。证书部署默认只处理文件；显式指定 `--verify-certs` 或 `--verify-host` 时才使用系统 `openssl` 校验证书，与程序链接的 libssl/libcrypto 分开，不设置相同的版本要求。
 
-Linux 上 GCC 的 `libstdc++` 和 `libgcc` 也被静态链接，glibc 等其他系统库仍按动态依赖处理。Agent/Node/Proxy 的 Deb 保留服务部署所需的 `systemd` 依赖，共享库依赖由 `dpkg-shlibdeps` 按实际 ELF 自动计算，不额外硬依赖 `openssl`。默认静态模式无需部署 OpenSSL 3.2+ 共享库；glibc 的最低版本由构建产物决定，需在预期支持的最老系统上构建。Deb 的默认部署方式通过 systemd 管理服务。二进制也可手动运行，但这不改变 Deb 的服务部署依赖。Dashboard 是 Python 应用，保留 `systemd`、`adduser`、Python 和 Python 模块依赖。
+Linux 上 GCC 的 `libstdc++` 和 `libgcc` 也被静态链接，glibc 等其他系统库仍按动态依赖处理。Node、Agent 和 Dashboard 的 Deb 依赖 `unzip` 读取证书 ZIP。Agent/Node/Proxy 的 Deb 保留服务部署所需的 `systemd` 依赖，共享库依赖由 `dpkg-shlibdeps` 按实际 ELF 自动计算，不额外硬依赖 `openssl`。默认静态模式无需部署 OpenSSL 3.2+ 共享库；glibc 的最低版本由构建产物决定，需在预期支持的最老系统上构建。Deb 的默认部署方式通过 systemd 管理服务。二进制也可手动运行，但这不改变 Deb 的服务部署依赖。Dashboard 是 Python 应用，保留 `systemd`、`adduser`、Python 和 Python 模块依赖。
+
+## Windows 便携包
+
+在具备第 2 节构建条件的 VS 2022 Developer PowerShell 中，从仓库根目录执行以下命令。
+
+```powershell
+.\scripts\build_zip.ps1
+```
+
+默认构建 x64 Release，输出到 `build-zip-x64\packages\`。脚本支持 `-BuildDir`、`-Jobs` 和 `-Architecture x64|Win32|ARM64`，须在对应架构的原生开发环境中运行。脚本指定静态 OpenSSL、静态项目库和静态 MSVC 运行库（`/MT`），完成后解压到临时目录，以 `dumpbin /DEPENDENTS` 检查常见的 OpenSSL、项目库和 VC 运行库依赖，并逐一执行 `--version`。发布前还应在未安装开发工具的干净 Windows 系统上验证。
+
+| 文件示例 | 解压到单层同名组件目录后的内容 |
+|---|---|
+| `relayweave-node_1.0.9_windows_amd64.zip` | `relayweave-node.exe`、`node.json`、空 `certs/` |
+| `relayweave-agent_1.0.9_windows_amd64.zip` | `relayweave-agent.exe`、`agent.json`、`start-agent.ps1`、空 `certs/` |
+| `relayweave-proxy_1.0.9_windows_amd64.zip` | `relayweave-proxy.exe`、`proxy.json` |
+
+Dashboard 保留 Python 源码和 Linux Deb 部署方式。Windows 软件 ZIP 不含证书、私钥或服务注册脚本。下面以 Agent 首次安装为例，先将软件包和签发端的 `deploy/client.zip` 传到本机，仅允许受信任的账户访问含私钥的压缩包和解压目录。
+
+```powershell
+Expand-Archive .\relayweave-agent_1.0.9_windows_amd64.zip -DestinationPath .
+Expand-Archive .\client.zip -DestinationPath .\relayweave-agent\certs
+notepad .\relayweave-agent\agent.json
+.\relayweave-agent\relayweave-agent.exe .\relayweave-agent\agent.json
+```
+
+启动前设置真实的 `server.host`，检查 `services` 和 `forwards`，移除不需要的示例服务。通常直接运行 EXE 即可。可选的 `start-agent.ps1` 会在运行期间修改当前用户的系统代理，要求已配置对应的本地代理转发。
+
+Node 使用自己的 `node-<ID>.zip`，解压到 `relayweave-node\certs`，设置 `node.json` 中的节点 ID、角色、引导地址和宣告地址。Proxy 无需证书。两者均在组件目录内执行 `.\relayweave-<角色>.exe .\<角色>.json`。示例配置中证书路径以 JSON 所在目录为基准，原有绝对路径仍有效。
+
+**升级程序** 时先停止进程，将新软件 ZIP 解压到另一目录。备份旧配置，替换 EXE 和需要更新的启动脚本，对照新版 JSON 合并配置变化，保留现有 `certs/`。**更新证书** 时停止进程，备份原证书，在独立目录检查新证书包，只替换对应的证书和私钥，再启动进程。失败时恢复备份。
 
 ## 3. 生成 Deb 包
 
@@ -202,25 +233,29 @@ sudo apt install ./build-package/packages/relayweave-proxy_1.0.0-1_arm64.deb
 
 1. 安装程序、示例配置和 systemd unit；Node/Agent/Dashboard 另创建证书目录；
 2. 执行 `systemctl daemon-reload`；
-3. enable 对应服务，使其在以后开机时启动；
-4. 不立即启动服务，避免使用尚未修改的示例地址和缺失证书启动。
+3. 不启用开机启动，也不立即启动服务，避免机器重启时加载未完成的配置。
 
-随后编辑当前角色的 `/etc/relayweave/node.json`、`/etc/relayweave/agent.json` 或 `/etc/relayweave/dashboard.json`，将签发端生成的本机证书压缩包传到目标机器。完整流程是：安装 Deb → 编辑配置 → 安装证书 → 手工启动服务。
+随后编辑当前角色的 `/etc/relayweave/node.json`、`/etc/relayweave/agent.json` 或 `/etc/relayweave/dashboard.json`，将签发端生成的本机证书压缩包传到目标机器。完整流程是：安装 Deb → 编辑配置 → 安装证书 → 手动启用并启动服务。仅需本次运行时可以用 `systemctl start` 代替 `enable --now`。
+
+示例 JSON 中的证书路径相对于配置文件所在目录。Node 和 Agent 使用 `certs/`，Dashboard 使用 `dashboard-certs/`，旧版绝对路径继续有效。证书来自离线签发机的 `deploy/`，也可继续安装旧版 `.tar.gz`。
 
 所有 Deb 随附的部署工具均通过命令参数指定操作，不读取交互输入或请求确认。缺少操作参数时显示用法并退出；`--help` 查看参数，`--dry-run` 与具体操作一起使用。首次安装和更新证书使用同一命令：
 
 ```console
-relayweave-provision-node --install-certs ./node-master-1.tar.gz --dry-run
-sudo relayweave-provision-node --install-certs ./node-master-1.tar.gz
-sudo systemctl start relayweave-node
+relayweave-provision-node --install-certs ./node-master-1.zip --dry-run
+sudo relayweave-provision-node --install-certs ./node-master-1.zip
+sudo systemctl enable --now relayweave-node
 
-relayweave-provision-agent --install-certs ./client.tar.gz --dry-run
-sudo relayweave-provision-agent --install-certs ./client.tar.gz
-sudo systemctl start relayweave-agent
+relayweave-provision-agent --install-certs ./client.zip --dry-run
+sudo relayweave-provision-agent --install-certs ./client.zip
+sudo systemctl enable --now relayweave-agent
 
-relayweave-provision-dashboard --install-certs ./client.tar.gz --dry-run
-sudo relayweave-provision-dashboard --install-certs ./client.tar.gz
-sudo systemctl start relayweave-dashboard
+relayweave-provision-dashboard --install-certs ./client.zip --dry-run
+sudo relayweave-provision-dashboard --install-certs ./client.zip
+sudo systemctl enable --now relayweave-dashboard
+
+# Proxy 只需检查配置。
+sudo systemctl enable --now relayweave-proxy
 ```
 
 更新后需要加载新证书时手工执行 `systemctl restart relayweave-node`、`relayweave-agent` 或 `relayweave-dashboard`。证书流程不调用 systemd，不覆盖配置；`--remove-certs` 备份并卸载当前角色证书，也不改变服务状态。Node 只安装四个证书文件，Agent / Dashboard 只安装三个；具体内容和生成方法见 [证书制作与部署](证书制作与部署.md)。Node/Agent 同机且共用证书目录时，卸载一方保留另一方使用的 Server CA。Dashboard 默认使用独立的 `/etc/relayweave/dashboard-certs/`，自动设置专用用户的读取权限。`--cert-dir DEST` 可指定目标目录，配置中的路径须与之对应。
@@ -244,7 +279,7 @@ sudo relayweave-provision-proxy --config /secure/relayweave/config/proxy.json --
 
 这里的 Node/Agent 证书目录来自对应压缩包的解压结果；启用 `--verify-certs` 时，Agent 若额外提供 `client-ca.pem` 则做签发链验证，但不安装该文件。完整部署接口默认不改变服务状态；只有显式的 `--start` 执行 `systemctl enable --now`，`--restart` 执行 `systemctl try-restart`。`--verify-host` 仅适用于 Node，可重复指定，并自动启用 `--verify-certs`；普通文件部署无需此参数。
 
-Proxy 不需要证书。Dashboard 复用同一部署脚本和 Agent 的 `client.tar.gz`，支持 `--install-certs` 和 `--remove-certs`；旧的 `--cert-dir DIR --config FILE [--dry-run] [--start|--restart]` 完整部署接口继续保留，输入只需三个运行时文件；启用 `--verify-certs` 且额外提供 Client CA 时才验证签发链。详见 [Dashboard 部署说明](../dashboard/README.md#独立服务部署)。
+Proxy 不需要证书。Dashboard 复用同一部署脚本和 Agent 的 `client.zip`，支持 `--install-certs` 和 `--remove-certs`；旧的 `--cert-dir DIR --config FILE [--dry-run] [--start|--restart]` 完整部署接口继续保留，输入只需三个运行时文件；启用 `--verify-certs` 且额外提供 Client CA 时才验证签发链。详见 [Dashboard 部署说明](../dashboard/README.md#独立服务部署)。
 
 检查状态和日志：
 
@@ -351,13 +386,13 @@ sudo apt install ./relayweave-node_1.1.0-1_arm64.deb
 sudo systemctl restart relayweave-node
 ```
 
-只轮换配置或证书、不升级软件时使用 `--restart`。原文件备份用于人工回退，工具不会自动恢复旧版本。
+只更新证书时使用 `--install-certs`，然后手动执行 `systemctl restart relayweave-<role>`。仅上面的完整部署接口可以指定 `--restart`。
 
 ## 7. 服务脚本生命周期
 
 | dpkg 阶段 | 行为 |
 |---|---|
-| 首次 `postinst configure` | reload systemd，enable 服务，不启动 |
+| 首次 `postinst configure` | reload systemd，不启用开机启动，也不启动服务 |
 | 升级或重复安装 `postinst configure <old-version>` | reload systemd，不启动或重启服务，保留开机启动设置 |
 | `prerm remove/deconfigure` | disable 并停止服务 |
 | `postrm remove/purge/...` | reload systemd 并清除 failed 状态 |
@@ -443,11 +478,11 @@ sudo apt install ./relayweave-node_1.0.4-2_amd64.deb ./relayweave-agent_1.0.4-2_
 
 ### 首次安装后服务没有运行
 
-这是预期行为。首次安装只 enable，不启动。配置和证书准备完成后，使用部署工具的 `--start`，或执行 `systemctl start`。
+这是预期行为。准备好配置和证书后，执行 `sudo systemctl enable --now relayweave-<role>`。
 
 ### 升级后服务没有启动
 
-维护脚本只重启升级前处于 active 状态的服务。使用 `systemctl start` 明确启动原本停止的服务。
+升级脚本保留服务状态，不自动重启。使用 `systemctl start` 明确启动原本停止的服务。
 
 ### 服务反复重启
 
@@ -463,7 +498,7 @@ journalctl -u relayweave-proxy.service -n 100 --no-pager
 
 ### 部署工具提示缺少 `client-ca.pem`
 
-Node 需要 `client-ca.pem`，其四文件 Node 证书包中已包含。Agent / Dashboard 的三文件客户端包不需要额外分发 Client CA；若旧版 Dashboard 工具仍提示缺少此文件，更新 Deb 或使用当前源码中的 `bash scripts/provision_relayweave.sh dashboard --install-certs ./client.tar.gz`。旧的完整部署接口在输入目录额外提供 Client CA 时仍做签发链验证，但不安装它。
+Node 需要 `client-ca.pem`，其四文件 Node 证书包中已包含。Agent / Dashboard 的三文件客户端包不需要额外分发 Client CA；若旧版 Dashboard 工具仍提示缺少此文件，更新 Deb 或使用当前源码中的 `bash scripts/provision_relayweave.sh dashboard --install-certs ./client.zip`。旧的完整部署接口在输入目录额外提供 Client CA 时仍做签发链验证，但不安装它。
 
 ### Node 或 Agent 提示缺少 `CAP_NET_RAW`
 
@@ -481,7 +516,7 @@ systemctl show relayweave-node.service -p AmbientCapabilities -p CapabilityBound
 
 ## 10. 实现位置
 
-- [`cmake/Packaging.cmake`](../cmake/Packaging.cmake)：CPack 组件、包名、依赖、版本和控制脚本；
+- [`cmake/Packaging.cmake`](../cmake/Packaging.cmake) 选择 [Deb 规则](../cmake/PackagingDeb.cmake) 或 [ZIP 规则](../cmake/PackagingZip.cmake)。Windows 构建入口为 [build_zip.ps1](../scripts/build_zip.ps1)。
 - [`scripts/build_deb.sh`](../scripts/build_deb.sh)：Release 配置、单作业构建和 CPack 调用；
 - [`scripts/provision_relayweave.sh`](../scripts/provision_relayweave.sh)：Node/Agent/Dashboard 证书包安装与移除、配置的备份部署和显式服务操作；
 - Agent、Node 与 Proxy 各自的 `CMakeLists.txt`：组件安装布局；
@@ -490,6 +525,6 @@ systemctl show relayweave-node.service -p AmbientCapabilities -p CapabilityBound
 
 ## Dashboard 独立服务
 
-Dashboard 通过 `relayweave-dashboard` 包独立安装，由专用用户运行。配置位于 `/etc/relayweave/dashboard.json`，证书位于 `/etc/relayweave/dashboard-certs/`，历史数据库位于 `/var/lib/relayweave-dashboard/history.sqlite3`。首次安装启用 unit 但不立即启动；准备证书并编辑配置后执行 `sudo systemctl enable --now relayweave-dashboard`。包升级或重复安装不启动或重启看板服务，保留开机启动设置；手动重启或下次开机启动时加载新程序。卸载不主动清理历史库。
+Dashboard 通过 `relayweave-dashboard` 包独立安装，由专用用户运行。配置位于 `/etc/relayweave/dashboard.json`，证书位于 `/etc/relayweave/dashboard-certs/`，历史数据库位于 `/var/lib/relayweave-dashboard/history.sqlite3`。首次安装不启用开机启动，也不启动服务；准备证书并编辑配置后执行 `sudo systemctl enable --now relayweave-dashboard`。包升级或重复安装不启动或重启看板服务，保留开机启动设置；手动重启或下次开机启动时加载新程序。卸载不主动清理历史库。
 
 服务默认监听服务器的 `127.0.0.1:5000`。由同机 Agent 的 `services` 发布 `dashboard`，客户端 Agent 用 `forwards` 监听 `127.0.0.1:15000`，浏览器即可访问 `http://127.0.0.1:15000/`。Node 无需新增功能或配置字段，客户端无需安装 Python。详细的证书权限、发布/消费配置和历史迁移步骤见 [Dashboard 部署说明](../dashboard/README.md#独立服务部署)。

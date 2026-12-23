@@ -3,6 +3,7 @@
 import contextlib
 import json
 from pathlib import Path
+import shutil
 import signal
 import socket
 import subprocess
@@ -20,6 +21,11 @@ def reserve(stack):
 def run(binary, data, directory, stop_signal=None):
     with contextlib.ExitStack() as reservations:
         server_port, forward_port, occupied_port = [reserve(reservations) for _ in range(3)]
+    if stop_signal == signal.SIGTERM:
+        (directory / "certs").mkdir()
+        for name in ("tls_channel_test_ca.pem", "tls_channel_test_client.pem", "tls_channel_test_client.key"):
+            shutil.copyfile(data / name, directory / "certs" / name)
+        data = Path("certs")
     config = {
         "server": {"host": "127.0.0.1", "port": server_port, "connect_timeout_ms": 200},
         "certificate": {

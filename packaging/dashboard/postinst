@@ -10,9 +10,6 @@ if [ "$1" = configure ]; then
     install -d -o root -g relayweave-dashboard -m 0750 /etc/relayweave/dashboard-certs
     if command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload >/dev/null 2>&1 || true
-        if [ -z "${2:-}" ]; then
-            systemctl enable "$service_name" >/dev/null 2>&1 || true
-        fi
     fi
 fi
 

@@ -14,7 +14,7 @@
 | `node/` | 配置/统计、服务注册与会话注销、启动停止、集群控制、共享 NodeLink、Flow、UDP session 路由、拓扑 | `node`，集群相关另标 `cluster` |
 | `proxy/` | HTTP、CONNECT、SOCKS5 TCP/UDP、报文边界与关联隔离、配置默认值和容量上限、408/504 超时、停止与监听回滚。Linux 非共享库构建另测 DNS 合并、独立超时和双栈回退 | `proxy`、`integration` |
 | `integration/` | 单/多节点 TCP/TLS/UDP、恢复、迁移及 Proxy 完整链路 | `end_to_end`、`integration` |
-| `deployment/` | Deb 控制脚本换行与执行、能力校验、证书校验与配置 dry-run | `deployment`、`integration` |
+| `deployment/` | Deb 维护脚本与依赖、CPack ZIP 布局、签发与加密备份、证书安装及回滚 | `deployment`、`integration` |
 | `tools/` | ICMP/TLS 手动诊断、真实 Dashboard 服务 smoke | 手动运行，不注册 CTest |
 | `support/` | 公共夹具和资源定位 | 不单独运行 |
 | `data/` | 测试证书和配置样本 | 只供测试使用 |
@@ -24,6 +24,8 @@
 `dashboard/`，与该模块的 Python 导入和依赖环境一起运行。
 
 ## 构建与运行
+
+Linux 签发和部署测试需要 Bash、OpenSSL CLI、tar、zip、unzip、gpg。Deb 测试需要 CPack、dpkg-dev 和 C 编译器。Windows ZIP 布局测试在临时目录用 C++ 小程序执行实际的 CPack 规则，检查三个包的名称及文件清单。Linux 上该测试不验证 Windows 二进制，Windows 上还要运行 `scripts/build_zip.ps1`，并在干净系统上解压验证。
 
 Windows 下请从 VS 2022 的 x64 开发者终端启动全量 CTest。`openssl_build` 会单独配置临时 CMake 工程，即使主工程使用动态 OpenSSL，测试进程仍需能找到 `cl`、`nmake`、原生 Perl 和 NASM。动态链接时将对应 OpenSSL 的 `bin` 加入当前终端 PATH。
 

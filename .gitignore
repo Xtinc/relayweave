@@ -10,3 +10,5 @@ __pycache__/
 /client/*.pem
 /client/*.key
 /cert
+relayweave-certificates-*/
+.generate-certificates.*/

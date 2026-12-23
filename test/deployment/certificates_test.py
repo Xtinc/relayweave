@@ -9,6 +9,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 GENERATOR = ROOT / 'scripts/generate_certificates.sh'
@@ -23,8 +24,8 @@ def run(*args, **kwargs):
     return subprocess.run(args, capture_output=True, text=True, timeout=90, **kwargs)
 
 
-@unittest.skipUnless(all(shutil.which(name) for name in ('openssl', 'tar', 'bash')),
-                     'OpenSSL, tar and Bash are required')
+@unittest.skipUnless(all(shutil.which(name) for name in ('openssl', 'tar', 'bash', 'gpg', 'zip', 'unzip')),
+                     'Certificate tests require OpenSSL, tar, Bash, GnuPG, zip and unzip')
 class CertificatesTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -43,12 +44,19 @@ class CertificatesTest(unittest.TestCase):
         cls.node = cls.shared / 'node'
         cls.agent = cls.shared / 'agent'
         cls.authority = cls.shared / 'authority'
-        for package, destination in (
-                ('node-master-1.tar.gz', cls.node),
-                ('client.tar.gz', cls.agent), ('ca-backup.tar.gz', cls.authority)):
-            destination.mkdir()
-            with tarfile.open(cls.first / package) as archive:
-                archive.extractall(destination, filter='data')
+        cls.deploy = cls.first / 'deploy'
+        cls.backup = cls.first / 'private' / 'ca-backup.tar.gz.gpg'
+        for package, destination in (('node-master-1.zip', cls.node), ('client.zip', cls.agent)):
+            with zipfile.ZipFile(cls.deploy / package) as archive:
+                archive.extractall(destination)
+        cls.authority.mkdir(mode=0o700)
+        cls.legacy_backup = cls.shared / 'ca-backup.tar.gz'
+        run('gpg', '--no-options', '--homedir', str(cls.authority), '--batch', '--no-autostart',
+            '--no-symkey-cache', '--pinentry-mode', 'loopback', '--passphrase-fd', '0',
+            '--output', str(cls.legacy_backup), '--decrypt', str(cls.backup),
+            input=cls.passwords['PROXY_SERVER_CA_PASSWORD'] + '\n', check=True)
+        with tarfile.open(cls.legacy_backup) as archive:
+            archive.extractall(cls.authority, filter='data')
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -116,8 +124,8 @@ sys.exit(subprocess.run([tools[name], *args]).returncode)
                    stdin=subprocess.DEVNULL, env=self.environment)
 
     def install(self, role='node', archive=None, *options):
-        archive = archive or self.first / ('client.tar.gz' if role in ('agent', 'dashboard')
-                                          else 'node-master-1.tar.gz')
+        archive = archive or self.deploy / ('client.zip' if role in ('agent', 'dashboard')
+                                          else 'node-master-1.zip')
         return self.provision(role, '--install-certs', str(archive),
                               '--cert-dir', str(self.target), *options)
 
@@ -145,31 +153,67 @@ sys.exit(subprocess.run([tools[name], *args]).returncode)
         return path
 
     def test_packages_contain_only_runtime_files_and_encrypted_ca_keys(self):
-        for package, expected in [('node-master-1.tar.gz', NODE_FILES),
-                                  ('node-slave-1.tar.gz', NODE_FILES),
-                                  ('client.tar.gz', AGENT_FILES),
-                                  ('ca-backup.tar.gz', CA_FILES)]:
+        packages = {'node-master-1.zip': NODE_FILES, 'node-slave-1.zip': NODE_FILES,
+                    'client.zip': AGENT_FILES}
+        self.assertEqual(set(self.first.iterdir()), {self.deploy, self.backup.parent})
+        self.assertEqual(set(self.backup.parent.iterdir()), {self.backup})
+        self.assertEqual({path.name for path in self.deploy.iterdir()}, set(packages))
+        for package, expected in packages.items():
             with self.subTest(package=package):
-                path = self.first / package
+                path = self.deploy / package
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-                with tarfile.open(path) as archive:
-                    self.assertEqual(set(archive.getnames()), expected)
-                    self.assertEqual(len(archive.getmembers()), len(expected))
-                    self.assertTrue(all(entry.isfile() for entry in archive))
-                    for entry in archive:
-                        self.assertEqual(entry.mode, 0o600 if entry.name.endswith('.key') else 0o644)
+                with zipfile.ZipFile(path) as archive:
+                    self.assertCountEqual(archive.namelist(), expected)
+                    for entry in archive.infolist():
+                        mode = entry.external_attr >> 16
+                        self.assertTrue(stat.S_ISREG(mode))
+                        self.assertEqual(stat.S_IMODE(mode), 0o600 if entry.filename.endswith('.key') else 0o644)
+        self.assertEqual(stat.S_IMODE(self.backup.stat().st_mode), 0o600)
+        with tarfile.open(self.legacy_backup) as archive:
+            self.assertCountEqual(archive.getnames(), CA_FILES)
+            self.assertTrue(all(entry.isfile() for entry in archive))
         for name in ('server-ca.key', 'client-ca.key'):
             self.assertIn(b'ENCRYPTED PRIVATE KEY', (self.authority / name).read_bytes())
-        self.assertEqual(set(path.name for path in self.first.iterdir()),
-                         {'node-master-1.tar.gz', 'node-slave-1.tar.gz',
-                          'client.tar.gz', 'ca-backup.tar.gz'})
+
+    def test_legacy_archives_still_install(self):
+        for role in ('node', 'agent', 'dashboard'):
+            directory, names = (self.node, NODE_FILES) if role == 'node' else (self.agent, AGENT_FILES)
+            package = self.make_archive(role + '.tar.gz', [(n, (directory / n).read_bytes()) for n in names])
+            self.assert_success(self.install(role, package, '--verify-certs', '--dry-run'))
+
+    def test_zip_rejects_unexpected_members_links_and_wrong_roles(self):
+        client = [(name, (self.agent / name).read_bytes()) for name in sorted(AGENT_FILES)]
+        cases = {
+            'missing': client[:-1],
+            'parent': client + [('../extra', b'extra')],
+            'absolute': client + [('/absolute', b'extra')],
+            'duplicate': client + [client[0]],
+            'link': client,
+            'empty': [(name, b'' if name.endswith('.key') else data) for name, data in client],
+        }
+        for case, files in cases.items():
+            with self.subTest(case=case):
+                path = self.work / 'bad.zip'
+                with zipfile.ZipFile(path, 'w') as archive:
+                    for name, data in files:
+                        item = zipfile.ZipInfo(name)
+                        mode = stat.S_IFLNK if case == 'link' and name.endswith('.key') else stat.S_IFREG
+                        item.external_attr = (mode | 0o600) << 16
+                        if name in archive.namelist():
+                            with self.assertWarns(UserWarning):
+                                archive.writestr(item, data)
+                        else:
+                            archive.writestr(item, data)
+                self.assertNotEqual(self.install('agent', path, '--dry-run').returncode, 0)
+        self.assertNotEqual(self.install('node', self.deploy / 'client.zip', '--dry-run').returncode, 0)
+        self.assertFalse(self.target.exists())
 
     def test_reuse_renewal_and_explicit_client_rotation(self):
         original_key = (self.agent / 'shared-client.key').read_bytes()
         for renew, rotate in ((False, False), (True, False), (True, True)):
             with self.subTest(renew=renew, rotate=rotate):
                 output = self.work / f'reuse-{renew}-{rotate}'
-                answers = ['2', str(self.first / 'ca-backup.tar.gz'), 'y' if renew else 'n']
+                answers = ['2', str(self.backup), 'y' if renew else 'n']
                 if renew:
                     answers.append('y' if rotate else 'n')
                 answers += [str(output), '', 'packages' if not renew else '']
@@ -179,22 +223,22 @@ sys.exit(subprocess.run([tools[name], *args]).returncode)
                 result = run('bash', str(GENERATOR), input='\n'.join(answers) + '\n',
                              env=self.passwords)
                 self.assert_success(result)
-                with tarfile.open(output / 'client.tar.gz') as archive:
-                    key = archive.extractfile('shared-client.key').read()
-                    certificate = archive.extractfile('shared-client.pem').read()
-                    self.assertEqual(archive.extractfile('server-ca.pem').read(),
+                with zipfile.ZipFile(output / 'deploy/client.zip') as archive:
+                    key = archive.read('shared-client.key')
+                    certificate = archive.read('shared-client.pem')
+                    self.assertEqual(archive.read('server-ca.pem'),
                                      (self.agent / 'server-ca.pem').read_bytes())
                 self.assertEqual(key == original_key, not rotate)
                 self.assertEqual(certificate == (self.agent / 'shared-client.pem').read_bytes(),
                                  not renew)
                 if not renew:
-                    with tarfile.open(output / 'node-packages.tar.gz') as archive:
-                        self.assertEqual(archive.extractfile('server-ca.pem').read(),
+                    with zipfile.ZipFile(output / 'deploy/node-packages.zip') as archive:
+                        self.assertEqual(archive.read('server-ca.pem'),
                                          (self.node / 'server-ca.pem').read_bytes())
 
     def test_wrong_ca_password_does_not_publish_output(self):
         output = self.work / 'bad-password'
-        answers = ['2', str(self.first / 'ca-backup.tar.gz'), 'n', str(output), '', '', 'y']
+        answers = ['2', str(self.backup), 'n', str(output), '', '', 'y']
         environment = dict(self.passwords, PROXY_SERVER_CA_PASSWORD='wrong')
         result = run('bash', str(GENERATOR), input='\n'.join(answers) + '\n', env=environment)
         self.assertNotEqual(result.returncode, 0)
@@ -203,7 +247,7 @@ sys.exit(subprocess.run([tools[name], *args]).returncode)
 
     def test_leaf_validity_cannot_exceed_ca_validity(self):
         output = self.work / 'too-long'
-        answers = ['2', str(self.first / 'ca-backup.tar.gz'), 'y', 'n',
+        answers = ['2', str(self.backup), 'y', 'n',
                    str(output), '36500', '', 'y']
         result = run('bash', str(GENERATOR), input='\n'.join(answers) + '\n', env=self.passwords)
         self.assertNotEqual(result.returncode, 0)
@@ -281,7 +325,7 @@ sys.exit(subprocess.run([tools[name], *args]).returncode)
     def test_dashboard_default_directory_for_source_and_alias(self):
         for alias in (False, True):
             result = self.provision('dashboard', '--install-certs',
-                                    str(self.first / 'client.tar.gz'), '--dry-run', alias=alias)
+                                    str(self.deploy / 'client.zip'), '--dry-run', alias=alias)
             self.assert_success(result)
             self.assertIn('/etc/relayweave/dashboard-certs/shared-client.key', result.stdout)
             self.assertNotIn('/etc/relayweave/certs/', result.stdout)
@@ -311,9 +355,9 @@ sys.exit(subprocess.run([tools[name], *args]).returncode)
     def test_alias_certificate_operations_without_stdin(self):
         for role in ('node', 'agent', 'dashboard'):
             with self.subTest(role=role):
-                package = 'node-master-1.tar.gz' if role == 'node' else 'client.tar.gz'
+                package = 'node-master-1.zip' if role == 'node' else 'client.zip'
                 self.assert_success(self.provision(role, '--install-certs',
-                    str(self.first / package), '--cert-dir', str(self.target), alias=True))
+                    str(self.deploy / package), '--cert-dir', str(self.target), alias=True))
                 self.assertEqual(set(self.snapshot()), NODE_FILES if role == 'node' else AGENT_FILES)
                 self.assert_success(self.provision(role, '--remove-certs',
                     '--cert-dir', str(self.target), alias=True))
@@ -409,7 +453,8 @@ sys.exit(subprocess.run([tools[name], *args]).returncode)
 
     def test_ca_backup_cannot_be_installed_as_deployment_package(self):
         for role in ('node', 'agent', 'dashboard'):
-            self.assertNotEqual(self.install(role, self.first / 'ca-backup.tar.gz').returncode, 0)
+            for backup in (self.backup, self.legacy_backup):
+                self.assertNotEqual(self.install(role, backup).returncode, 0)
         self.assertFalse(self.target.exists())
 
     def test_corrupt_archive_bad_identity_and_mismatched_key_are_rejected(self):
@@ -418,7 +463,7 @@ sys.exit(subprocess.run([tools[name], *args]).returncode)
         self.assertNotEqual(self.install('node', corrupt, '--dry-run').returncode, 0)
         self.assert_success(self.install())
         before = self.snapshot()
-        result = self.install('node', self.first / 'node-slave-1.tar.gz', '--verify-certs')
+        result = self.install('node', self.deploy / 'node-slave-1.zip', '--verify-certs')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('identity mismatch', result.stderr)
         self.assertEqual(self.snapshot(), before)
@@ -470,15 +515,15 @@ sys.exit(subprocess.run([tools[name], *args]).returncode)
                     result = run('bash', str(GENERATOR), input='\n'.join(answers) + '\n',
                                  env=self.passwords)
                     self.assert_success(result)
-                    with tarfile.open(output / 'client.tar.gz') as archive:
-                        self.assertEqual(archive.extractfile('shared-client.key').read(),
+                    with zipfile.ZipFile(output / 'deploy/client.zip') as archive:
+                        self.assertEqual(archive.read('shared-client.key'),
                                          (self.agent / 'shared-client.key').read_bytes())
 
     @unittest.skipIf(os.geteuid() == 0, 'test requires an unprivileged user')
     def test_actual_install_requires_root(self):
         environment = dict(os.environ)
         result = run('bash', str(PROVISION), 'node', '--install-certs',
-                     str(self.first / 'node-master-1.tar.gz'), '--cert-dir', str(self.target),
+                     str(self.deploy / 'node-master-1.zip'), '--cert-dir', str(self.target),
                      env=environment)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('must run as root', result.stderr)

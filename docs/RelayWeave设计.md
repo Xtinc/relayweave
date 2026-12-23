@@ -1632,6 +1632,8 @@ Node 的业务还要计入 `NodeSession` 控制流程和每会话一个 `Session
 
 ## 9. 配置参考与可观测性
 
+Node、Agent、Dashboard 的证书路径在 JSON 中显式填写。相对路径基于配置文件所在目录解析，也支持绝对路径。Node 和 Agent 示例使用 `certs/`，Dashboard 使用 `dashboard-certs/`。Agent 和 Dashboard 共用 `client.zip`，Linux 上分别安装以配合各自的服务账户。
+
 ### 9.1 RelayNode 完整配置字典与示例
 
 Node、Agent 和 Proxy 的 JSON 配置均拒绝未知字段。显式配置的端口范围为 1～65535，超时及间隔为 1～3,600,000 毫秒。证书相对路径以配置文件目录为基准。安装模板见 [Node](../node/node.example.json)、[Agent](../agent/agent.example.json) 和 [Proxy](../proxy/proxy.example.json)。
@@ -1642,10 +1644,10 @@ Node 与 Agent 共用可选的 `channel` 配置。握手、断开和心跳间隔
 {
   "bandwidth_mbps": 100,
   "certificate": {
-    "ca_file": "/etc/relayweave/certs/client-ca.pem",
-    "server_ca_file": "/etc/relayweave/certs/server-ca.pem",
-    "certificate_chain": "/etc/relayweave/certs/server.pem",
-    "private_key": "/etc/relayweave/certs/server.key"
+    "ca_file": "certs/client-ca.pem",
+    "server_ca_file": "certs/server-ca.pem",
+    "certificate_chain": "certs/server.pem",
+    "private_key": "certs/server.key"
   },
   "channel": {
     "handshake_timeout_ms": 5000,
@@ -1767,9 +1769,9 @@ RelayAgent 负责声明导出的服务（`services`）或本地监听端口映�
     "connect_timeout_ms": 5000
   },
   "certificate": {
-    "ca_file": "/etc/relayweave/certs/server-ca.pem",
-    "certificate_chain": "/etc/relayweave/certs/shared-client.pem",
-    "private_key": "/etc/relayweave/certs/shared-client.key",
+    "ca_file": "certs/server-ca.pem",
+    "certificate_chain": "certs/shared-client.pem",
+    "private_key": "certs/shared-client.key",
     "server_name": ""
   },
   "channel": {
