@@ -71,7 +71,8 @@ asio::awaitable<asio::error_code> ProxySession::connect_upstream(const ProxyTarg
 asio::awaitable<asio::error_code> ProxySession::connect_addresses(const std::vector<asio::ip::address> &addresses,
                                                                    std::uint16_t port, ProxyDeadline deadline)
 {
-    std::vector<tcp::endpoint> first, second;
+    std::vector<tcp::endpoint> first;
+    std::vector<tcp::endpoint> second;
     for (const auto &address : addresses)
     {
         auto &family = address.is_v4() == addresses.front().is_v4() ? first : second;
@@ -91,7 +92,6 @@ asio::awaitable<asio::error_code> ProxySession::connect_addresses(const std::vec
         co_return co_await connect(upstream_, first);
     }
 
-    // Race at most one socket per family, preserving resolver order within each family.
     const auto executor = client_.get_executor();
     alternative_.emplace(executor);
     ScopeGuard release([this] { alternative_.reset(); });
@@ -235,6 +235,6 @@ asio::awaitable<void> ProxySession::run()
             co_return;
         }
     }
-    request.reset(); // A long-lived tunnel no longer needs any handshake buffers.
+    request.reset();
     co_await relay_tcp(client_, upstream_);
 }

@@ -49,6 +49,7 @@ class Socks5UdpAssociation
     asio::awaitable<void> watch_control();
     /** @brief Validate client datagrams, resolve destinations and send their payloads. */
     asio::awaitable<void> receive_client();
+    /** @brief Own one address family socket and wake its receiver after a successful bind. */
     struct Outbound
     {
         explicit Outbound(asio::any_io_executor executor)
@@ -61,9 +62,15 @@ class Socks5UdpAssociation
     asio::awaitable<void> receive_target(Outbound &outbound);
 
     asio::awaitable<void> send_target(asio::ip::udp::endpoint destination, std::span<const std::uint8_t> payload);
+    /** @brief Copy cache misses within both packet and byte limits. */
     void queue_lookup(const ProxyTarget &target, std::span<const std::uint8_t> payload);
+    /**
+     * @brief Resolve queued packets by host across ports while the relay is open.
+     * @details Timer cancellation also signals new work. Recheck the queue after each suspended send.
+     */
     asio::awaitable<void> resolve_pending();
 
+    /** @brief Retain a DNS cache miss and its original deadline while queued. */
     struct PendingPacket
     {
         std::string domain;

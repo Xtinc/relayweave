@@ -5,6 +5,10 @@
 
 using tcp = asio::ip::tcp;
 
+/**
+ * @brief Share a resolver and borrowed timers until the last waiter detaches.
+ * @details The completion holds only a weak reference because system DNS can outlive the server.
+ */
 struct ProxyResolver::Query
 {
     explicit Query(asio::any_io_executor executor) : resolver(executor) {}
@@ -56,7 +60,6 @@ asio::awaitable<ProxyResolver::Result> ProxyResolver::resolve(const std::string 
     });
     if (query->waiters.size() == 1)
     {
-        // getaddrinfo can outlive the last waiter. Never capture a server or session here.
         auto complete = [weak = std::weak_ptr(query)](asio::error_code error, tcp::resolver::results_type entries) {
             if (auto active = weak.lock())
             {

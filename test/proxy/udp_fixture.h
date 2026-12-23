@@ -1,4 +1,6 @@
-#pragma once
+#ifndef RELAYWEAVE_TEST_UDP_FIXTURE_H
+#define RELAYWEAVE_TEST_UDP_FIXTURE_H
+
 #include "proxy_fixture.h"
 #include <array>
 #include <future>
@@ -136,3 +138,5 @@ inline std::vector<std::uint8_t> packet(const udp::endpoint &target, std::span<c
 }
 
 } // namespace proxy_test
+
+#endif

@@ -85,6 +85,17 @@ void verify_config()
             "Proxy listeners were not parsed");
     require(parsed.udp_max_targets == 64 && parsed.udp_target_timeout == 12s, "UDP target limits were not parsed");
 
+    auto minimal = value;
+    minimal["proxy"] = njson::object();
+    minimal["http"].erase("max_header_bytes");
+    write_config(minimal);
+    const auto defaults = load_proxy_config(path);
+    require(defaults.max_connections == 512 && defaults.handshake_timeout == 10s && defaults.connect_timeout == 10s,
+            "Unexpected default proxy limits");
+    require(defaults.udp_max_targets == 256 && defaults.udp_target_timeout == 60s &&
+                defaults.http.max_header_bytes == 32768,
+            "Unexpected default UDP or HTTP limits");
+
     const auto require_rejected = [&](njson candidate, std::string_view description) {
         write_config(candidate);
         bool rejected = false;
@@ -99,6 +110,9 @@ void verify_config()
         require(rejected, "Invalid proxy configuration was accepted: " + std::string(description));
     };
     auto invalid = value;
+    invalid.erase("proxy");
+    require_rejected(invalid, "missing proxy settings");
+    invalid = value;
     invalid["unknown"] = true;
     require_rejected(std::move(invalid), "unknown root field");
     invalid = value;
@@ -146,6 +160,9 @@ void verify_config()
     invalid = value;
     invalid["proxy"]["max_connections"] = 0;
     require_rejected(std::move(invalid), "zero connection limit");
+    invalid = value;
+    invalid["proxy"]["max_connections"] = 1001;
+    require_rejected(std::move(invalid), "excessive connection limit");
     invalid = value;
     invalid["proxy"]["udp_max_targets"] = 0;
     require_rejected(std::move(invalid), "zero UDP target limit");

@@ -4,11 +4,6 @@
 
 using tcp = asio::ip::tcp;
 
-const char *proxy_protocol_name(ProxyProtocol protocol)
-{
-    return protocol == ProxyProtocol::Http ? "http" : "socks5";
-}
-
 ProxyServer::~ProxyServer() = default;
 
 ProxyServer::ProxyServer(asio::io_context &io, ProxyConfig config)
@@ -22,7 +17,6 @@ void ProxyServer::start()
     {
         throw std::logic_error("RelayWeave Proxy can only be started once");
     }
-    // Publish listeners only after every requested bind succeeds.
     std::vector<Listener> listeners;
     const auto listen = [&](const ProxyListenerConfig &config, ProxyProtocol protocol) {
         if (config.port)
@@ -80,7 +74,8 @@ asio::awaitable<void> ProxyServer::accept_loop(Listener &listener)
 {
     auto &[acceptor, retry, protocol] = listener;
     using Clock = std::chrono::steady_clock;
-    Clock::time_point next_error{}, next_rejection{};
+    Clock::time_point next_error{};
+    Clock::time_point next_rejection{};
     const auto should_log = [](Clock::time_point &next) {
         const auto now = Clock::now();
         if (now < next)

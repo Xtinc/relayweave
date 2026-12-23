@@ -11,6 +11,7 @@ namespace
 {
 using tcp = asio::ip::tcp;
 
+/** @brief Signal invalid HTTP framing before or during upload. */
 struct BadRequest : std::runtime_error
 {
     using std::runtime_error::runtime_error;
@@ -394,13 +395,13 @@ asio::awaitable<void> establish(tcp::socket &client, tcp::socket &upstream, Http
 
 namespace
 {
-// A failed upstream write can race a valid final response already in the receive queue.
+/** @brief Preserve the upstream write error while the reader drains a possible final response. */
 struct UploadClosed
 {
     asio::error_code error;
 };
 
-// End the transfer group and cancel the upload, including reads not yet initiated.
+/** @brief End the transfer group and cancel the unfinished upload. */
 struct EarlyResponse {};
 
 asio::awaitable<void> flush_body(tcp::socket &upstream, asio::streambuf &input, std::size_t count)
@@ -418,7 +419,7 @@ asio::awaitable<void> flush_body(tcp::socket &upstream, asio::streambuf &input, 
     input.consume(sent);
 }
 
-// The buffer can include the next request. Only consume bytes belonging to this message.
+/** @brief Copy only the current body, leaving any pipelined request in the buffer. */
 asio::awaitable<void> copy_bytes(tcp::socket &client, tcp::socket &upstream, asio::streambuf &input,
                                  std::uint64_t remaining)
 {
@@ -435,7 +436,7 @@ asio::awaitable<void> copy_bytes(tcp::socket &client, tcp::socket &upstream, asi
     }
 }
 
-// Keep a validated prefix in the input buffer. Flush only before reading more or at message end.
+/** @brief Read a chunk line and flush the validated prefix only when more input is needed. */
 asio::awaitable<std::string_view> read_line(tcp::socket &client, tcp::socket &upstream,
                                             asio::streambuf &input, std::size_t &pending)
 {
@@ -518,7 +519,7 @@ asio::awaitable<void> copy_chunked(tcp::socket &client, tcp::socket &upstream, a
     }
 }
 
-// Give an in-flight writer a bounded chance to observe FIN and close.
+/** @brief Allow a bounded interval for the client to observe FIN and stop uploading. */
 asio::awaitable<void> drain_upload(tcp::socket &client)
 {
     std::array<char, 8192> discard;
@@ -559,8 +560,6 @@ asio::awaitable<void> forward(tcp::socket &client, tcp::socket &upstream, std::u
                     }
                     response_error = error;
                 }
-                // Deliver FIN before stopping an unfinished upload. Closing with unread
-                // client data can otherwise reset the client and discard its response.
                 StreamActivity::shutdown_send(client);
                 if (request)
                 {
@@ -602,7 +601,6 @@ asio::awaitable<void> forward(tcp::socket &client, tcp::socket &upstream, std::u
         }
         catch (const UploadClosed &failure)
         {
-            // A reset may be reported to the writer instead of the reader.
             if (failure.error == asio::error::connection_reset)
             {
                 response_error = failure.error;
@@ -625,7 +623,6 @@ asio::awaitable<void> forward(tcp::socket &client, tcp::socket &upstream, std::u
     }
     else
     {
-        // Read concurrently for Expect: 100-continue and early final responses.
         bool rejected = false;
         try
         {

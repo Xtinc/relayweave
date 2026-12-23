@@ -1,5 +1,11 @@
-#include "proxy_server.h"
+#include "proxy_config.h"
 #include "message.h"
+#include <asio/ip/address.hpp>
+
+const char *proxy_protocol_name(ProxyProtocol protocol) noexcept
+{
+    return protocol == ProxyProtocol::Http ? "http" : "socks5";
+}
 
 ProxyConfig load_proxy_config(const std::filesystem::path &path)
 {

@@ -45,7 +45,7 @@ relayweave-proxy_1.0.0-1_arm64.deb
 版本来源只有两处：
 
 - upstream version 在顶层 [`CMakeLists.txt`](../CMakeLists.txt) 的 `project(relayweave VERSION ...)` 中维护；
-- Debian revision 使用 CMake cache 变量 `RELAYWEAVE_PACKAGE_RELEASE`，默认值为 `3`。
+- Debian revision 使用 CMake cache 变量 `RELAYWEAVE_PACKAGE_RELEASE`。直接配置新构建目录时，[Packaging.cmake](../cmake/Packaging.cmake) 默认为 `4`。[打包脚本](../scripts/build_deb.sh) 会显式传入同名环境变量，未设置或为空时传入 `1`。
 
 应用输出的版本、CMake project version 和包的 upstream version 来自同一 `PROJECT_VERSION`。只修改 Debian 构建或维护脚本而应用版本不变时，可以递增 revision，例如从 `1.0.0-1` 变为 `1.0.0-2`。
 
@@ -55,7 +55,7 @@ Dashboard 是纯 Python 包，架构固定为 `all`。构建时只复制源码�
 
 最低要求：
 
-- CMake 3.24；
+- 顶层项目要求 CMake 3.22 或以上。运行打包和 OpenSSL 构建测试所用的临时项目要求 3.24 或以上。
 - 支持 C++20 的编译器；
 - 静态模式需要 `vendor/openssl-<版本>/` 源码目录中的 OpenSSL 3.2+ 稳定版本，以及 C 编译器和 Perl 5；Unix/Linux/macOS 使用 Make，Windows MSVC 使用 NMake、原生 Windows Perl（如 Strawberry Perl）和 NASM；
 - 动态模式需要系统提供 OpenSSL 3.2+ 开发头文件和共享库，无需 vendor OpenSSL 源码及其构建工具；
@@ -71,6 +71,8 @@ sudo apt install build-essential cmake perl dpkg-dev
 ```
 
 Asio 1.38.2 和 JSON 3.12.0 优先使用本地 `vendor/asio-1.38.2` 和 `vendor/json-3.12.0`，缺失时由 FetchContent 下载源码压缩包并解压到构建目录。也可通过 `FETCHCONTENT_SOURCE_DIR_ASIO` 和 `FETCHCONTENT_SOURCE_DIR_NLOHMANN_JSON` 指定已有源码目录。
+
+C++ 目标默认使用 Asio、Asio SSL 和 nlohmann JSON 的预编译头。非共享库构建复用 `relayweave_protocol` 的预编译头，共享库构建中 Node、Agent 和 Proxy 库各自生成。需要禁用时可配置 `-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON`。
 
 OpenSSL 来源由 `OPENSSL_USE_STATIC_LIBS` 决定：
 
@@ -122,7 +124,7 @@ scripts/build_deb.sh
 - 配置 `Release`；
 - 关闭测试目标；
 - 使用静态 OpenSSL 和项目库、关闭 io_uring，避免沿用旧构建缓存引入额外动态库；
-- Debian revision 默认为 `4`，当前包版本为 `1.0.7-4`；
+- 脚本默认传入 Debian revision `1`。项目版本为 `1.0.9` 时生成 `1.0.9-1`；
 - 使用单作业编译，降低小内存设备的峰值占用；
 - 把结果写入 `build-package/packages/`。
 
@@ -135,7 +137,7 @@ RELAYWEAVE_BUILD_JOBS=2 scripts/build_deb.sh
 
 `RELAYWEAVE_BUILD_JOBS` 必须是正整数。在内存有限的 ARM 设备上建议保持默认值 `1`。
 
-等价的手工命令是：
+手工构建时可以明确指定相同的包修订号。
 
 ```console
 cmake -S . -B build-package \
@@ -144,7 +146,7 @@ cmake -S . -B build-package \
   -DBUILD_SHARED_LIBS=OFF \
   -DOPENSSL_USE_STATIC_LIBS=ON \
   -DENABLE_IO_URING=OFF \
-  -DRELAYWEAVE_PACKAGE_RELEASE=4
+  -DRELAYWEAVE_PACKAGE_RELEASE=1
 cmake --build build-package --parallel 1
 cpack --config build-package/CPackConfig.cmake -G DEB
 ```
@@ -194,7 +196,7 @@ sudo apt install ./build-package/packages/relayweave-agent_1.0.0-1_arm64.deb
 sudo apt install ./build-package/packages/relayweave-proxy_1.0.0-1_arm64.deb
 ```
 
-只安装当前主机需要的角色；应用代理通常与发布该代理服务的 Agent 安装在同一台远端主机。
+只安装当前主机需要的角色；应用代理通常与发布该代理服务的 Agent 安装在同一台远端主机。仅发布 TCP/TLS 入口时可使用 HTTP 和 SOCKS5 CONNECT。UDP ASSOCIATE 的动态端口与来源要求见[代理设计](SOCKS5代理设计.md#使用方式)。
 
 首次安装执行以下动作：
 
@@ -319,7 +321,7 @@ Node 升级时先停止服务、安装新包、迁移配置，再使用部署工
 |---|---|---|
 | 会话分派和服务注册 | Master、全部 Slave 和 Agent | 同步更新。取消只携带请求号或 UUID 之一，拒绝只携带 UUID。建立错误按请求号返回，端点通知按节点和 UUID 识别。Agent 使用 `service.register` 批量注册，根据 `service.result` 的 `errors` 列表重试。旧版单服务注册协议与新版不兼容。断开主控会关闭关联业务，重连后重新注册并建立新业务。 |
 | 删除节点定位命令与 `service.located.port` | 使用这些旧字段的 Agent 与 Node | 旧 Agent 若强制读取 port，不能继续配套使用；没有旧命令兼容分支。 |
-| Flow 事务精简 | Master 与全部 Slave | Prepare 传完整授权，后续只传事务身份及诊断；须同步升级，不能以 Agent 仍可连接作为集群兼容证明。 |
+| Flow 事务精简 | Master 与全部 Slave | Prepare 传完整授权，后续阶段复用事务身份。UDP 的 Prepared 和 Opened 另带分片预算。须同步升级，不能以 Agent 仍可连接作为集群兼容证明。 |
 | 端到端 TLS 与控制绑定 | 全部 Node 与 Agent | 删除 Node 的 `tls` 段，统一使用 `tcp` 端口、容量和限速；流式接入改为读取 32 字节编号后经控制 mTLS 提交 attach。旧数据 TLS、数据 socket 票据和 `tls_framing` 协商均已移除，无明文回退。 |
 | 质量格式与集群端口 | Node、Agent、Dashboard 及对应配置 | 按本节迁移 quality、routing 和 cluster 端口字段；conffile 保留不自动转换内容。 |
 

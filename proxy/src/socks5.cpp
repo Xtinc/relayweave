@@ -113,7 +113,6 @@ asio::awaitable<std::optional<ProxyRequest>> negotiate(tcp::socket &client,
     {
         co_return std::nullopt;
     }
-    // Reuse the methods buffer for ATYP, optional name length, address and port.
     std::array<std::uint8_t, 1 + 1 + 255 + 2> data;
     co_await asio::async_read(client, asio::buffer(data.data(), greeting[1]), token);
     const auto methods = std::span(data).first(greeting[1]);

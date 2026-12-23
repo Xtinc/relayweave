@@ -1,25 +1,31 @@
 #include "socks5.h"
 #include "platform.h"
 #include "socks5_udp.h"
-#include "proxy_server.h"
+#include "proxy_config.h"
 #include "tls_channel.h"
 #include "asio/experimental/parallel_group.hpp"
 #include <algorithm>
 #include <array>
 #include <optional>
 #include <span>
+#include <tuple>
 #include <vector>
 
 namespace
 {
 using udp = asio::ip::udp;
 constexpr std::size_t maximum_datagram = 65507;
+constexpr std::size_t maximum_pending_packets = 32;
+constexpr std::size_t maximum_pending_bytes = 128 * 1024;
 
-// On Linux, wait for readiness before leasing storage. Each outstanding send
-// retains its own buffer. Keep at most 16 idle buffers on the proxy thread.
+/**
+ * @brief Retain one received packet until its send completes on the proxy executor.
+ * @details Linux leases storage only after readiness and caches up to 16 idle buffers per thread.
+ */
 struct Datagram
 {
     using Storage = std::array<std::uint8_t, maximum_datagram + 1>;
+    using ReceiveResult = std::tuple<asio::error_code, std::size_t>;
     udp::endpoint source;
 #if RELAYWEAVE_PLATFORM_LINUX
     inline static thread_local std::array<std::unique_ptr<Storage>, 16> pool;
@@ -33,30 +39,32 @@ struct Datagram
         }
     }
 
-    asio::awaitable<std::size_t> receive(udp::socket &socket, asio::error_code &error)
+    /** @brief Receive one packet and return the socket error and byte count together. */
+    asio::awaitable<ReceiveResult> receive(udp::socket &socket)
     {
-        co_await socket.async_wait(udp::socket::wait_read, asio::redirect_error(asio::use_awaitable, error));
-        if (error)
+        const auto [wait_error] = co_await socket.async_wait(udp::socket::wait_read, use_nothrow_awaitable);
+        if (wait_error)
         {
-            co_return 0;
+            co_return ReceiveResult{wait_error, 0};
         }
         storage = available ? std::move(pool[--available]) : std::make_unique_for_overwrite<Storage>();
-        co_return socket.receive_from(asio::buffer(*storage), source, 0, error);
+        asio::error_code error;
+        const auto size = socket.receive_from(asio::buffer(*storage), source, 0, error);
+        co_return ReceiveResult{error, size};
     }
     const auto *data() const { return storage->data(); }
 #else
     Storage storage;
-    asio::awaitable<std::size_t> receive(udp::socket &socket, asio::error_code &error)
+    /** @brief Receive one packet and return the socket error and byte count together. */
+    asio::awaitable<ReceiveResult> receive(udp::socket &socket)
     {
-        co_return co_await socket.async_receive_from(asio::buffer(storage), source,
-                                                      asio::redirect_error(asio::use_awaitable, error));
+        co_return co_await socket.async_receive_from(asio::buffer(storage), source, use_nothrow_awaitable);
     }
     const auto *data() const { return storage.data(); }
 #endif
 };
 
-// A nonblocking send normally completes immediately. Keep the datagram alive
-// across an asynchronous retry only when the kernel queue is full.
+/** @brief Try a nonblocking Linux send before waiting asynchronously for kernel queue space. */
 template <class Buffers>
 asio::awaitable<asio::error_code> send_datagram(udp::socket &socket, const Buffers &buffers, const udp::endpoint &target)
 {
@@ -209,7 +217,6 @@ asio::awaitable<void> Socks5UdpAssociation::watch_control()
 
 asio::awaitable<void> Socks5UdpAssociation::run()
 {
-    // A timer cancellation can also mean new work. Closing the relay is the stop signal.
     const auto supervise = [this](asio::awaitable<void> task) -> asio::awaitable<void> {
         ScopeGuard stop([this] { cancel(); });
         co_await std::move(task);
@@ -246,8 +253,7 @@ asio::awaitable<void> Socks5UdpAssociation::receive_client()
     while (relay_.is_open())
     {
         Datagram packet;
-        asio::error_code error;
-        const auto size = co_await packet.receive(relay_, error);
+        const auto [error, size] = co_await packet.receive(relay_);
         const auto &source = packet.source;
         if (error == asio::error::would_block || error == asio::error::message_size)
         {
@@ -264,7 +270,7 @@ asio::awaitable<void> Socks5UdpAssociation::receive_client()
         }
         if (size < 4 || packet.data()[0] || packet.data()[1] || packet.data()[2])
         {
-            continue; // Non-zero RSV and fragmented packets are unsupported.
+            continue;
         }
         std::span<const std::uint8_t> payload(packet.data() + 3, size - 3);
         const auto target = socks5::decode(payload);
@@ -299,10 +305,9 @@ asio::awaitable<void> Socks5UdpAssociation::send_target(udp::endpoint destinatio
     co_await send_datagram(outbound.socket, asio::buffer(payload.data(), payload.size()), destination);
 }
 
-// Only misses copy payloads. Cap the queue even for empty and maximum-size packets.
 void Socks5UdpAssociation::queue_lookup(const ProxyTarget &target, std::span<const std::uint8_t> payload)
 {
-    if (pending_.size() >= 32 || queued_bytes_ + payload.size() > 128 * 1024)
+    if (pending_.size() >= maximum_pending_packets || queued_bytes_ + payload.size() > maximum_pending_bytes)
     {
         return;
     }
@@ -315,8 +320,6 @@ void Socks5UdpAssociation::queue_lookup(const ProxyTarget &target, std::span<con
     }
 }
 
-// One worker per association coalesces misses for the same host across ports.
-// It joins the same cancellation group as both socket receive chains.
 asio::awaitable<void> Socks5UdpAssociation::resolve_pending()
 {
     using Clock = std::chrono::steady_clock;
@@ -357,7 +360,6 @@ asio::awaitable<void> Socks5UdpAssociation::resolve_pending()
                 }
             }
         }
-        // Re-find after each send: receive_client may append while we are suspended.
         for (;;)
         {
             const auto found = std::ranges::find(pending_, domain, &PendingPacket::domain);
@@ -390,8 +392,7 @@ asio::awaitable<void> Socks5UdpAssociation::receive_target(Outbound &outbound)
     while (socket.is_open())
     {
         Datagram payload;
-        asio::error_code error;
-        const auto size = co_await payload.receive(socket, error);
+        const auto [error, size] = co_await payload.receive(socket);
         const auto &source = payload.source;
         if (error == asio::error::would_block || error == asio::error::message_size ||
             error == asio::error::connection_refused ||

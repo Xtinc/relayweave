@@ -1,4 +1,6 @@
-#pragma once
+#ifndef RELAYWEAVE_TEST_PROXY_FIXTURE_H
+#define RELAYWEAVE_TEST_PROXY_FIXTURE_H
+
 #include "proxy_server.h"
 #include <chrono>
 #include <stdexcept>
@@ -68,3 +70,5 @@ class RunningProxy
     std::thread worker_;
 };
 } // namespace proxy_test
+
+#endif

@@ -51,15 +51,16 @@ schema detection or migration. New history survives normal restarts.
 - **Transport**: TCP → mutual TLS. The server runs
   `verify_peer | verify_fail_if_no_peer_cert`, so the client **must** present a
   certificate signed by the server's `client-ca.pem`. The client verifies the
-  server against `server-ca.pem`, and verifies its identity against
-  `server.host`. SNI is controlled separately by `certificate.server_name`.
+  server against `server-ca.pem`. The Dashboard passes `certificate.server_name`
+  to Python TLS for identity verification, falling back to `server.host` when
+  the setting is empty or omitted. The C++ Agent always verifies `server.host`.
 - **Frame**: `struct { uint32_be length; uint8_t payload[length]; }`, length in
   `[1, 64 KiB]`.
 - **Payload**: CBOR object `{"command": str, "params": obj?}` (nlohmann::json
   `to_cbor`).
-- **Heartbeat**: the server sends `ping` every `heartbeat_interval_ms` (5s) and
-  drops the channel after `heartbeat_timeout_ms` (20s) of silence. The client
-  replies `pong` to each `ping`.
+- **Heartbeat**: the Node sends `ping` every `heartbeat_interval_ms` (5s by default).
+  Each complete inbound frame refreshes its `heartbeat_timeout_ms` deadline
+  (30s by default, 20s in the example). The client replies `pong` to each `ping`.
 - **Commands used here**:
   - `server.identify {}` → `server.identified {node_id, network_ports}`. This handshake is
     completed before cluster polling starts.
@@ -96,15 +97,15 @@ Dashboard must be upgraded together; the former business pagination fields are r
 
 The Cluster Master publishes the current member list. Every Node probes the
 other advertised IPv4 endpoints once per second, maintains RTT, jitter, and
-loss EMA locally, and reports only that summary plus the existing control,
-TCP, and UDP executor queue delays every five seconds. The Master replaces a
-complete versioned snapshot after membership or report changes; raw ICMP
-samples are not centralized.
+loss EMA locally, and reports link summaries, estimated IPv4 path MTU,
+available bandwidth fraction and control, TCP and UDP queue delays every
+five seconds. Membership and report changes invalidate the snapshot.
+The Master builds the next version on demand when a query arrives.
 
 Overview shows cluster status, current alerts, the flow map and history charts.
 Topology expands the map. Analytics groups
 the charts, a directed link matrix and the five largest traffic contributors.
-The matrix supports RTT, jitter, loss and quality score. Its cell colors always
+The matrix supports RTT, jitter, loss, PMTU and quality score. Its cell colors always
 reflect overall link health. Select a cell to open both link directions.
 Services lists all registrations and Events provides the searchable journal.
 The Node picker belongs to the queue chart; the header identifies the collection
@@ -360,7 +361,7 @@ ICMP probing by Nodes and Agents requires `CAP_NET_RAW`. Their packaged services
 retain it in both AmbientCapabilities and CapabilityBoundingSet, and installation
 and provisioning check the effective capability. The Dashboard itself needs no raw
 socket capability. Quality and route design is documented in
-[RelayWeave 设计](../docs/RelayWeave设计.md#4-路由面测量拓扑与路径决策).
+[RelayWeave 设计](../docs/RelayWeave设计.md#4-路由面链路测量与路径决策).
 
 ## 独立服务部署
 
