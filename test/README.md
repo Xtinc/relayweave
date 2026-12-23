@@ -25,9 +25,9 @@
 
 ## 构建与运行
 
-Linux 签发和部署测试需要 Bash、OpenSSL CLI、tar、zip、unzip、gpg。Deb 测试需要 CPack、dpkg-dev 和 C 编译器。Windows ZIP 布局测试在临时目录用 C++ 小程序执行实际的 CPack 规则，检查三个包的名称及文件清单。Linux 上该测试不验证 Windows 二进制，Windows 上还要运行 `scripts/build_zip.ps1`，并在干净系统上解压验证。
+Linux 签发和部署测试需要 Bash、OpenSSL CLI、tar、zip、unzip、gpg。Deb 测试需要 CPack、dpkg-dev 和 C 编译器。Windows ZIP 布局测试在临时目录用 C++ 小程序执行实际的 CPack 规则，检查三个包的文件清单、更换 OpenSSL 根目录后导入库和 DLL 的选择、缺失 DLL 的报错以及切回静态模式后不残留 DLL。测试使用占位库。Windows 上还要分别执行 `scripts/build_zip.ps1` 和 `scripts/build_zip.ps1 -OpenSSLRoot <开发包目录>`，在干净系统上解压验证。
 
-Windows 下请从 VS 2022 的 x64 开发者终端启动全量 CTest。`openssl_build` 会单独配置临时 CMake 工程，即使主工程使用动态 OpenSSL，测试进程仍需能找到 `cl`、`nmake`、原生 Perl 和 NASM。动态链接时将对应 OpenSSL 的 `bin` 加入当前终端 PATH。
+Windows 下请从所用 Visual Studio 版本的 x64 开发者终端启动全量 CTest。`openssl_build` 会单独配置临时 CMake 工程，即使主工程使用动态 OpenSSL，测试进程仍需能找到 `cl`、`nmake`、原生 Perl 和 NASM。动态链接时将对应 OpenSSL 的 `bin` 加入当前终端 PATH。
 
 ```console
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug -DBUILD_TESTING=ON

@@ -88,15 +88,15 @@ cmake --build build --parallel 2
 
 源码目录保持干净，不能包含已经在源码树内构建的 OpenSSL 配置。编译和安装产物位于 `build/_deps/openssl-3.5.9-static/`，不会覆盖系统 OpenSSL，也不需要 sudo 或在线下载；项目不处理源码压缩包。Unix 上 OpenSSL 的并行数默认是 `1`，可在配置时通过 `-DRELAYWEAVE_OPENSSL_BUILD_JOBS=2` 调整；它独立于外层 CMake 的并行数，Windows NMake 使用串行构建。vendor 构建关闭测试、命令行程序、动态模块和压缩支持，保留项目所需的 TLS/RPK 功能。
 
-Windows x64 在 Visual Studio 2022 的 **Developer PowerShell / x64 Native Tools Command Prompt** 中运行，先将原生 Windows Perl 和 NASM 的目录加入当前终端的 `PATH`：
+Windows x64 默认静态构建时，在所用 Visual Studio 版本的 **Developer PowerShell / x64 Native Tools Command Prompt** 中运行，先将原生 Windows Perl 和 NASM 的目录加入当前终端的 `PATH`：
 
 ```powershell
-cmake -S . -B build-win -G "Visual Studio 17 2022" -A x64
+cmake -S . -B build-win -DCMAKE_BUILD_TYPE=Release
 cmake --build build-win --config Release --parallel 4
 ctest --test-dir build-win -C Release --output-on-failure
 ```
 
-配置和构建均须使用对应架构的 VS 开发环境，使 `cl`、`nmake`、Windows SDK 头文件和库可用；Git/MSYS 的 Perl 不能替代原生 Windows Perl。CMake 根据目标架构选择 `VC-WIN64A`、`VC-WIN32` 或 `VC-WIN64-ARM`，使用 NMake 编译，补齐 OpenSSL 静态链接所需的 Windows 系统库。Debug/Release 等配置的构建目录及安装目录分别位于 `build/<配置>/` 和 `install/<配置>/`，均在上述 OpenSSL 产物根目录内；单配置生成器未指定构建类型时，OpenSSL 使用 Release 目录。OpenSSL 的运行库选项跟随 `CMAKE_MSVC_RUNTIME_LIBRARY`，未设置时默认 Release 使用 `/MD`，Debug 使用 `/MDd`；如需静态 CRT，可按 CMake 标准设置该变量，显式设为空时不追加运行库选项。Windows 本机构建不生成 Deb 包。
+静态配置和构建均须使用对应架构的 VS 开发环境，使 `cl`、`nmake`、Windows SDK 头文件和库可用；Git/MSYS 的 Perl 不能替代原生 Windows Perl。CMake 根据目标架构选择 `VC-WIN64A`、`VC-WIN32` 或 `VC-WIN64-ARM`，使用 NMake 编译，补齐 OpenSSL 静态链接所需的 Windows 系统库。Debug/Release 等配置的构建目录及安装目录分别位于 `build/<配置>/` 和 `install/<配置>/`，均在上述 OpenSSL 产物根目录内；单配置生成器未指定构建类型时，OpenSSL 使用 Release 目录。OpenSSL 的运行库选项跟随 `CMAKE_MSVC_RUNTIME_LIBRARY`，未设置时默认 Release 使用 `/MD`，Debug 使用 `/MDd`；如需静态 CRT，可按 CMake 标准设置该变量，显式设为空时不追加运行库选项。Windows 本机构建不生成 Deb 包。
 
 vendor 静态构建固定包含 `no-zlib no-zstd no-brotli`，不查找或链接这些压缩库，也不需要安装它们的开发包。动态模式链接系统 libssl/libcrypto，压缩库依赖由系统共享库处理，项目无需显式链接。部署动态版本时，运行环境必须提供匹配的 OpenSSL 3.2+ 共享库。RPK 接口从 OpenSSL 3.2 开始提供，最低版本要求为 3.2。
 
@@ -112,15 +112,25 @@ Linux 上 GCC 的 `libstdc++` 和 `libgcc` 也被静态链接，glibc 等其他�
 
 ## Windows 便携包
 
-在具备第 2 节构建条件的 VS 2022 Developer PowerShell 中，从仓库根目录执行以下命令。
+在目标架构的 Visual Studio Developer PowerShell 中，从仓库根目录选择以下一种方式。两种方式都构建 Release，静态链接项目库和 MSVC 运行库（`/MT`）。
 
 ```powershell
+# 默认从 vendor 静态构建 OpenSSL，输出到 build-zip/packages/
 .\scripts\build_zip.ps1
+
+# 动态链接已安装的 OpenSSL，输出到 build-zip-dynamic/packages/
+.\scripts\build_zip.ps1 -OpenSSLRoot 'C:\Program Files\OpenSSL-Win64'
 ```
 
-默认构建 x64 Release，输出到 `build-zip-x64\packages\`。脚本支持 `-BuildDir`、`-Jobs` 和 `-Architecture x64|Win32|ARM64`，须在对应架构的原生开发环境中运行。脚本指定静态 OpenSSL、静态项目库和静态 MSVC 运行库（`/MT`），完成后解压到临时目录，以 `dumpbin /DEPENDENTS` 检查常见的 OpenSSL、项目库和 VC 运行库依赖，并逐一执行 `--version`。发布前还应在未安装开发工具的干净 Windows 系统上验证。
+`-OpenSSLRoot` 指向与目标架构匹配的 OpenSSL 3.2+ **开发包根目录**。该模式跳过 vendor 源码构建，无需为编译 OpenSSL 准备 Perl、NASM 和 NMake。安装目录须有 `include/openssl/`、可供 MSVC 链接的 `.lib` 导入库及 `bin/` 下配套的两个 DLL。仅提供 `openssl.exe` 或 DLL 无法编译。
 
-| 文件示例 | 解压到单层同名组件目录后的内容 |
+动态模式会将两个 DLL 放进每个 ZIP 的 EXE 同级目录。以 OpenSSL 3 x64 为例，按顺序查找 `libssl-3-x64.dll` 和 `libcrypto-3-x64.dll`、省略架构后缀的同名对、`libssl.dll` 和 `libcrypto.dll`。找不到配对文件时会报错。第三方 OpenSSL 发行版需要的其他运行库须按该发行版要求部署。
+
+脚本默认由 CMake 选择生成器和目标架构。多版本共存时可通过 [CMAKE_GENERATOR](https://cmake.org/cmake/help/latest/envvar/CMAKE_GENERATOR.html) 指定生成器。使用 [Visual Studio 2026 生成器](https://cmake.org/cmake/help/latest/generator/Visual%20Studio%2018%202026.html) 需要 CMake 4.2 或更高版本。切换生成器时用 `-BuildDir` 指定新的构建目录，避免复用旧缓存。
+
+在目标架构对应的开发环境中运行。使用 Visual Studio 生成器时可以显式传入 `-Architecture x64|Win32|ARM64`，此时默认构建目录追加 `-<架构>` 后缀。使用 Ninja 或 NMake 时省略该参数。通过 `-Jobs` 设置并行数。编译完成后调用 CPack 生成三个 ZIP 包，包名一致。使用同一个 `-BuildDir` 时新包会覆盖同名旧包。发布前还应在未安装开发工具的干净 Windows 系统上验证。
+
+| 文件示例 | 单层组件目录内的文件（动态模式另含两个 OpenSSL DLL） |
 |---|---|
 | `relayweave-node_1.0.9_windows_amd64.zip` | `relayweave-node.exe`、`node.json`、空 `certs/` |
 | `relayweave-agent_1.0.9_windows_amd64.zip` | `relayweave-agent.exe`、`agent.json`、`start-agent.ps1`、空 `certs/` |
@@ -139,7 +149,7 @@ notepad .\relayweave-agent\agent.json
 
 Node 使用自己的 `node-<ID>.zip`，解压到 `relayweave-node\certs`，设置 `node.json` 中的节点 ID、角色、引导地址和宣告地址。Proxy 无需证书。两者均在组件目录内执行 `.\relayweave-<角色>.exe .\<角色>.json`。示例配置中证书路径以 JSON 所在目录为基准，原有绝对路径仍有效。
 
-**升级程序** 时先停止进程，将新软件 ZIP 解压到另一目录。备份旧配置，替换 EXE 和需要更新的启动脚本，对照新版 JSON 合并配置变化，保留现有 `certs/`。**更新证书** 时停止进程，备份原证书，在独立目录检查新证书包，只替换对应的证书和私钥，再启动进程。失败时恢复备份。
+**升级程序** 时先停止进程，将新软件 ZIP 解压到另一目录。备份旧配置，替换 EXE 和需要更新的启动脚本，动态版本同时替换随包提供的两个 DLL。对照新版 JSON 合并配置变化，保留现有 `certs/`。**更新证书** 时停止进程，备份原证书，在独立目录检查新证书包，只替换对应的证书和私钥，再启动进程。失败时恢复备份。
 
 ## 3. 生成 Deb 包
 
