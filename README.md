@@ -14,7 +14,7 @@ Agent 的双执行域、部件、主控连接、业务生命周期及停止顺�
 内存分配、协程数量模型及资源复核见 [运行时生命周期与资源模型](docs/RelayWeave设计.md#8-运行时生命周期与资源模型)；
 配置参考与可观测性见 [配置参考与可观测性](docs/RelayWeave设计.md#9-配置参考与可观测性)；
 全量控制命令规范见 [附录 A. 控制协议全量报文规范](docs/RelayWeave设计.md#附录-a-控制协议全量报文规范-wire-protocol-specification)。
-测试分组与运行入口见 [测试目录](test/README.md)。
+测试分组与运行入口见 [测试目录](test/README.md)。单节点业务首响、双向吞吐、UDP 往返和多跳流控的测量方法见 [业务流程与通道基准](benchmark/README.md)。
 RelayNode 直接持有 node/nodelink_mgr，统一协调 NodeLink 建连与 NodeFlow 路径事务，层次与 Pipeline/DatagramMgr 一致。
 NodeLinkMgr 直接持有 protocol/FlowProtocol；协议服务持有 lnk_channel 的邻接 TCP/UDP 传输并统一管理 Flow。
 部件通过 FlowStream/FlowDatagram 收发，层次与接口见 [逻辑流传输引擎](docs/RelayWeave设计.md#52-逻辑流传输引擎-flowprotocol)。

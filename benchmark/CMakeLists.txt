@@ -1,4 +1,4 @@
-# Five manual workloads for the data path; never part of functional CTest runs.
+# Manual workloads, separate from functional CTest runs.
 function(relayweave_benchmark name)
     add_executable(benchmark_${name} ${name}_benchmark.cpp)
     target_link_libraries(benchmark_${name} PRIVATE relayweave_protocol)
@@ -10,11 +10,13 @@ function(relayweave_benchmark name)
         BENCHMARK_RESULTS_DIR="${CMAKE_CURRENT_BINARY_DIR}/results")
 endfunction()
 
+relayweave_benchmark(business)
+target_link_libraries(benchmark_business PRIVATE relayweave_agent_lib relayweave_node_lib)
 relayweave_benchmark(tcp_relay)
 relayweave_benchmark(tls_relay)
 relayweave_benchmark(udp_relay)
 relayweave_benchmark(flow)
 relayweave_benchmark(congestion)
 
-add_custom_target(benchmarks DEPENDS benchmark_tcp_relay benchmark_tls_relay benchmark_udp_relay
+add_custom_target(benchmarks DEPENDS benchmark_business benchmark_tcp_relay benchmark_tls_relay benchmark_udp_relay
     benchmark_flow benchmark_congestion)

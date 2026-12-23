@@ -481,13 +481,21 @@ class Benchmark
             const auto boundary = p < 0 ? start_ + duration(options_.warmup)
                 : start_ + duration(options_.warmup + (p + 1) * options_.phase_seconds);
             co_await until(std::min(previous + 100ms, std::min(boundary, end_)));
-            const auto now = Clock::now();
+            // A late timer may run after workers have entered the next phase or started
+            // draining. Use the same completion-time buckets as flows.csv.
+            const auto now = std::min(Clock::now(), boundary);
             const auto dt = seconds(now - previous);
             const auto cpu = cpu_seconds();
             std::uint64_t received = 0, sent = 0;
-            for (const auto &pair : pairs_) { received += pair.received; sent += pair.sent; }
+            for (const auto &pair : pairs_)
+            {
+                received += p < 0 ? pair.received : pair.phases[p].received;
+                sent += p < 0 ? pair.sent : pair.phases[p].sent;
+            }
+            const auto &slow = pairs_.front();
+            const auto slow_received = p < 0 ? slow.received : slow.phases[p].received;
             const auto delta = received - previous_received;
-            const auto healthy_delta = delta - (pairs_.front().received - previous_slow_received);
+            const auto healthy_delta = options_.pause_ms ? delta - (slow_received - previous_slow_received) : delta;
             const bool paused = previous >= pause_begin_ && now <= pause_end_;
             if (paused) paused_healthy_bytes_ += healthy_delta;
             csv << seconds(now - start_) << ',' << dt << ',' << p << ',' << rate(previous) * (options_.duplex ? 2 : 1) << ',' << delta << ','
@@ -506,8 +514,11 @@ class Benchmark
                 csv << ',' << buffered;
             }
             csv << '\n';
-            previous = now; previous_cpu = cpu; previous_received = received; previous_sent = sent;
-            previous_slow_received = pairs_.front().received;
+            previous = now;
+            previous_cpu = cpu;
+            previous_received = now == boundary ? 0 : received;
+            previous_sent = now == boundary ? 0 : sent;
+            previous_slow_received = now == boundary ? 0 : slow_received;
             require(errors_.empty(), errors_.empty() ? "" : errors_.front());
             for (auto &task : workers_)
                 if (task.valid() && task.wait_for(0s) == std::future_status::ready) task.get();
@@ -551,7 +562,11 @@ class Benchmark
         metadata_["drain_elapsed_seconds"] = seconds(Clock::now() - drain_started);
         for (auto &task : workers_) if (task.valid()) task.get();
         workers_.clear();
-        for (const auto &pair : pairs_) require(pair.sent == pair.received, "drained byte totals differ");
+        for (const auto &pair : pairs_)
+        {
+            require(pair.sent == pair.received, "drained byte totals differ");
+            require(pair.sent > 0, "Flow direction made no progress");
+        }
         if (options_.pause_ms && pairs_.size() > 1)
             require(paused_healthy_bytes_ > 0, "other Flows made no progress while the slow Flow was paused");
     }
