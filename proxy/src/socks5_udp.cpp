@@ -343,6 +343,11 @@ asio::awaitable<void> Socks5UdpAssociation::resolve_pending()
         {
             co_return;
         }
+        if (result.error == asio::error::timed_out)
+        {
+            // Only the front packet's deadline elapsed. Recheck the queue before resolving again.
+            continue;
+        }
         std::optional<asio::ip::address> address;
         if (!result.error)
         {

@@ -88,14 +88,15 @@ asio::awaitable<ProxyResolver::Result> ProxyResolver::resolve(const std::string 
     const auto &result = query->result;
     if (!query->cached)
     {
-        query->cached = true;
         if (!result.error)
         {
             positive_.put(host, result, result.resolved_at);
+            query->cached = true;
         }
         else if (result.error == asio::error::host_not_found)
         {
             negative_.put(host, result.error, result.resolved_at);
+            query->cached = true;
         }
     }
     co_return result;

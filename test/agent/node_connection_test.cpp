@@ -20,7 +20,7 @@ TEST_MEMBER(RelayAgent, routing_)
 TEST_MEMBER(AgentRouting, required_targets_)
 TEST_MEMBER(AgentControl, registrations_)
 TEST_MEMBER(AgentControl, registration_request_)
-TEST_MEMBER(AgentControl, registration_due_)
+TEST_MEMBER(AgentControl, registration_timer_)
 TEST_MEMBER(AgentControl, send_registration)
 TEST_MEMBER(AgentControl, registration_result)
 TEST_MEMBER(AgentControl, service_locations_)
@@ -165,7 +165,7 @@ void verify_invalid_result(AgentControl &control)
     const auto &pending = test_access::AgentControl_registrations_(control);
     const auto original = pending;
     const auto request = test_access::AgentControl_registration_request_(control);
-    const auto due = test_access::AgentControl_registration_due_(control);
+    const auto due = test_access::AgentControl_registration_timer_(control).expiry();
     // In traversal order, the first item would succeed and the second would start a conflict window.
     auto it = std::next(pending.begin());
     const auto conflict = failure(it->first.service, "name_conflict");
@@ -183,7 +183,7 @@ void verify_invalid_result(AgentControl &control)
         catch (const std::invalid_argument &)
         {
             require(pending == original && test_access::AgentControl_registration_request_(control) == request &&
-                        test_access::AgentControl_registration_due_(control) == due,
+                        test_access::AgentControl_registration_timer_(control).expiry() == due,
                     "Invalid result partially applied before validation completed");
         }
     }
@@ -193,11 +193,11 @@ asio::awaitable<void> verify_registration(Peer &peer, AgentControl &control)
 {
     const auto &pending = test_access::AgentControl_registrations_(control);
     const auto &request = test_access::AgentControl_registration_request_(control);
-    const auto &due = test_access::AgentControl_registration_due_(control);
+    const auto &timer = test_access::AgentControl_registration_timer_(control);
     co_await peer.expect_batch(all_services);
     require(request == UINT64_MAX, "Registration did not use the last nonzero request ID");
     verify_invalid_result(control);
-    const auto first_due = due;
+    const auto first_due = timer.expiry();
     const auto conflict = failure("first", "name_conflict");
     auto wrong = conflict;
     wrong["protocol"] = "udp";
@@ -216,12 +216,12 @@ asio::awaitable<void> verify_registration(Peer &peer, AgentControl &control)
     peer.reply(1, njson::array({missing, busy, conflict}));
     peer.reply(1); // Duplicate result cannot change the retry set.
     co_await wait_for([&] { return request == 0; });
-    require(pending.size() == 2 && due >= before + 5s, "Success or terminal failure retained for retry");
+    const auto retry_at = timer.expiry();
+    require(pending.size() == 2 && retry_at >= before + 5s, "Success or terminal failure retained for retry");
     const auto deadline = pending.at({"first", RelayProtocol::Tcp});
-    require(deadline == due - 5s + 3s, "Conflict deadline ignored the configured heartbeat timeout");
+    require(deadline == retry_at - 5s + 3s, "Conflict deadline ignored the configured heartbeat timeout");
 
     // Advance only the registration clock. Never sleep through conflict or capacity backoff.
-    const auto retry_at = due;
     test_access::AgentControl_send_registration(control, retry_at);
     const std::set<std::string> retry{"first", "second"};
     co_await peer.expect_batch(retry);
@@ -229,13 +229,17 @@ asio::awaitable<void> verify_registration(Peer &peer, AgentControl &control)
     test_access::AgentControl_registration_result(control, rejected, retry_at);
     require(pending.size() == 1 && pending.contains({"second", RelayProtocol::Tcp}),
             "Expired conflict suppressed global capacity retry");
-    test_access::AgentControl_send_registration(control, due);
+    test_access::AgentControl_send_registration(control, timer.expiry());
     const std::set<std::string> remaining{"second"};
     co_await peer.expect_batch(remaining);
-    peer.reply(3);
+    // Leave 100 ms of backoff while discovery is asleep until its next five-second poll.
+    const njson deferred{{"request_id", request}, {"errors", njson::array({busy})}};
+    test_access::AgentControl_registration_result(control, deferred, Clock::now() - 4900ms);
+    co_await peer.expect_batch(remaining);
+    peer.reply(4);
     co_await wait_for([&] { return pending.empty(); });
     test_access::AgentControl_send_registration(control, Clock::now());
-    require(!request && due == Clock::time_point::max(), "Empty registration batch scheduled a request");
+    require(!request && timer.expiry() == Clock::time_point::max(), "Empty registration batch scheduled a request");
 }
 
 // Become a real primary, then trigger a local protocol error and withhold the TLS close reply.

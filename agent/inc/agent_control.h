@@ -71,10 +71,12 @@ class AgentControl
     };
     /** @brief Submit the pending batch on the identified primary and arm its reply deadline. */
     void send_registration(Clock::time_point now);
+    /** @brief Arm the batch reply or retry deadline independently of probe DNS. */
+    void schedule_registration(Clock::time_point now);
     /** @brief Consume one matching result, retaining only retryable failures. */
     void registration_result(const njson &params, Clock::time_point now);
     void clear_registration();
-    /** @brief Share one timer between Producer retries, probe refresh and Consumer discovery. */
+    /** @brief Refresh probes and poll Consumer discovery. */
     asio::awaitable<void> discovery_loop();
     /** @brief Poll unresolved services and topology on connection and at each discovery interval. */
     void poll_discovery();
@@ -94,8 +96,7 @@ class AgentControl
     // All pending services share one request. Each conflict has its own absolute deadline.
     std::unordered_map<ServiceKey, Clock::time_point> registrations_;
     std::uint64_t registration_request_ = 0;
-    // Only an identified primary with pending services has a finite reply or retry deadline.
-    Clock::time_point registration_due_ = Clock::time_point::max();
+    asio::steady_timer registration_timer_;
     std::unordered_map<ServiceKey, ServiceLocation> service_locations_;
     std::uint64_t next_request_id_ = 1;
     bool running_ = false;

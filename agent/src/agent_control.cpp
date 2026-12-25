@@ -2,14 +2,14 @@
 #include "agent_routing.h"
 #include "forwarder.h"
 #include "node_connection.h"
-#include <algorithm>
 
 static constexpr auto maintenance_interval = std::chrono::seconds(5);
 
 AgentControl::AgentControl(asio::any_io_executor control_executor, const AgentConfig &config,
                            NodeConnection &connection, AgentRouting &routing, Forwarder &forwarder)
     : control_executor_(std::move(control_executor)), config_(config), routing_(routing), forwarder_(forwarder),
-      connection_(connection), discovery_timer_(control_executor_)
+      connection_(connection), discovery_timer_(control_executor_),
+      registration_timer_(control_executor_, Clock::time_point::max())
 {
     for (const auto &forward : config_.forwards)
     {
@@ -45,8 +45,6 @@ asio::awaitable<void> AgentControl::discovery_loop()
     while (running_)
     {
         const auto now = Clock::now();
-        if (now >= registration_due_)
-            send_registration(now);
         if (now >= next_poll)
         {
             next_poll = now + maintenance_interval;
@@ -66,7 +64,7 @@ asio::awaitable<void> AgentControl::discovery_loop()
         if (!running_)
             break;
 
-        discovery_timer_.expires_at(std::min(next_poll, registration_due_));
+        discovery_timer_.expires_at(next_poll);
         const auto [error] = co_await discovery_timer_.async_wait(use_nothrow_awaitable);
         if (error && error != asio::error::operation_aborted)
         {
@@ -121,7 +119,18 @@ void AgentControl::clear_registration()
 {
     registrations_.clear();
     registration_request_ = 0;
-    registration_due_ = Clock::time_point::max();
+    registration_timer_.expires_at(Clock::time_point::max());
+}
+
+void AgentControl::schedule_registration(Clock::time_point now)
+{
+    const auto due = now + maintenance_interval;
+    registration_timer_.expires_at(due);
+    registration_timer_.async_wait([this, due](asio::error_code error) {
+        // A reply or reconnect may have rearmed the timer after this completion was queued.
+        if (!error && registration_timer_.expiry() == due)
+            send_registration(Clock::now());
+    });
 }
 
 void AgentControl::send_registration(Clock::time_point now)
@@ -138,7 +147,7 @@ void AgentControl::send_registration(Clock::time_point now)
         services.push_back(njson{{"service", service.service}, {"protocol", relay_protocol_name(service.protocol)}});
 
     registration_request_ = allocate_request_id(next_request_id_);
-    registration_due_ = now + maintenance_interval;
+    schedule_registration(now);
     connection_.send(CtrlMessage{CtrlCommand::ServiceRegister,
                                  njson{{"request_id", registration_request_}, {"services", std::move(services)}}});
 }
@@ -210,10 +219,14 @@ void AgentControl::registration_result(const njson &params, Clock::time_point no
     {
         PROXY_ERROR_PRINT("Service registration stopped node=%s abandoned_retries=%zu",
                           connection_.node_id().c_str(), registrations_.size());
-        registrations_.clear();
+    }
+    if (stopped || registrations_.empty())
+    {
+        clear_registration();
+        return;
     }
     registration_request_ = 0;
-    registration_due_ = registrations_.empty() ? Clock::time_point::max() : now + maintenance_interval;
+    schedule_registration(now);
 }
 
 void AgentControl::connection_ready()

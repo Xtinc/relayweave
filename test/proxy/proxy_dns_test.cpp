@@ -124,11 +124,24 @@ void verify_independent_deadlines()
     asio::io_context io;
     tcp::acceptor origin(io, {asio::ip::address_v4::loopback(), 0});
     const auto port = origin.local_endpoint().port();
+    tcp::socket control(io);
+    const auto relay = associate(io, control, config.socks5.port);
+    udp::socket client(io, {asio::ip::address_v4::loopback(), 0});
+    udp::socket target(io, {asio::ip::address_v4::loopback(), 0});
+    auto send = [&](std::uint8_t value) {
+        const auto bytes = packet(target.local_endpoint(), {&value, 1}, "slow.test");
+        client.send_to(asio::buffer(bytes), relay);
+    };
     auto first = connect_http(io, config, "slow.test", port);
+    send(1);
     std::this_thread::sleep_for(300ms);
     auto second = connect_http(io, config, "slow.test", port);
+    send(2);
     expect_status(std::move(first), 504);
     expect_status(std::move(second), 200);
+    const auto forwarded = receive(io, target, 500ms);
+    require(forwarded && forwarded->data == std::vector<std::uint8_t>{2},
+            "UDP lookup timeout did not preserve the later packet's deadline");
     require(delayed_queries == 1, "An expired waiter cancelled a shared query");
 }
 
@@ -159,6 +172,28 @@ void verify_shared_cache()
         expect_status(connect_http(io, proxy.config, "retry.test", port), 502);
     }
     require(negative_queries == 1 && transient_queries == 2, "Wrong negative cache policy");
+}
+
+void verify_cancelled_waiter()
+{
+    delayed_queries = 0;
+    asio::io_context io;
+    ProxyResolver resolver(1s);
+    asio::steady_timer first(io), second(io);
+    const std::string host = "batch.test";
+    const auto deadline = ProxyResolver::Clock::now() + 2s;
+    auto cancelled = asio::co_spawn(io, resolver.resolve(host, first, deadline), asio::use_future);
+    auto shared = asio::co_spawn(io, resolver.resolve(host, second, deadline), asio::use_future);
+    io.poll(); // Attach both waiters before cancelling just the first.
+    first.cancel();
+    io.run();
+    require(cancelled.get().error == asio::error::operation_aborted && !shared.get().error,
+            "Cancelling one waiter affected the shared lookup");
+
+    io.restart();
+    auto cached = asio::co_spawn(io, resolver.resolve(host, second, deadline), asio::use_future);
+    io.run();
+    require(!cached.get().error && delayed_queries == 1, "Cancelled waiter suppressed the shared DNS cache write");
 }
 
 void verify_dns_queue()
@@ -222,6 +257,7 @@ int main()
         verify_slow_resolution();
         verify_independent_deadlines();
         verify_shared_cache();
+        verify_cancelled_waiter();
         verify_dual_stack();
         verify_dns_queue();
         std::cout << "[PASS] Proxy DNS deadlines, coalescing and queue limits\n";
