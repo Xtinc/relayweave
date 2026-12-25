@@ -12,7 +12,7 @@
 | `route/` | 链路质量、路径算法、DNS 探测生命周期、真实 ICMP | `routing`，真实 ICMP 另标 `icmp` |
 | `agent/` | Agent/Session/Forwarder 生命周期、唯一主控制连接、路由组装和缓存 | `agent`，路由相关另标 `routing` |
 | `node/` | 配置/统计、服务注册与会话注销、启动停止、集群控制、共享 NodeLink、Flow、UDP session 路由、拓扑 | `node`，集群相关另标 `cluster` |
-| `proxy/` | HTTP、CONNECT、SOCKS5 TCP/UDP、报文边界与关联隔离、配置默认值和容量上限、408/504 超时、停止与监听回滚。Linux 非共享库构建另测 DNS 合并、独立超时和双栈回退 | `proxy`、`integration` |
+| `proxy/` | HTTP、CONNECT、SOCKS5 TCP/UDP、RFC 1929 认证和吊销、报文边界与关联隔离、配置默认值和容量上限、408/504 超时、停止与监听回滚。Linux 非共享库构建另测 DNS 合并、独立超时和双栈回退 | `proxy`、`unit`、`integration` |
 | `integration/` | 单/多节点 TCP/TLS/UDP/DTLS、恢复、迁移及 Proxy 完整链路 | `end_to_end`、`integration` |
 | `deployment/` | Deb 维护脚本与依赖、CPack ZIP 布局、签发与加密备份、证书安装及回滚 | `deployment`、`integration` |
 | `tools/` | ICMP/TLS 手动诊断、真实 Dashboard 服务 smoke | 手动运行，不注册 CTest |
@@ -22,6 +22,8 @@
 `unit` 用例不要求网络权限；使用真实 socket、跨执行域异步交互或进程的用例标为
 `integration`。组件标签与运行类型可以组合筛选。Dashboard 的 Python 测试保留在
 `dashboard/`，与该模块的 Python 导入和依赖环境一起运行。
+
+[Linux 下的 hev、mapdns 与 RelayWeave TLS 互操作](integration/hev/README.md) 需要外部 hev、TUN 和隔离网络，单独运行。
 
 ## 构建与运行
 

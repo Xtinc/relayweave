@@ -148,18 +148,25 @@ asio::awaitable<void> http_chain_probe(std::uint16_t proxy_port, std::uint16_t o
             "HTTP response did not traverse the RelayWeave tunnel");
 }
 
-asio::awaitable<void> socks_chain_probe(std::uint16_t proxy_port, std::uint16_t echo_port)
+asio::awaitable<void> socks_chain_probe(std::uint16_t proxy_port, std::uint16_t echo_port, bool auth)
 {
     tcp::socket socket(co_await asio::this_coro::executor);
     co_await socket.async_connect({asio::ip::address_v4::loopback(), proxy_port},
                                   asio::cancel_after(2s, asio::use_awaitable));
-    constexpr std::array<std::uint8_t, 3> greeting{0x05, 0x01, 0x00};
+    constexpr std::array<std::uint8_t, 4> greeting{0x05, 0x02, 0x00, 0x02};
     co_await asio::async_write(socket, asio::buffer(greeting), asio::use_awaitable);
     std::array<std::uint8_t, 2> method{};
     co_await asio::async_read(socket, asio::buffer(method), asio::cancel_after(3s, asio::use_awaitable));
-    require(method == std::array<std::uint8_t, 2>{0x05, 0x00}, "SOCKS5 handshake did not traverse the tunnel");
+    require(method[0] == 5 && method[1] == (auth ? 2 : 0), "SOCKS5 handshake did not traverse the tunnel");
+    if (auth)
+    {
+        constexpr std::string_view credentials = "\x01\x06" "device" "\x06" "secret";
+        co_await asio::async_write(socket, asio::buffer(credentials), asio::use_awaitable);
+        co_await asio::async_read(socket, asio::buffer(method), asio::cancel_after(3s, asio::use_awaitable));
+        require(method == std::array<std::uint8_t, 2>{1, 0}, "SOCKS5 authentication failed through the tunnel");
+    }
 
-    constexpr std::string_view host = "127.0.0.1";
+    const std::string_view host = auth ? "localhost" : "127.0.0.1";
     std::vector<std::uint8_t> request{0x05, 0x01, 0x00, 0x03, static_cast<std::uint8_t>(host.size())};
     request.insert(request.end(), host.begin(), host.end());
     request.push_back(static_cast<std::uint8_t>(echo_port >> 8));
@@ -202,7 +209,7 @@ template <typename Probe> void eventually(Probe probe, std::string_view descript
 
 } // namespace
 
-int main()
+int main(int argc, char **)
 {
     try
     {
@@ -232,7 +239,14 @@ int main()
         asio::co_spawn(proxy_io, origin_accept_loop(http_origin, true), asio::detached);
         asio::co_spawn(proxy_io, origin_accept_loop(echo_origin, false), asio::detached);
 
+        const bool auth = argc > 1;
         ProxyConfig proxy_config;
+        if (auth)
+        {
+            proxy_config.socks5_auth = Socks5Auth(test_data::directory() / "socks5_users.json");
+            proxy_config.socks5_targets.emplace().insert(echo_origin.local_endpoint());
+            proxy_config.socks5_allow_udp = false;
+        }
         proxy_config.socks5 = {"127.0.0.1", proxy_socks_port};
         proxy_config.http.address = "127.0.0.1";
         proxy_config.http.port = proxy_http_port;
@@ -314,7 +328,7 @@ int main()
         ScopeGuard cleanup_guard([&cleanup]() noexcept { cleanup(); });
 
         eventually([=]() { return http_chain_probe(local_http_port, http_origin_port); }, "HTTP proxy chain");
-        eventually([=]() { return socks_chain_probe(local_socks_port, echo_port); }, "SOCKS5 proxy chain");
+        eventually([=]() { return socks_chain_probe(local_socks_port, echo_port, auth); }, "SOCKS5 proxy chain");
 
         cleanup();
         cleanup_guard.dismiss();

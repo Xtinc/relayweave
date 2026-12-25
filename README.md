@@ -51,7 +51,7 @@ TCP/TLS 共用 Node 的 `tcp` 入口，UDP/DTLS 共用 `udp` 入口及相应容�
 TCP 共享发送队列按流标签交错插入，算法、接口与实现见 [近似公平队列调度算法](docs/RelayWeave设计.md#55-近似公平队列调度算法-fairqueue)。
 部署见 [打包与安装](docs/RelayWeave打包与安装.md)、[证书制作与部署](docs/证书制作与部署.md)
 和 [管理面板部署说明](dashboard/README.md)。
-独立 Proxy 的执行器与停机顺序见 [Proxy 进程与会话生命周期](docs/RelayWeave设计.md#24-proxy-进程与会话生命周期)。HTTP 转发、CONNECT 隧道、共享 DNS、SOCKS5 UDP 关联及配置见 [HTTP 与 SOCKS5 代理设计](docs/SOCKS5代理设计.md)。
+独立 Proxy 的执行器与停机顺序见 [Proxy 进程与会话生命周期](docs/RelayWeave设计.md#24-proxy-进程与会话生命周期)。HTTP 转发、CONNECT 隧道、共享 DNS、SOCKS5 设备认证与吊销、UDP 关联及配置见 [HTTP 与 SOCKS5 代理设计](docs/SOCKS5代理设计.md)。
 
 Node 根级 `network_ports` 宣告 1～4 组标签与地址，必须包含 `default`；不内置回环地址。
 NodeLink 和节点探测使用按字典序选出的共同非默认标签，Agent 使用根级 `network_label`（缺省 `default`）；

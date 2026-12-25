@@ -3,6 +3,7 @@
 #include "relayweave_version.h"
 
 #include <csignal>
+#include <functional>
 #include <iostream>
 
 namespace
@@ -41,12 +42,30 @@ int main(int argc, char *argv[])
         proxy.start();
 
         asio::signal_set signals(io, SIGINT, SIGTERM);
-        signals.async_wait([&proxy](const asio::error_code &error, int) {
-            if (!error)
+#ifdef SIGHUP
+        signals.add(SIGHUP);
+#endif
+        std::function<void(asio::error_code, int)> handle = [&](asio::error_code error, int signal) {
+            if (error)
+                return;
+#ifdef SIGHUP
+            if (signal == SIGHUP)
             {
-                proxy.stop();
+                try
+                {
+                    proxy.reload_socks5_auth();
+                }
+                catch (const std::exception &failure)
+                {
+                    PROXY_ERROR_PRINT("SOCKS5 reload failed, keeping previous credentials reason=%s", failure.what());
+                }
+                signals.async_wait(handle);
+                return;
             }
-        });
+#endif
+            proxy.stop();
+        };
+        signals.async_wait(handle);
         io.run();
         return 0;
     }
