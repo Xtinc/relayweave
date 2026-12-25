@@ -169,25 +169,11 @@ function resetFlowView(reserveAgents = false) {
   flowView = {content, bounds: null, zoom: 1};
 }
 
-/* Modern light-first topology palette & client-side SVG visual polish */
+/* Topology SVG */
 const SVG_NS = "http://www.w3.org/2000/svg";
-const MODERN_ROUTE_COLORS = {
-  "#4389bd": "#3b82f6",
-  "#7764b7": "#8b5cf6",
-  "#369b91": "#10b981",
-  "#c68b42": "#f59e0b",
-  "#bd6884": "#ec4899",
-  "#607eaa": "#0ea5e9",
-  "#b87552": "#f97316",
-  "#719b70": "#14b8a6",
-  "#a56ca6": "#a855f7",
-  "#4f9caf": "#06b6d4",
-  "#c47563": "#f43f5e",
-  "#939044": "#6366f1",
-};
+// Keep the muted, stable route colors supplied by the topology renderer.
 function routeColor(route) {
-  const raw = String(route?.color || "").toLowerCase();
-  return MODERN_ROUTE_COLORS[raw] || route?.color || "#3b82f6";
+  return route?.color || "var(--series-1)";
 }
 function svgEl(tag, attrs) {
   const el = document.createElementNS(SVG_NS, tag);
@@ -553,21 +539,20 @@ function nodeHealth(map) {
   const rows = nodes.map((node) => {
     const percent = node.available == null ? null : Math.round(node.available * 100);
     const flows = node.connection_count == null ? "—" : (node.partial ? "≥" : "") + node.connection_count;
-    const flowLabel = flows === "—" ? "— flows" : flows + (flows === "1" ? " flow" : " flows");
     const state = node.stale ? "stale" : node.state;
     const maxQ = maxNodeQueue(node);
     const qChip = maxQ
       ? `<span class="queue-chip ${queueTone(maxQ.us)}" title="Highest executor queue delay">${escapeText(maxQ.label)} ${escapeText(fmtUs(maxQ.us))}</span>`
       : `<span class="queue-chip">${node.stale ? "Report expired" : "Queue —"}</span>`;
     return `<button type="button" class="health-row ${state}" data-select-node="${escapeAttribute(node.node_id)}" title="Inspect ${escapeAttribute(node.node_id)}">
-      <span class="health-row-main"><span class="dot"></span><span class="node-name">${escapeText(node.node_id)}</span><span class="pct">${percent == null ? "—" : percent + "%"}</span></span>
-      <span class="bar"><i style="width:${percent ?? 0}%"></i></span>
-      <span class="health-row-meta">${qChip}<span>${escapeText(flowLabel)}</span></span>
+      <span class="node-summary"><span class="dot"></span><span class="node-name">${escapeText(node.node_id)}</span>${qChip}</span>
+      <span>${escapeText(flows)}<span class="sr-only"> flows</span></span>
+      <span class="pct"><span class="bar"><i style="width:${percent ?? 0}%"></i></span><span>${percent == null ? "—" : percent + "%"}<span class="sr-only"> headroom</span></span></span>
     </button>`;
   }).join("");
   return {
     head: `<h3><svg class="icon" aria-hidden="true"><use href="#icon-pulse"/></svg>Node health</h3>${statusPill}`,
-    body: `<div class="health-caption"><span>Node / queue delay</span><span>Headroom</span></div>`
+    body: `<div class="health-caption"><span>Node / delay</span><span>Flows</span><span>Headroom</span></div>`
       + (rows || "<p>No node reports</p>")
       + (map.missing_nodes.length ? flowFields([["Missing nodes", map.missing_nodes.join(", ")]], true) : "")
       + (map.unmatched_count ? flowFields([["Unmatched", map.unmatched_count]]) : "")
@@ -887,21 +872,35 @@ function historyGaps(history) {
 }
 function linePathGapped(pts, gaps, baseline) {
   const gapIdx = new Set((gaps || []).map((g) => g.i));
-  let d = "", area = "", lastX;
-  pts.forEach((point, i) => {
-    if (lastX != null && (!point || gapIdx.has(i - 1))) {
-      area += ` L${lastX} ${baseline} Z`;
-      lastX = null;
+  let line = "", area = "", segment = "";
+  // Limit each tangent to the smaller adjacent slope. This keeps every
+  // Bézier segment inside the sample range, including at peaks and gaps.
+  function tangent(i) {
+    const a = pts[i - 1], b = pts[i], c = pts[i + 1];
+    if (!a || !c || gapIdx.has(i - 1) || gapIdx.has(i) || a.x >= b.x || b.x >= c.x) return 0;
+    const left = (b.y - a.y) / (b.x - a.x), right = (c.y - b.y) / (c.x - b.x);
+    return left * right > 0 ? Math.sign(left) * Math.min(Math.abs(left), Math.abs(right)) : 0;
+  }
+  const xy = (x, y) => x.toFixed(2) + " " + y.toFixed(2);
+  let startX;
+  pts.forEach((p, i) => {
+    if (!p) return;
+    const prev = pts[i - 1];
+    if (!prev || gapIdx.has(i - 1)) {
+      segment = "M" + xy(p.x, p.y);
+      startX = p.x;
+    } else {
+      const dx = (p.x - prev.x) / 3;
+      segment += " C" + xy(prev.x + dx, prev.y + dx * tangent(i - 1))
+        + " " + xy(p.x - dx, p.y - dx * tangent(i)) + " " + xy(p.x, p.y);
     }
-    if (!point) return;
-    const x = point.x.toFixed(2), y = point.y.toFixed(2);
-    d += (lastX == null ? " M" : " L") + x + " " + y;
-    if (lastX == null) area += ` M${x} ${baseline}`;
-    area += ` L${x} ${y}`;
-    lastX = x;
+    if (!pts[i + 1] || gapIdx.has(i)) {
+      // A lone sample needs a round line cap to remain visible.
+      line += segment + (startX === p.x ? " h0" : "");
+      area += segment + " L" + xy(p.x, baseline) + " L" + xy(startX, baseline) + " Z";
+    }
   });
-  if (lastX != null) area += ` L${lastX} ${baseline} Z`;
-  return {line: d, area};
+  return {line, area};
 }
 function niceTicks(min, max, count) {
   if (min === max) { min = min - 1; max = max + 1; }
@@ -991,25 +990,21 @@ function drawChart(svg, tipEl, history, series, fmtY, fmtAxisY, domain) {
   if (!hasData) {
     parts = `<text x="${W / 2}" y="${H / 2}" text-anchor="middle" class="tick">No samples in this interval</text>`;
   }
-  let markers = "";
   for (const s of series) {
     const pts = history.map((p) => {
       const v = p[s.key];
       if (v === UNSET || v == null) return null;
       return {x: sx(p.t), y: sy(v)};
     });
-    const last = pts.findLast(Boolean);
-    if (last) markers += `<circle class="marker" cx="${last.x.toFixed(2)}" cy="${last.y.toFixed(2)}" r="4" fill="var(${s.colorVar})"/>`;
     const color = `var(${s.colorVar})`;
     const path = linePathGapped(pts, gaps, m.t + ph);
     const fill = svg.id + "-" + s.key;
-    parts += `<defs><linearGradient id="${fill}" x2="0" y2="1"><stop stop-color="${color}" stop-opacity=".18"/><stop offset="1" stop-color="${color}" stop-opacity=".01"/></linearGradient></defs>`
+    parts += `<defs><linearGradient id="${fill}" x2="0" y2="1"><stop stop-color="${color}" stop-opacity=".14"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>`
       + `<path fill="url(#${fill})" d="${path.area}"/><path class="series" stroke="${color}" d="${path.line}"/>`;
   }
-  parts += markers;
   parts += `<line class="crosshair" data-crosshair x1="0" x2="0" y1="${m.t}" y2="${m.t + ph}"/>`;
   for (const s of series) {
-    parts += `<circle class="hover-dot" data-hover-dot="${s.key}" r="4.5" fill="var(${s.colorVar})" cx="0" cy="0"/>`;
+    parts += `<circle class="hover-dot" data-hover-dot="${s.key}" r="4" fill="var(${s.colorVar})" cx="0" cy="0"/>`;
   }
   parts += `<rect class="hover-hit" x="${m.l}" y="${m.t}" width="${pw}" height="${ph}"/>`;
   parts += `<rect class="zoom-selection" x="0" y="${m.t}" width="0" height="${ph}"/>`;
@@ -1417,17 +1412,29 @@ function renderMatrix(map) {
   const metric = $("matrix-metric").value;
   matrixLinkIndex.clear();
   const links = new Map();
+  let low = Infinity, high = -Infinity;
   for (const link of map.links) {
+    if (!link.stale && Number.isFinite(link[metric])) {
+      low = Math.min(low, link[metric]);
+      high = Math.max(high, link[metric]);
+    }
     matrixLinkIndex.set(link.id, link);
     links.set(JSON.stringify([link.source, link.destination]), link);
   }
+  const format = (value) => linkValue({[metric]: value}, metric);
+  const scale = $("matrix-scale");
+  scale.textContent = low > high ? "" : low === high ? format(low) : format(low) + " – " + format(high);
+  scale.classList.toggle("uniform", low === high);
   const rows = names.map((source) => {
     const cells = names.map((destination) => {
       if (source === destination) return '<td class="self">·</td>';
       const link = links.get(JSON.stringify([source, destination]));
       if (!link) return "<td>—</td>";
       const value = linkValue(link, metric);
-      return `<td><button type="button" data-inspect="link" data-id="${escapeAttribute(link.id)}" class="${link.state}">${value}</button></td>`;
+      const measured = !link.stale && Number.isFinite(link[metric]);
+      const level = measured && high > low ? Math.round(4 * (link[metric] - low) / (high - low)) : 0;
+      const intensity = measured ? 6 + 6 * level : 0;
+      return `<td><button type="button" style="--intensity:${intensity}%" aria-label="${escapeAttribute(value)} · ${link.state}" data-inspect="link" data-id="${escapeAttribute(link.id)}" class="${link.state}">${value}</button></td>`;
     }).join("");
     return `<tr><th scope="row">${escapeText(source)}</th>${cells}</tr>`;
   }).join("");
@@ -1501,7 +1508,7 @@ function sparkline(id, points, field, domain) {
   const path = linePathGapped(coords, historyGaps(points), 24);
   const gradId = "spark-" + id;
   el.innerHTML = coords.filter(Boolean).length >= 2
-    ? `<svg viewBox="0 0 120 24" preserveAspectRatio="none" aria-hidden="true"><defs><linearGradient id="${gradId}" x2="0" y2="1"><stop stop-color="currentColor" stop-opacity=".22"/><stop offset="1" stop-color="currentColor" stop-opacity=".02"/></linearGradient></defs><path d="${path.area}" fill="url(#${gradId})"/><path d="${path.line}" stroke="currentColor" stroke-width="1.7" vector-effect="non-scaling-stroke" stroke-linejoin="round" fill="none"/></svg>`
+    ? `<svg viewBox="0 0 120 24" preserveAspectRatio="none" aria-hidden="true"><defs><linearGradient id="${gradId}" x2="0" y2="1"><stop stop-color="currentColor" stop-opacity=".16"/><stop offset="1" stop-color="currentColor" stop-opacity="0"/></linearGradient></defs><path d="${path.area}" fill="url(#${gradId})"/><path d="${path.line}" stroke="currentColor" stroke-width="1.7" vector-effect="non-scaling-stroke" stroke-linejoin="round" fill="none"/></svg>`
     : "Online service rate";
 }
 function renderSummary(data, rates, domain) {
@@ -1513,7 +1520,7 @@ function renderSummary(data, rates, domain) {
   $("note-nodes").textContent = !total ? "Awaiting reports" : online === total ? "All online" : (total - online) + " offline";
   $("note-nodes").className = "metric-note " + (!total ? "" : online === total ? "good" : "critical");
   $("note-flows").textContent = ["ready", "partial"].includes(map.state)
-    ? map.route_count + (map.route_count === 1 ? " route" : " routes") + (map.partial ? " · partial" : " · live") : "No current report";
+    ? map.route_count + (map.route_count === 1 ? " route" : " routes") + (map.partial ? " · partial" : "") : "No current report";
   $("total-services").textContent = online ? (online < total ? "≥" : "") + services.length : "—";
   $("note-services").textContent = online ? services.filter((s) => Object.keys(s.accessors).length).length + " with clients" : "No current report";
   const links = map.links;
@@ -1529,7 +1536,6 @@ function renderSummary(data, rates, domain) {
   $("total-links").innerHTML = links.length ? `${measured ? usable : "—"} <small>/ ${links.length}</small>` : "—";
   $("note-links").textContent = links.length ? issues.join(" · ") || "All usable" : "No link samples";
   $("note-links").className = "metric-note " + tone;
-  $("metric-links").style.setProperty("--accent", `var(--status-${tone})`);
   for (const direction of ["rx", "tx"]) {
     const el = $("total-" + direction);
     const rate = services.reduce((sum, item) => sum + item[direction + "_bytes_per_second"], 0);
@@ -1577,8 +1583,9 @@ function serviceTree(t, expanded) {
   const connections = accessors.reduce((sum, [, count]) => sum + count, 0);
   const children = accessors.length
     ? accessors.map(([client, count]) => {
-      const location = t.accessor_locations?.[client] || {label: "🌐 ---", title: "Location lookup pending"};
-      return `<li><span class="accessor-location" title="${escapeAttribute(location.title)}">${escapeText(location.label)}</span><span>${escapeText(client)}</span><span class="connection-count">(${count})</span></li>`;
+      const location = t.accessor_locations?.[client] || {label: "—", title: "Location lookup pending"};
+      const label = location.label.replace(/^🌐\s*---$/, "—").replace(/^🏠\s*/, "");
+      return `<li><span class="accessor-location" title="${escapeAttribute(location.title)}">${escapeText(label)}</span><span>${escapeText(client)}</span><span class="connection-count">(${count})</span></li>`;
     }).join("")
     : `<li class="no-accessor">No active accessors</li>`;
   return `<details class="service-tree" data-service="${escapeAttribute(key)}"${expanded.has(key) ? ' open=""' : ""}>`
@@ -1726,7 +1733,7 @@ function renderCharts(data) {
     });
   });
   bandwidthServices.sort((a, b) => a.label.localeCompare(b.label));
-  if (nodes.some((n) => n.connected)) bandwidthServices.unshift({key: "cluster", label: "Online nodes · est."});
+  if (nodes.some((n) => n.connected)) bandwidthServices.unshift({key: "cluster", label: "Cluster estimate"});
   populateServiceSelect(bandwidthServices);
   const aggregate = bandwidthSelection === "cluster";
   const rates = currentView === "overview" || aggregate ? clusterRates(nodes, bandwidthDomain) : [];

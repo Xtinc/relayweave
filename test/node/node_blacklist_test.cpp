@@ -7,14 +7,18 @@
 
 TEST_MEMBER(RelayNode, control_acceptor_)
 TEST_MEMBER(RelayNode, control_blacklist_)
+TEST_MEMBER(RelayNode, journal_)
 TEST_MEMBER(RelayNode, tcp_pipeline_)
 TEST_MEMBER(StreamPipeline, acceptor_)
 TEST_MEMBER(StreamPipeline, blacklist_)
+TEST_MEMBER(StreamPipeline, record_failure)
 TEST_MEMBER(StreamPipeline, bind)
 TEST_MEMBER(ClusterMgr, acceptor_)
 TEST_MEMBER(ClusterMgr, blacklist_)
+TEST_MEMBER(FlowProtocol, events_)
 TEST_MEMBER(LnkChannel, acceptor_)
 TEST_MEMBER(LnkChannel, blacklist_)
+TEST_MEMBER(LnkChannel, record_failure)
 TEST_MEMBER(PeerBlacklist, entries_)
 
 namespace
@@ -67,11 +71,12 @@ struct Fixture
     asio::ssl::context server_context{asio::ssl::context::tls};
     asio::ssl::context client_context{asio::ssl::context::tls};
     asio::ssl::context anonymous_context{asio::ssl::context::tls};
-    std::shared_ptr<RelayNode> node;
+    RelayNode node;
     std::array<tcp::endpoint, 4> endpoints;
-    std::vector<std::thread> workers;
+    std::thread control_worker;
+    std::vector<std::thread> data_workers;
 
-    Fixture()
+    NodeConfig configure()
     {
         auto config = make_test_node_config();
         config.control.address = config.tcp.address = config.datagram.address = "127.0.0.1";
@@ -86,34 +91,39 @@ struct Fixture
         client_context.use_certificate_chain_file((files / "tls_channel_test_client.pem").string());
         client_context.use_private_key_file((files / "tls_channel_test_client.key").string(), asio::ssl::context::pem);
         anonymous_context.load_verify_file(config.server_ca_file.string());
-        node = std::make_shared<RelayNode>(control, transfer, datagram, data, server_context, config);
-        node->start();
-        endpoints = {test_access::RelayNode_control_acceptor_(*node).local_endpoint(),
+        return config;
+    }
+
+    Fixture() : node(control, transfer, datagram, data, server_context, configure())
+    {
+        node.start();
+        endpoints = {test_access::RelayNode_control_acceptor_(node).local_endpoint(),
                      test_access::StreamPipeline_acceptor_(pipeline()).local_endpoint(),
                      test_access::ClusterMgr_acceptor_(test_node::cluster(node)).local_endpoint(),
                      test_access::LnkChannel_acceptor_(links()).local_endpoint()};
-        workers.emplace_back([this] { control.run(); });
-        workers.emplace_back([this] { transfer.run(); });
-        workers.emplace_back([this] { datagram.run(); });
-        workers.emplace_back([this] { data.run(); });
+        control_worker = std::thread([this] { control.run(); });
+        data_workers.emplace_back([this] { transfer.run(); });
+        data_workers.emplace_back([this] { datagram.run(); });
+        data_workers.emplace_back([this] { data.run(); });
     }
 
     ~Fixture()
     {
-        node->stop();
-        control_work.reset();
+        node.stop();
         transfer_work.reset();
         datagram_work.reset();
         data_work.reset();
-        for (auto &worker : workers)
+        for (auto &worker : data_workers)
         {
             worker.join();
         }
+        control_work.reset();
+        control_worker.join();
     }
 
     StreamPipeline &pipeline()
     {
-        return *test_access::RelayNode_tcp_pipeline_(*node);
+        return test_access::RelayNode_tcp_pipeline_(node);
     }
 
     LnkChannel &links()
@@ -138,7 +148,7 @@ struct Fixture
     {
         if (index == 0)
         {
-            return test_access::RelayNode_control_blacklist_(*node);
+            return test_access::RelayNode_control_blacklist_(node);
         }
         if (index == 1)
         {
@@ -189,6 +199,85 @@ struct Fixture
         co_return std::move(socket);
     }
 };
+
+void blacklist_without_flow_notifications()
+{
+    asio::io_context control, data;
+    NodeJournal journal(control.get_executor());
+    {
+        FlowProtocol protocol(data.get_executor(), control.get_executor(), "test", "127.0.0.1", 0, "127.0.0.1", 0,
+                              journal);
+        test_access::FlowProtocol_events_(protocol).close();
+        asio::post(data, [&protocol] {
+            const auto ip = asio::ip::make_address_v4("192.0.2.9");
+            for (int i = 0; i < PeerBlacklist::failure_limit; ++i)
+                test_access::LnkChannel_record_failure(protocol.links(), ip, "test");
+        });
+        data.run();
+    }
+    require(journal.report(njson::object(), "node").at("entries").empty(), "Data executor wrote the journal directly");
+    control.run();
+    const auto entries = journal.report(njson::object(), "node").at("entries");
+    require(entries.size() == 1 && entries[0].at("code") == "blacklist.ban" &&
+                entries[0].at("detail") == "listener=nodelink-tcp ip=192.0.2.9 failures=5 rounds=30",
+            "NodeLink journal delivery depended on the Flow queue or listener lifetime");
+}
+
+void blacklist_journal(Fixture &fixture)
+{
+    const std::array<std::string, 4> listeners{"agent-control", "agent-data", "cluster-control", "nodelink-tcp"};
+    for (int index = 0; index < 4; ++index)
+    {
+        asio::post(fixture.executor(index), asio::use_future([&fixture, index] {
+            auto &list = fixture.blacklist(index);
+            const auto source = asio::ip::make_address_v4("192.0.2.1");
+            const auto fail = [&](asio::ip::address_v4 ip) {
+                if (index == 1)
+                    test_access::StreamPipeline_record_failure(fixture.pipeline(), ip);
+                else if (index == 3)
+                    test_access::LnkChannel_record_failure(fixture.links(), ip, "local diagnostic");
+                else
+                {
+                    const auto result = list.record_failure(ip, "local diagnostic");
+                    test_access::RelayNode_journal_(fixture.node).record_blacklist(list.listener(), ip, result);
+                }
+            };
+            for (int attempt = 0; attempt < PeerBlacklist::failure_limit; ++attempt)
+                fail(source);
+            require(list.blocked(source), "Expected a ban after reaching the failure limit");
+            fail(source);
+            if (index == 1)
+            {
+                for (std::uint32_t ip = 1; ip <= PeerBlacklist::capacity + 1; ++ip)
+                    fail(asio::ip::address_v4(ip));
+            }
+            test_access::PeerBlacklist_entries_(list).clear();
+        })).get();
+    }
+    // Each listener has finished posting before this control task is queued.
+    const auto report = asio::post(fixture.control, asio::use_future([&fixture] {
+        return test_access::RelayNode_journal_(fixture.node).report(njson::object(), "node");
+    })).get();
+    NodeJournal::validate_report(report);
+    std::size_t bans = 0, full = 0;
+    for (const auto &entry : report.at("entries"))
+    {
+        if (entry.at("code") == "blacklist.ban")
+        {
+            require(entry.at("level") == "warn" && bans < listeners.size() &&
+                        entry.at("detail") == "listener=" + listeners[bans] + " ip=192.0.2.1 failures=5 rounds=30",
+                    "Wrong blacklist ban event");
+            ++bans;
+        }
+        if (entry.at("code") == "blacklist.full")
+        {
+            require(entry.at("level") == "error" && entry.at("detail") == "listener=agent-data limit=16384",
+                    "Wrong blacklist capacity event");
+            ++full;
+        }
+    }
+    require(bans == listeners.size() && full == 1, "Missing or duplicate blacklist events");
+}
 
 template <class Stream> asio::awaitable<std::size_t> drain(Stream &stream)
 {
@@ -412,12 +501,14 @@ int main()
     try
     {
         asio::io_context client;
+        blacklist_without_flow_notifications();
         Fixture fixture;
+        blacklist_journal(fixture);
         std::vector<tcp::socket> pending;
         auto result = asio::co_spawn(client, scenario(fixture, pending), asio::use_future);
         client.run();
         result.get();
-        require(fixture.node->stop(), "Node did not drain authenticated or pending connections");
+        require(fixture.node.stop(), "Node did not drain authenticated or pending connections");
         for (const int index : {0, 1, 2, 3})
         {
             auto check = [&fixture, index]() -> asio::awaitable<void> {

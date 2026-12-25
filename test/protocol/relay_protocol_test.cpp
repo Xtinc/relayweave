@@ -1,6 +1,7 @@
 #include "udp_channel.h"
 #include "message.h"
 
+#include <algorithm>
 #include <functional>
 #include <iostream>
 #include <limits>
@@ -464,10 +465,15 @@ void test_mtu_schedule()
     };
     require(tick(false).empty(), "A failed ordinary echo launched size probes");
     const auto initial = tick(true);
-    require(initial.size() == 7, "The first reply did not launch a cold batch");
+    require(initial.size() == 7 && std::ranges::count(initial, 1200) == 1 && std::ranges::count(initial, 576) == 1,
+            "The first reply did not launch the full cold batch");
     require(tick(true).empty(), "A second RTT started a duplicate batch");
     for (auto it = initial.rbegin(); it != initial.rend(); ++it)
-        path.record(*it, *it <= 1300, *it > 1300 ? 1300 : 0, now);
+    {
+        require(!path.measured(now), "An incomplete batch published a partial measurement");
+        const bool ready = path.record(*it, *it <= 1300, *it > 1300 ? 1300 : 0, now);
+        require(ready == !path.pending(), "A partial batch woke a connection early");
+    }
     require(!path.pending() && path.measured(now) == 1300, "Reordered replies lost the largest confirmed size");
     for (unsigned sent = 4; sent < 60; ++sent)
         require(tick(true).empty(), "PMTU refresh was triggered before 60 ordinary echoes");
@@ -480,7 +486,23 @@ void test_mtu_schedule()
     require(hinted.size() == 1 && hinted.front() == 1372, "A router hint did not advance on the next tick");
     path.record(1372, true, 0, now);
     require(path.measured(now) == 1372 && tick(true).empty(), "A confirmed router hint did not finish the refresh");
-    require(!path.measured(now + 121s), "An expired measurement remained usable");
+    const auto later = now + 121s;
+    require(!path.measured(later), "An expired measurement remained usable");
+    const auto cold = path.next(true, later);
+    require(!cold.empty(), "Expired measurement did not start a new batch");
+    path.record(cold.back(), true, 0, later);
+    require(!path.measured(later), "An early reply revived an expired measurement");
+
+    PathMTU lost;
+    for (const auto size : lost.next(true, now))
+        lost.record(size, false, 0, now);
+    require(lost.cached(now) && !lost.measured(now) && lost.next(true, now + 4s).empty(),
+            "A failed size batch must suppress retries without reporting a measured MTU");
+    const auto recovered = lost.next(true, now + 5s);
+    require(recovered.size() == initial.size(), "A failed batch did not expire");
+    for (const auto size : recovered)
+        require(lost.record(size, true, 0, now + 5s) == (size == PathMTU::maximum),
+                "The maximum reply must wake waiters exactly once");
 
     // Exercise the real batch and subsequent RTT ticks for every IPv4 boundary, including total loss.
     for (unsigned mtu = PathMTU::minimum - 1; mtu <= PathMTU::maximum; ++mtu)

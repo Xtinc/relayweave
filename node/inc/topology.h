@@ -3,7 +3,6 @@
 
 #include "cluster_mgr.h"
 #include "node_journal.h"
-#include "async_event.h"
 #include "probe_set.h"
 #include <chrono>
 #include <cstdint>
@@ -26,19 +25,18 @@ class Topology
     /**
      * @brief Construct local topology state and probes without starting the reporting task.
      * @param io_context Single-threaded control context owning probes, reports, and snapshot state.
-     * @param node_id Unique nonempty cluster Node identity.
-     * @param master True when this Node aggregates member reports as cluster master.
+     * @param config Borrow the local cluster identity and role for the lifetime of the topology.
      * @param cluster_mgr Node-owned cluster manager borrowed for membership and report exchange.
      * @param metrics Node-owned metrics provider borrowed for control-side snapshots.
      * @param journal Node-owned journal of membership and health transitions.
      */
-    Topology(asio::io_context &io_context, std::string node_id, bool master, ClusterMgr &cluster_mgr,
+    Topology(asio::io_context &io_context, const ClusterConfig &config, ClusterMgr &cluster_mgr,
              const NodeMetrics &metrics, NodeJournal &journal);
 
-    /** @brief Start the reporting task once during bootstrap or on control_io. */
+    /** @brief Start the reporting task. RelayNode calls this once before shutdown. */
     void start();
-    /** @brief Stop and drain probes and reporting. Propagate any drain failure to every waiter. */
-    asio::awaitable<void> close();
+    /** @brief Cancel probes and reporting on control_io. Keep Topology alive until control_io drains. */
+    void stop();
     /**
      * @brief Validate and apply a newer master membership list, updating probe targets.
      * @param params Master membership payload with authenticated source, epoch, version, master ID, and
@@ -97,14 +95,6 @@ class Topology
   private:
     using Clock = std::chrono::steady_clock;
 
-    enum class State
-    {
-        Created,
-        Running,
-        Stopping,
-        Stopped,
-    };
-
     /** @brief Retain a member's latest sequence, receive time, queue delays, and link measurements. */
     struct Report
     {
@@ -136,8 +126,7 @@ class Topology
     static constexpr auto report_expiry = std::chrono::seconds(15);
 
     asio::io_context &io_context_;
-    std::string node_id_;
-    bool master_;
+    const ClusterConfig &config_;
     ClusterMgr &cluster_mgr_;
     const NodeMetrics &metrics_;
     NodeJournal &journal_;
@@ -145,8 +134,6 @@ class Topology
     std::array<NodeJournal::Level, 3> queue_levels_{};
     std::map<std::string, NodeJournal::Level> link_levels_;
     asio::steady_timer wake_timer_;
-    AsyncEvent finished_;
-    std::exception_ptr drain_error_;
     ProbeSet probes_;
     std::map<std::string, NodeAddress> members_;
     std::map<std::string, Report> reports_;
@@ -156,7 +143,7 @@ class Topology
     std::uint64_t epoch_ = 0;
     std::uint64_t members_version_ = 0;
     std::uint64_t report_sequence_ = 0;
-    State state_ = State::Created;
+    bool running_ = false;
 };
 
 #endif

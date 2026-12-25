@@ -1,4 +1,5 @@
 #include "node_common.h"
+#include "tls_test_config.h"
 #include "registry_mgr.h"
 #include "node_journal.h"
 #include <limits>
@@ -20,10 +21,11 @@ void verify_service_ownership()
     using Result = RegistryMgr::Result;
     asio::io_context io;
     asio::ssl::context ssl(asio::ssl::context::tls);
-    auto first = std::make_shared<TLSChannel>(asio::ip::tcp::socket(io), ssl, TLSChannelRole::S);
-    auto second = std::make_shared<TLSChannel>(asio::ip::tcp::socket(io), ssl, TLSChannelRole::S);
-    NodeJournal journal;
-    RegistryMgr registry(2, 3, 2, journal);
+    auto first = std::make_shared<TLSChannel>(asio::ip::tcp::socket(io), ssl, TLSChannelRole::S, test_tls::defaults);
+    auto second = std::make_shared<TLSChannel>(asio::ip::tcp::socket(io), ssl, TLSChannelRole::S, test_tls::defaults);
+    NodeJournal journal(io.get_executor());
+    const ControlNodeConfig limits{"127.0.0.1", 0, 2, 3, 2};
+    RegistryMgr registry(limits, journal);
     const auto a = registry.add(first);
     const auto b = registry.add(second);
     require(a && b && a != b && registry.full() && registry.find_session(a) == first &&

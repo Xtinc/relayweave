@@ -1,7 +1,7 @@
 #include "icmp.h"
 #include "platform.h"
 #include "agent_session.h"
-#include "forwarder.h"
+#include "relay_agent.h"
 #include "xfr_channel.h"
 #include <algorithm>
 
@@ -11,7 +11,7 @@ void AgentSession::install_endpoint(const njson &p)
 {
     RelayEndpoint parsed;
     const auto addresses = NodeAddress::from_params(p, "relay endpoint");
-    const auto &selected = addresses.select(owner.session_options().network_label);
+    const auto &selected = addresses.select(owner.config_.network_label);
     parsed.address = selected.address;
     PROXY_DEBUG_PRINT("Relay address selecting label=%s address=%s", selected.label.c_str(), parsed.address.c_str());
     parsed.port = config::message_data_port(p);
@@ -169,7 +169,7 @@ asio::awaitable<void> AgentSession::run(std::vector<std::string> configured_path
         {
             throw_if_cancelled();
             // Selection accesses control_io state; attach and transfer stay on transfer_io.
-            selection = co_await owner.select_relay(service, destination, deadline, std::move(configured_path));
+            selection = co_await owner.agent_.select_relay(service, destination, deadline, std::move(configured_path));
             throw_if_cancelled();
             if (Clock::now() >= deadline)
             {
@@ -279,21 +279,25 @@ asio::awaitable<void> AgentSession::run(std::vector<std::string> configured_path
 
 asio::awaitable<void> AgentSession::attach()
 {
-    const auto control = selection.server.channel.lock();
-    if (!control)
+    asio::any_io_executor probes;
     {
-        throw std::runtime_error("primary control unavailable for attachment");
+        const auto control = selection.server.channel.lock();
+        if (!control)
+        {
+            throw std::runtime_error("primary control unavailable for attachment");
+        }
+        probes = control->executor();
     }
     RelayAttach attachment{producer() ? RelayAttach::Producer : RelayAttach::Consumer,
                            endpoint->uuid, endpoint->ticket, {}};
     BytesBuf frame;
     if (service.protocol == RelayProtocol::Udp)
     {
-        frame = co_await attach_udp(attachment, control->executor());
+        frame = co_await attach_udp(attachment, std::move(probes));
     }
     else
     {
-        co_await attach_stream(attachment, control->executor());
+        co_await attach_stream(attachment, std::move(probes));
     }
 
     while (!tunnel_ready() && reason.empty())
@@ -327,7 +331,7 @@ asio::awaitable<void> AgentSession::attach()
 
 asio::awaitable<void> AgentSession::attach_stream(RelayAttach attachment, asio::any_io_executor probes)
 {
-    const auto &options = owner.session_options();
+    const auto timeout = owner.config_.connect_timeout;
     auto &sockets = std::get<StreamData>(data);
     if (target && service.protocol != RelayProtocol::Tls)
     {
@@ -336,9 +340,8 @@ asio::awaitable<void> AgentSession::attach_stream(RelayAttach attachment, asio::
     // StreamPipeline listens on IPv4. An IPv6 attempt can consume the entire attach deadline.
     auto endpoints = co_await sockets.resolver.async_resolve(
         asio::ip::tcp::v4(), endpoint->address, std::to_string(endpoint->port),
-        asio::cancel_after(remaining(options.connect_timeout), asio::use_awaitable));
-    co_await connect_relay(sockets.transfer, endpoints, remaining(options.connect_timeout),
-                           PathMTU::maximum, probes);
+        asio::cancel_after(remaining(timeout), asio::use_awaitable));
+    co_await connect_relay(sockets.transfer, endpoints, remaining(timeout), probes);
     attachment.connection_id.emplace();
     co_await asio::async_read(sockets.transfer, asio::buffer(*attachment.connection_id),
                               asio::cancel_at(deadline, asio::use_awaitable));
@@ -351,13 +354,13 @@ asio::awaitable<void> AgentSession::attach_stream(RelayAttach attachment, asio::
 
 asio::awaitable<BytesBuf> AgentSession::attach_udp(RelayAttach attachment, asio::any_io_executor probes)
 {
-    const auto &options = owner.session_options();
+    const auto timeout = owner.config_.connect_timeout;
     auto &sockets = std::get<DatagramData>(data);
     if (target)
     {
         auto endpoints = co_await sockets.resolver.async_resolve(
             target->target_host, std::to_string(target->target_port),
-            asio::cancel_after(remaining(options.connect_timeout), asio::use_awaitable));
+            asio::cancel_after(remaining(timeout), asio::use_awaitable));
         throw_if_cancelled();
         const auto address = endpoints.begin()->endpoint();
         sockets.target.emplace(owner.executor());
@@ -366,7 +369,7 @@ asio::awaitable<BytesBuf> AgentSession::attach_udp(RelayAttach attachment, asio:
     }
     auto endpoints = co_await sockets.resolver.async_resolve(
         endpoint->address, std::to_string(endpoint->port),
-        asio::cancel_after(remaining(options.connect_timeout), asio::use_awaitable));
+        asio::cancel_after(remaining(timeout), asio::use_awaitable));
     throw_if_cancelled();
 
     const auto address = endpoints.begin()->endpoint();
@@ -406,7 +409,7 @@ Clock::duration AgentSession::remaining(Clock::duration timeout) const
 asio::awaitable<void> AgentSession::connect_target()
 {
     auto &sockets = std::get<StreamData>(data);
-    const auto timeout = owner.session_options().connect_timeout;
+    const auto timeout = owner.config_.connect_timeout;
     const auto endpoints =
         co_await sockets.resolver.async_resolve(target->target_host, std::to_string(target->target_port),
                                                 asio::cancel_after(remaining(timeout), asio::use_awaitable));
@@ -416,12 +419,11 @@ asio::awaitable<void> AgentSession::connect_target()
 asio::awaitable<void> AgentSession::establish_tls()
 {
     auto &sockets = std::get<StreamData>(data);
-    const auto &options = owner.session_options();
-    sockets.tls.emplace(std::move(sockets.transfer), options.ssl_context);
+    sockets.tls.emplace(std::move(sockets.transfer), owner.business_context_);
     auto &tls = *sockets.tls;
     tls.next_layer().set_option(asio::ip::tcp::no_delay(true));
     co_await tls.async_handshake(producer() ? asio::ssl::stream_base::server : asio::ssl::stream_base::client,
-                                 asio::cancel_after(remaining(options.handshake_timeout), asio::use_awaitable));
+                                 asio::cancel_after(remaining(owner.config_.channel.handshake_timeout), asio::use_awaitable));
     std::array<std::uint8_t, 4> header;
     std::array<std::uint8_t, 1> confirmation{1};
     if (producer())
@@ -457,7 +459,7 @@ asio::awaitable<void> AgentSession::establish_tls()
 asio::awaitable<void> AgentSession::finish_tls()
 {
     auto &tls = *std::get<StreamData>(data).tls;
-    const auto finish_deadline = Clock::now() + owner.session_options().disconnect_timeout;
+    const auto finish_deadline = Clock::now() + owner.config_.channel.disconnect_timeout;
     co_await tls.async_shutdown(asio::cancel_at(finish_deadline, asio::use_awaitable));
     tls.next_layer().shutdown(asio::ip::tcp::socket::shutdown_send);
     std::array<std::uint8_t, 1> tail;

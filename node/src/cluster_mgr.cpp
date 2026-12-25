@@ -1,19 +1,16 @@
-#include "icmp.h"
 #include "xfr_channel.h"
 #include "cluster_mgr.h"
+#include "random_id.h"
 #include "relay_node.h"
 #include <algorithm>
 #include <asio/experimental/awaitable_operators.hpp>
-#include <random>
-#include <map>
-#include <unordered_map>
 
 /**
  * @brief Define a master-room participant on control_io.
  * @details The room retains participants until their connection tasks leave; delivery only
  * queues a message, and stop() requests shutdown without waiting for connection drainage.
  */
-class ClusterParticipant
+class ClusterMgr::ClusterParticipant
 {
   public:
     /** @brief Destroy a participant after its owned connection work has drained. */
@@ -28,205 +25,162 @@ class ClusterParticipant
     virtual void stop() = 0;
 };
 
-/**
- * @brief Own master participants, publish membership, and authenticate message sources.
- * @details All access requires control_io. The master accept loop owns this room and drains
- * remote sessions before destruction; sessions borrow the room until they leave.
- */
-class ClusterRoom
+ClusterMgr::ClusterRoom::ClusterRoom(ClusterMgr &manager) : manager_(manager), epoch_(generate_random_id())
 {
-  public:
-    /** @brief Initialize a master room with one membership epoch and an empty participant set. */
-    ClusterRoom(asio::any_io_executor executor, std::string master_id, std::uint64_t epoch)
-        : master_id_(std::move(master_id)), epoch_(epoch), changed_(executor)
-    {
-    }
+}
 
-    /** @brief Retain a participant and publish membership if its identity is already known. */
-    void join(std::unique_ptr<ClusterParticipant> participant)
-    {
-        auto *member = participant.get();
-        participants_.emplace(member, std::move(participant));
-        if (!member->node_id().empty())
-        {
-            ready(*member);
-        }
-    }
+ClusterMgr::ClusterRoom::~ClusterRoom() = default;
 
-    /** @brief Index an authenticated member exactly once, before publishing its presence. */
-    void ready(ClusterParticipant &member)
+void ClusterMgr::ClusterRoom::join(std::unique_ptr<ClusterParticipant> participant)
+{
+    auto *member = participant.get();
+    participants_.emplace(member, std::move(participant));
+    if (!member->node_id().empty())
     {
-        members_.emplace(member.node_id(), &member);
+        ready(*member);
+    }
+}
+
+void ClusterMgr::ClusterRoom::ready(ClusterParticipant &member)
+{
+    members_.emplace(member.node_id(), &member);
+    publish_members();
+}
+
+bool ClusterMgr::ClusterRoom::available(std::string_view node_id) const
+{
+    return node_id.size() <= cluster_max_node_id_length && node_id != cluster_broadcast_target &&
+           !members_.contains(node_id);
+}
+
+void ClusterMgr::ClusterRoom::leave(ClusterParticipant &participant)
+{
+    const bool was_ready = members_.erase(participant.node_id()) != 0;
+    participants_.erase(&participant);
+    if (was_ready && manager_.running_)
+    {
         publish_members();
     }
+}
 
-    /** @brief Return whether a nonempty, nonreserved node identity is unused. */
-    bool available(std::string_view node_id) const
+void ClusterMgr::ClusterRoom::deliver_remote(std::string_view source, CtrlMessage message)
+{
+    if (message.command.starts_with("cluster."))
     {
-        return !node_id.empty() && node_id.size() <= cluster_max_node_id_length &&
-               node_id != cluster_broadcast_target && !members_.contains(node_id);
+        throw std::invalid_argument("cluster.* commands are reserved");
     }
 
-    /** @brief Release a participant, wake shutdown, and publish membership when appropriate. */
-    void leave(ClusterParticipant &participant)
+    try
     {
-        const auto was_ready = !participant.node_id().empty();
-        members_.erase(participant.node_id());
-        participants_.erase(&participant);
-        changed_.cancel();
-        if (was_ready && !stopping_)
-        {
-            publish_members();
-        }
-    }
-
-    /** @brief Return participant count, including unjoined sessions and the local master. */
-    std::size_t size() const noexcept
-    {
-        return participants_.size();
-    }
-
-    /** @brief Check the routing budget and reserved commands for an authenticated remote member. */
-    void deliver_remote(std::string_view source, CtrlMessage message)
-    {
-        if (message.command.starts_with("cluster."))
-        {
-            throw std::invalid_argument("cluster.* commands are reserved");
-        }
-
-        try
-        {
-            WireMessage::validate(message, cluster_max_message_length);
-        }
-        catch (const std::length_error &exception)
-        {
-            PROXY_ERROR_PRINT("Cluster message rejected source=%.*s reason=%s", static_cast<int>(source.size()),
-                              source.data(), exception.what());
-            return;
-        }
-
-        route(source, std::move(message));
-    }
-
-    /** @brief Only the master's outbound queue supplies messages already validated by ClusterMgr::send. */
-    void deliver_local(CtrlMessage message)
-    {
-        route(master_id_, std::move(message));
-    }
-
-    /** @brief Stop remote participants and await their removal before releasing the room. */
-    asio::awaitable<void> async_stop()
-    {
-        stopping_ = true;
-        for (const auto &[_, participant] : participants_)
-        {
-            participant->stop();
-        }
-        while (participants_.size() > 1)
-        {
-            changed_.expires_at(std::chrono::steady_clock::time_point::max());
-            co_await changed_.async_wait(use_nothrow_awaitable);
-        }
-        members_.clear();
-        participants_.clear();
-    }
-
-  private:
-    void route(std::string_view source, CtrlMessage message)
-    {
-        const auto target = config::required_string(config::message_params(message), "target", message.command);
-        message.params->erase("target");
-        (*message.params)["source"] = source;
-
-        if (target == cluster_broadcast_target)
-        {
-            broadcast(source, std::move(message));
-        }
-        else if (const auto it = members_.find(target); it != members_.end())
-        {
-            it->second->deliver(std::move(message));
-        }
-        else
-        {
-            PROXY_DEBUG_PRINT("Cluster target unavailable target=%s command=%s", target.c_str(),
-                              message.command.c_str());
-        }
-    }
-
-    void broadcast(std::string_view source, CtrlMessage message)
-    {
-        // The last recipient can take ownership without a deep copy.
-        ClusterParticipant *last = nullptr;
-        for (const auto &[id, participant] : members_)
-        {
-            if (id == source)
-                continue;
-            if (last)
-                last->deliver(message);
-            last = participant;
-        }
-        if (last)
-            last->deliver(std::move(message));
-    }
-
-    void publish_members()
-    {
-        njson members = njson::array();
-        for (const auto &[id, participant] : members_)
-        {
-            auto member = participant->address().to_params();
-            member["node_id"] = id;
-            members.push_back(std::move(member));
-        }
-
-        ++version_;
-        CtrlMessage message{CtrlCommand::TopologyMembers, njson{{"epoch", epoch_},
-                                                                {"version", version_},
-                                                                {"master", master_id_},
-                                                                {"members", std::move(members)},
-                                                                {"source", master_id_}}};
         WireMessage::validate(message, cluster_max_message_length);
-        auto *master = members_.at(master_id_);
-        if (members_.size() == 1)
-            master->deliver(std::move(message));
-        else
-        {
-            master->deliver(message);
-            broadcast(master_id_, std::move(message));
-        }
+    }
+    catch (const std::length_error &exception)
+    {
+        PROXY_ERROR_PRINT("Cluster message rejected source=%.*s reason=%s", static_cast<int>(source.size()),
+                          source.data(), exception.what());
+        return;
     }
 
-    std::unordered_map<ClusterParticipant *, std::unique_ptr<ClusterParticipant>> participants_;
-    // The owning entry outlives its immutable node_id and the borrowed index key.
-    std::map<std::string_view, ClusterParticipant *> members_;
-    std::string master_id_;
-    std::uint64_t epoch_;
-    std::uint64_t version_ = 0;
-    asio::steady_timer changed_;
-    bool stopping_ = false;
-};
+    route(source, std::move(message));
+}
+
+void ClusterMgr::ClusterRoom::deliver_local(CtrlMessage message)
+{
+    route(manager_.config_.cluster.node_id, std::move(message));
+}
+
+void ClusterMgr::ClusterRoom::stop()
+{
+    // Readers still borrow their participants. Their completion handlers remove them.
+    for (const auto &[_, participant] : participants_)
+        participant->stop();
+}
+
+void ClusterMgr::ClusterRoom::route(std::string_view source, CtrlMessage message)
+{
+    const auto target = config::required_string(config::message_params(message), "target", message.command);
+    message.params->erase("target");
+    (*message.params)["source"] = source;
+
+    if (target == cluster_broadcast_target)
+    {
+        broadcast(source, std::move(message));
+    }
+    else if (const auto it = members_.find(target); it != members_.end())
+    {
+        it->second->deliver(std::move(message));
+    }
+    else
+    {
+        PROXY_DEBUG_PRINT("Cluster target unavailable target=%s command=%s", target.c_str(),
+                          message.command.c_str());
+    }
+}
+
+void ClusterMgr::ClusterRoom::broadcast(std::string_view source, CtrlMessage message)
+{
+    // The last recipient can take ownership without a deep copy.
+    ClusterParticipant *last = nullptr;
+    for (const auto &[id, participant] : members_)
+    {
+        if (id == source)
+            continue;
+        if (last)
+            last->deliver(message);
+        last = participant;
+    }
+    if (last)
+        last->deliver(std::move(message));
+}
+
+void ClusterMgr::ClusterRoom::publish_members()
+{
+    const auto &master_id = manager_.config_.cluster.node_id;
+    njson members = njson::array();
+    for (const auto &[id, participant] : members_)
+    {
+        auto member = participant->address().to_params();
+        member["node_id"] = id;
+        members.push_back(std::move(member));
+    }
+
+    ++version_;
+    CtrlMessage message{CtrlCommand::TopologyMembers, njson{{"epoch", epoch_},
+                                                            {"version", version_},
+                                                            {"master", master_id},
+                                                            {"members", std::move(members)},
+                                                            {"source", master_id}}};
+    WireMessage::validate(message, cluster_max_message_length);
+    auto *master = members_.at(master_id);
+    if (members_.size() == 1)
+        master->deliver(std::move(message));
+    else
+    {
+        master->deliver(message);
+        broadcast(master_id, std::move(message));
+    }
+}
 
 /**
  * @brief Own one remote member's TLS channel and join/read lifecycle on the master.
- * @details The room retains this participant; reader completion removes it only after TLS
- * drainage. The room, TLS context and listener blacklist must outlive the session task.
+ * @details Reader completion removes the participant from the room. The channel finishes
+ * TLS shutdown independently and only borrows Node-owned settings.
  */
-class ClusterSession : public ClusterParticipant
+class ClusterMgr::ClusterSession : public ClusterParticipant
 {
   public:
-    /** @brief Adopt an accepted socket and borrow its master room and TLS context. */
-    ClusterSession(asio::ip::tcp::socket socket, asio::ssl::context &context, ClusterRoom &room,
-                   TLSChannelConfig config)
-        : channel_(std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::S, config)), room_(room),
-          join_timeout_(config.handshake_timeout)
+    /** @brief Adopt an accepted socket and borrow its master until the reader exits. */
+    ClusterSession(ClusterMgr &manager, asio::ip::tcp::socket socket)
+        : manager_(manager), channel_(std::make_shared<TLSChannel>(std::move(socket), manager.context_,
+                                                                  TLSChannelRole::S, manager.config_.channel))
     {
     }
 
-    /** @brief Launch the reader with its borrowed listener blacklist and leave the room on completion. */
-    void start(PeerBlacklist &blacklist, asio::ip::address_v4 source)
+    /** @brief Launch the reader and leave the room on completion. */
+    void start(asio::ip::address_v4 source)
     {
-        asio::co_spawn(channel_->executor(), reader(blacklist, source),
-                       [this](std::exception_ptr) { room_.leave(*this); });
+        asio::co_spawn(channel_->executor(), reader(source),
+                       [this](std::exception_ptr) { manager_.room_->leave(*this); });
     }
 
     /** @copydoc ClusterParticipant::node_id */
@@ -250,64 +204,72 @@ class ClusterSession : public ClusterParticipant
     /** @copydoc ClusterParticipant::stop */
     void stop() override
     {
-        stopping_ = true;
         channel_->disconnect();
     }
 
   private:
-    asio::awaitable<void> reader(PeerBlacklist &blacklist, asio::ip::address_v4 source)
+    asio::awaitable<void> reader(asio::ip::address_v4 source)
     {
+        auto &room = *manager_.room_;
+        const auto timeout = manager_.config_.channel.handshake_timeout;
         bool authenticated = false;
         try
         {
             co_await channel_->start({});
             authenticated = true;
-            auto join = co_await channel_->async_receive(join_timeout_);
+            auto join = co_await channel_->async_receive(timeout);
+            if (!manager_.running_)
+                throw asio::system_error(asio::error::operation_aborted);
             if (join.type() != CtrlCommand::ClusterJoin)
             {
                 throw std::invalid_argument("Expected cluster.join");
             }
 
-            auto node_id = config::required_string(config::message_params(join), "node_id", "cluster.join");
-            if (!room_.available(node_id))
+            const auto &params = config::message_params(join);
+            auto node_id = config::required_string(params, "node_id", "cluster.join");
+            if (!room.available(node_id))
             {
                 deliver(CtrlMessage{CtrlCommand::ClusterError, njson{{"reason", "invalid or duplicate node_id"}}});
-                co_await channel_->async_receive(join_timeout_);
+                co_await channel_->async_receive(timeout);
             }
             else
             {
-                const auto &params = config::message_params(join);
                 address_ = NodeAddress::from_params(params, "cluster.join");
                 node_id_ = std::move(node_id);
                 deliver(CtrlMessage{CtrlCommand::ClusterJoined});
-                room_.ready(*this);
+                room.ready(*this);
                 PROXY_INFO_PRINT("Cluster [+] node=%s peer=%.*s address=%s", node_id_.c_str(),
                                  static_cast<int>(channel_->peer().size()), channel_->peer().data(),
                                  address_.address_for("default").c_str());
-                while (!stopping_)
+                for (;;)
                 {
-                    room_.deliver_remote(node_id_, co_await channel_->async_receive());
+                    auto message = co_await channel_->async_receive();
+                    if (!manager_.running_)
+                        break;
+                    room.deliver_remote(node_id_, std::move(message));
                 }
             }
         }
         catch (const asio::system_error &exception)
         {
             if (exception.code() != asio::experimental::error::channel_cancelled &&
-                exception.code() != asio::experimental::error::channel_closed && !stopping_)
+                exception.code() != asio::experimental::error::channel_closed && manager_.running_)
             {
                 PROXY_ERROR_PRINT("Cluster session failed node=%s reason=%s", node_id_.c_str(), exception.what());
             }
         }
         catch (const std::exception &exception)
         {
-            if (!stopping_)
+            if (manager_.running_)
                 PROXY_ERROR_PRINT("Cluster session failed node=%s reason=%s", node_id_.c_str(), exception.what());
         }
-        if (!authenticated && !stopping_)
+        if (!authenticated && manager_.running_)
         {
-            blacklist.record_failure(source, "cluster authentication incomplete");
+            auto &blacklist = manager_.blacklist_;
+            const auto result = blacklist.record_failure(source, "cluster authentication incomplete");
+            manager_.server_.journal_.record_blacklist(blacklist.listener(), source, result);
         }
-        co_await channel_->async_disconnect();
+        channel_->disconnect();
         if (!node_id_.empty())
         {
             PROXY_INFO_PRINT("Cluster [x] node=%s peer=%.*s address=%s", node_id_.c_str(),
@@ -316,34 +278,31 @@ class ClusterSession : public ClusterParticipant
         }
     }
 
+    ClusterMgr &manager_;
     std::shared_ptr<TLSChannel> channel_;
-    ClusterRoom &room_;
-    std::chrono::steady_clock::duration join_timeout_;
     std::string node_id_;
     NodeAddress address_;
-    bool stopping_ = false;
 };
 
 /** @brief Represent the master locally on control_io, delivering directly to its borrowed ClusterMgr. */
 class ClusterMgr::LocalParticipant : public ClusterParticipant
 {
   public:
-    /** @brief Retain master identity and borrow the manager that receives local messages. */
-    LocalParticipant(std::string node_id, NodeAddress address, ClusterMgr &manager)
-        : node_id_(std::move(node_id)), address_(std::move(address)), manager_(manager)
+    /** @brief Borrow the manager and its immutable master identity. */
+    explicit LocalParticipant(ClusterMgr &manager) : manager_(manager)
     {
     }
 
     /** @copydoc ClusterParticipant::address */
     const NodeAddress &address() const noexcept override
     {
-        return address_;
+        return manager_.config_.cluster.network_ports;
     }
 
     /** @copydoc ClusterParticipant::node_id */
     std::string_view node_id() const noexcept override
     {
-        return node_id_;
+        return manager_.config_.cluster.node_id;
     }
 
     /** @copydoc ClusterParticipant::deliver */
@@ -352,68 +311,36 @@ class ClusterMgr::LocalParticipant : public ClusterParticipant
         manager_.receive(std::move(message));
     }
 
-    /** @brief Keep the local participant until room drainage releases it; no socket is owned. */
+    /** @brief The local participant owns no socket and lives until room destruction. */
     void stop() override
     {
     }
 
   private:
-    std::string node_id_;
-    NodeAddress address_;
     ClusterMgr &manager_;
 };
 
 ClusterMgr::ClusterMgr(RelayNode &server, asio::any_io_executor executor, asio::ssl::context &context,
-                       ClusterConfig config, TLSChannelConfig channel, std::size_t max_connections)
-    : server_(server), executor_(executor), context_(context), config_(std::move(config)), channel_config_(channel),
-      max_connections_(max_connections), acceptor_(executor), resolver_(executor), connect_socket_(executor),
-      retry_timer_(executor), loop_done_(executor), outbound_channel_(executor, channel.max_queued_messages)
+                       const NodeConfig &config)
+    : server_(server), executor_(executor), context_(context), config_(config), acceptor_(executor), resolver_(executor),
+      connect_socket_(executor), retry_timer_(executor), outbound_channel_(executor, config.channel.max_queued_messages)
 {
-    if (config_.node_id.empty() || config_.address.empty())
+    if (config_.cluster.role == ClusterConfig::Role::Master)
     {
-        throw std::invalid_argument("cluster node_id and address are required");
-    }
-
-    if (config_.node_id.size() > cluster_max_node_id_length)
-    {
-        throw std::invalid_argument("cluster node_id must not exceed 256 bytes");
-    }
-
-    if (config_.node_id == cluster_broadcast_target)
-    {
-        throw std::invalid_argument("cluster node_id must not be all");
-    }
-
-    if (config_.network_ports.entries().empty())
-    {
-        throw std::invalid_argument("cluster.network_ports is required");
-    }
-
-    if (config_.role == ClusterConfig::Role::Master)
-    {
-        std::random_device random;
-        do
-        {
-            epoch_ = (static_cast<std::uint64_t>(random()) << 32U) | random();
-        } while (epoch_ == 0);
+        room_.emplace(*this);
     }
 }
 
 void ClusterMgr::start()
 {
-    if (started_)
-    {
-        throw std::logic_error("Cluster already started");
-    }
-
     ScopeGuard rollback([this]() noexcept {
         running_ = false;
         asio::error_code ignored;
         acceptor_.close(ignored);
     });
-    if (config_.role == ClusterConfig::Role::Master)
+    if (room_)
     {
-        tcp::endpoint endpoint(asio::ip::make_address_v4(config_.address), config_.control_port);
+        tcp::endpoint endpoint(asio::ip::make_address_v4(config_.cluster.address), config_.cluster.control_port);
         acceptor_.open(endpoint.protocol());
         acceptor_.set_option(tcp::acceptor::reuse_address(true));
         acceptor_.bind(endpoint);
@@ -421,37 +348,34 @@ void ClusterMgr::start()
     }
 
     running_ = true;
-    std::weak_ptr<ClusterMgr> weak = shared_from_this();
-    auto loop = config_.role == ClusterConfig::Role::Master ? accept_loop() : slave_loop();
-    asio::co_spawn(executor_, std::move(loop), [weak](std::exception_ptr error) {
-        if (auto self = weak.lock())
+    auto loop = room_ ? accept_loop() : slave_loop();
+    asio::co_spawn(executor_, std::move(loop), [this](std::exception_ptr error) {
+        if (error)
         {
-            self->drain_error_ = error;
-            if (error)
-            {
-                PROXY_ERROR_PRINT("Cluster close failed reason=%s", exception_description(error).c_str());
-            }
-            if (self->running_ && self->config_.role == ClusterConfig::Role::Master)
-            {
-                self->fail(error ? exception_description(error) : "master control loop exited");
-            }
-            self->loop_done_.notify_all();
+            PROXY_ERROR_PRINT("Cluster loop failed reason=%s", exception_description(error).c_str());
+        }
+        if (running_ && room_)
+        {
+            fail(error ? exception_description(error) : "master control loop exited");
+        }
+        else if (running_ && error)
+        {
+            stop_ok_ = false;
+            stop();
         }
     });
-    started_ = true;
     rollback.dismiss();
 }
 
-asio::awaitable<bool> ClusterMgr::async_stop()
+bool ClusterMgr::stop()
 {
-    co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
-    if (!started_)
+    if (!running_)
     {
-        co_return true;
+        return stop_ok_;
     }
 
     running_ = false;
-    if (config_.role == ClusterConfig::Role::Master)
+    if (room_)
     {
         asio::error_code error;
         acceptor_.close(error);
@@ -460,146 +384,140 @@ asio::awaitable<bool> ClusterMgr::async_stop()
             stop_ok_ = false;
             PROXY_ERROR_PRINT("Cluster listener close failed reason=%s", error.message().c_str());
         }
+        outbound_channel_.reset();
         outbound_channel_.close();
+        room_->stop();
     }
     else
     {
         resolver_.cancel();
-        asio::error_code ignored;
-        connect_socket_.close(ignored);
+        asio::error_code error;
+        connect_socket_.close(error);
+        if (error)
+        {
+            stop_ok_ = false;
+            PROXY_ERROR_PRINT("Cluster socket close failed reason=%s", error.message().c_str());
+        }
         retry_timer_.cancel();
         if (joined_)
         {
-            PROXY_INFO_PRINT("Cluster [x] node=%s peer=%s:%u reason=node stopping", config_.node_id.c_str(),
-                             config_.address.c_str(), static_cast<unsigned int>(config_.control_port));
+            PROXY_INFO_PRINT("Cluster [x] node=%s peer=%s:%u reason=node stopping", config_.cluster.node_id.c_str(),
+                             config_.cluster.address.c_str(), static_cast<unsigned int>(config_.cluster.control_port));
             joined_ = false;
         }
-        if (auto channel = master_channel_.lock())
+        if (master_channel_)
         {
-            channel->disconnect();
+            master_channel_->disconnect();
         }
     }
 
-    co_await loop_done_.wait();
-    if (drain_error_)
-    {
-        std::rethrow_exception(drain_error_);
-    }
-    co_return stop_ok_;
+    return stop_ok_;
 }
 
 asio::awaitable<void> ClusterMgr::accept_loop()
 {
-    ClusterRoom room(executor_, config_.node_id, epoch_);
-    room.join(std::make_unique<LocalParticipant>(
-        config_.node_id, config_.network_ports, *this));
+    if (!running_)
+        co_return;
+    room_->join(std::make_unique<LocalParticipant>(*this));
 
-    try
-    {
-        using namespace asio::experimental::awaitable_operators;
-        co_await (accept_sessions(room) && deliver_messages(room));
-    }
-    catch (...)
-    {
-        PROXY_ERROR_PRINT("Cluster failed reason=%s", exception_description(std::current_exception()).c_str());
-    }
-    co_await room.async_stop();
+    using namespace asio::experimental::awaitable_operators;
+    co_await (accept_sessions() && deliver_messages());
 }
 
 asio::awaitable<void> ClusterMgr::slave_loop()
 {
-    auto ceiling = PathMTU::maximum;
+    const auto &cluster = config_.cluster;
     constexpr auto retry_interval = std::chrono::seconds(5);
     while (running_)
     {
+        try
         {
-            std::shared_ptr<TLSChannel> channel;
-            try
+            PROXY_DEBUG_PRINT("Cluster connecting -> %s:%u", cluster.address.c_str(),
+                              static_cast<unsigned int>(cluster.control_port));
+            auto endpoints =
+                co_await resolver_.async_resolve(cluster.address, std::to_string(cluster.control_port),
+                                                 asio::cancel_after(std::chrono::seconds(5), asio::use_awaitable));
+            if (!running_)
             {
-                PROXY_DEBUG_PRINT("Cluster connecting -> %s:%u", config_.address.c_str(),
-                                  static_cast<unsigned int>(config_.control_port));
-                auto endpoints =
-                    co_await resolver_.async_resolve(config_.address, std::to_string(config_.control_port),
-                                                     asio::cancel_after(std::chrono::seconds(5), asio::use_awaitable));
-                if (!running_)
-                {
-                    break;
-                }
+                break;
+            }
 
-                co_await connect_relay(connect_socket_, endpoints, std::chrono::seconds(5), ceiling);
-                if (!running_)
-                {
-                    break;
-                }
+            co_await connect_relay(connect_socket_, endpoints, std::chrono::seconds(5));
+            if (!running_)
+            {
+                break;
+            }
 
-                channel = std::make_shared<TLSChannel>(std::move(connect_socket_), context_, TLSChannelRole::C,
-                                                       channel_config_);
-                master_channel_ = channel;
-                co_await channel->start_control(ceiling, config_.address);
-                auto member = config_.network_ports.to_params();
-                member["node_id"] = config_.node_id;
-                channel->send(CtrlMessage{CtrlCommand::ClusterJoin, std::move(member)});
-                auto joined = co_await channel->async_receive(channel_config_.handshake_timeout);
-                if (joined.type() == CtrlCommand::ClusterJoined)
+            master_channel_ = std::make_shared<TLSChannel>(std::move(connect_socket_), context_, TLSChannelRole::C,
+                                                           config_.channel);
+            co_await master_channel_->start(cluster.address);
+            if (!running_)
+                throw asio::system_error(asio::error::operation_aborted);
+            auto member = cluster.network_ports.to_params();
+            member["node_id"] = cluster.node_id;
+            master_channel_->send(CtrlMessage{CtrlCommand::ClusterJoin, std::move(member)});
+            auto joined = co_await master_channel_->async_receive(config_.channel.handshake_timeout);
+            if (!running_)
+                throw asio::system_error(asio::error::operation_aborted);
+            if (joined.type() == CtrlCommand::ClusterJoined)
+            {
+                joined_ = true;
+                server_.journal_.record(NodeJournal::Level::Info, "cluster.connected", {"Joined master"});
+                PROXY_INFO_PRINT("Cluster [+] node=%s peer=%s:%u", cluster.node_id.c_str(), cluster.address.c_str(),
+                                 static_cast<unsigned int>(cluster.control_port));
+                while (running_)
                 {
-                    joined_ = true;
-                    server_.journal_.record(NodeJournal::Level::Info, "cluster.connected", {"Joined master"});
-                    PROXY_INFO_PRINT("Cluster [+] node=%s peer=%s:%u", config_.node_id.c_str(), config_.address.c_str(),
-                                     static_cast<unsigned int>(config_.control_port));
-                    while (running_)
-                    {
-                        receive(co_await channel->async_receive());
-                    }
+                    receive(co_await master_channel_->async_receive());
+                }
+            }
+            else
+            {
+                if (joined.type() != CtrlCommand::ClusterError)
+                {
+                    throw std::invalid_argument("Expected cluster.joined or cluster.error");
+                }
+                receive(std::move(joined));
+            }
+        }
+        catch (const std::exception &exception)
+        {
+            if (running_)
+            {
+                const auto *error = dynamic_cast<const asio::system_error *>(&exception);
+                if (error && (error->code() == asio::experimental::error::channel_cancelled ||
+                              error->code() == asio::experimental::error::channel_closed))
+                {
+                    PROXY_DEBUG_PRINT("Cluster retry node=%s peer=%s:%u delay=5000ms", cluster.node_id.c_str(),
+                                      cluster.address.c_str(), static_cast<unsigned int>(cluster.control_port));
                 }
                 else
                 {
-                    if (joined.type() != CtrlCommand::ClusterError)
-                    {
-                        throw std::invalid_argument("Expected cluster.joined or cluster.error");
-                    }
-                    receive(std::move(joined));
+                    if (!joined_)
+                        server_.journal_.record(NodeJournal::Level::Warn, "cluster.retry",
+                                                {"Master connection failed, retry in 5 s"});
+                    PROXY_ERROR_PRINT("Cluster failed node=%s peer=%s:%u reason=%s retry=5000ms",
+                                      cluster.node_id.c_str(), cluster.address.c_str(),
+                                      static_cast<unsigned int>(cluster.control_port), exception.what());
                 }
             }
-            catch (const std::exception &exception)
-            {
-                if (running_)
-                {
-                    const auto *error = dynamic_cast<const asio::system_error *>(&exception);
-                    if (error && (error->code() == asio::experimental::error::channel_cancelled ||
-                                  error->code() == asio::experimental::error::channel_closed))
-                    {
-                        PROXY_DEBUG_PRINT("Cluster retry node=%s peer=%s:%u delay=5000ms", config_.node_id.c_str(),
-                                          config_.address.c_str(), static_cast<unsigned int>(config_.control_port));
-                    }
-                    else
-                    {
-                        if (!joined_)
-                            server_.journal_.record(NodeJournal::Level::Warn, "cluster.retry",
-                                                    {"Master connection failed, retry in 5 s"});
-                        PROXY_ERROR_PRINT("Cluster failed node=%s peer=%s:%u reason=%s retry=5000ms",
-                                          config_.node_id.c_str(), config_.address.c_str(),
-                                          static_cast<unsigned int>(config_.control_port), exception.what());
-                    }
-                }
-                asio::error_code ignored;
-                connect_socket_.close(ignored);
-            }
+            asio::error_code ignored;
+            connect_socket_.close(ignored);
+        }
 
-            if (joined_)
+        if (joined_)
+        {
+            PROXY_INFO_PRINT("Cluster [x] node=%s peer=%s:%u reason=%s", cluster.node_id.c_str(),
+                             cluster.address.c_str(), static_cast<unsigned int>(cluster.control_port),
+                             running_ ? "channel closed" : "node stopping");
+            joined_ = false;
+            if (running_)
             {
-                PROXY_INFO_PRINT("Cluster [x] node=%s peer=%s:%u reason=%s", config_.node_id.c_str(),
-                                 config_.address.c_str(), static_cast<unsigned int>(config_.control_port),
-                                 running_ ? "channel closed" : "node stopping");
-                joined_ = false;
-                if (running_)
-                {
-                    receive(CtrlMessage{CtrlCommand::ClusterError, njson{{"reason", "cluster control disconnected"}}});
-                }
+                receive(CtrlMessage{CtrlCommand::ClusterError, njson{{"reason", "cluster control disconnected"}}});
             }
-            if (channel)
-            {
-                co_await channel->async_disconnect();
-            }
+        }
+        if (master_channel_)
+        {
+            master_channel_->disconnect();
             master_channel_.reset();
         }
 
@@ -617,7 +535,7 @@ asio::awaitable<void> ClusterMgr::slave_loop()
     }
 }
 
-asio::awaitable<void> ClusterMgr::accept_sessions(ClusterRoom &room)
+asio::awaitable<void> ClusterMgr::accept_sessions()
 {
     while (running_)
     {
@@ -634,22 +552,22 @@ asio::awaitable<void> ClusterMgr::accept_sessions(ClusterRoom &room)
         {
             continue;
         }
-        if (room.size() >= max_connections_ + 1)
+        if (room_->size() >= config_.control.max_connections + 1)
         {
-            PROXY_ERROR_PRINT("Cluster rejected peer=%s limit=%zu", socket_peer(source).c_str(), max_connections_);
+            PROXY_ERROR_PRINT("Cluster rejected peer=%s limit=%zu", socket_peer(source).c_str(), config_.control.max_connections);
             continue;
         }
 
-        auto session = std::make_unique<ClusterSession>(std::move(socket), context_, room, channel_config_);
+        auto session = std::make_unique<ClusterSession>(*this, std::move(socket));
         auto *participant = session.get();
-        room.join(std::move(session));
-        ScopeGuard rollback([&room, participant] { room.leave(*participant); });
-        participant->start(blacklist_, source.address().to_v4());
+        room_->join(std::move(session));
+        ScopeGuard rollback([this, participant] { room_->leave(*participant); });
+        participant->start(source.address().to_v4());
         rollback.dismiss();
     }
 }
 
-asio::awaitable<void> ClusterMgr::deliver_messages(ClusterRoom &room)
+asio::awaitable<void> ClusterMgr::deliver_messages()
 {
     for (;;)
     {
@@ -662,7 +580,7 @@ asio::awaitable<void> ClusterMgr::deliver_messages(ClusterRoom &room)
         const auto command = message.command;
         try
         {
-            room.deliver_local(std::move(message));
+            room_->deliver_local(std::move(message));
         }
         catch (const std::exception &exception)
         {
@@ -673,15 +591,11 @@ asio::awaitable<void> ClusterMgr::deliver_messages(ClusterRoom &room)
 
 void ClusterMgr::fail(std::string reason)
 {
-    running_ = false;
     stop_ok_ = false;
-    asio::error_code ignored;
-    acceptor_.close(ignored);
-    outbound_channel_.reset();
-    outbound_channel_.close();
+    stop();
     // Notify after the caller leaves its current business-container iteration.
-    asio::post(executor_, [self = shared_from_this(), reason = std::move(reason)]() mutable {
-        self->server_.cluster_failed(std::move(reason));
+    asio::post(executor_, [&server = server_, reason = std::move(reason)]() mutable {
+        server.cluster_failed(std::move(reason));
     });
 }
 
@@ -721,7 +635,7 @@ ClusterMgr::SendResult ClusterMgr::send(std::string target, CtrlMessage message)
         return SendResult::InvalidMessage;
     }
 
-    if (config_.role == ClusterConfig::Role::Master)
+    if (room_)
     {
         if (outbound_channel_.try_send(asio::error_code{}, std::move(message)))
         {
@@ -730,9 +644,9 @@ ClusterMgr::SendResult ClusterMgr::send(std::string target, CtrlMessage message)
         fail("master control outbound queue full");
         return SendResult::QueueFull;
     }
-    if (auto channel = master_channel_.lock(); channel && joined_)
+    if (joined_)
     {
-        channel->send(std::move(message));
+        master_channel_->send(std::move(message));
         return SendResult::Submitted;
     }
     return SendResult::NotConnected;

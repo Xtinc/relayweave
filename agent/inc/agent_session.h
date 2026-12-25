@@ -1,7 +1,8 @@
 #ifndef RELAYWEAVE_AGENT_SESSION_H
 #define RELAYWEAVE_AGENT_SESSION_H
 
-#include "relay_agent.h"
+#include "agent_common.h"
+#include "agent_config.h"
 #include "udp_channel.h"
 #include "xfr_channel.h"
 #include <variant>
@@ -63,7 +64,7 @@ class AgentSession
 
     bool producer() const
     {
-        return target.has_value();
+        return target != nullptr;
     }
 
     /** @brief Validate the attachment and prepare UDP framing before publishing the endpoint. */
@@ -100,7 +101,7 @@ class AgentSession
     RelaySelection selection;
     std::optional<RelayEndpoint> endpoint;
     std::optional<std::size_t> forward;
-    std::optional<AgentServiceConfig> target;
+    const AgentServiceConfig *target = nullptr; // Producers borrow the immutable service from AgentConfig.
     using Data = std::variant<StreamData, DatagramData>;
     Data data;
     asio::steady_timer changed;

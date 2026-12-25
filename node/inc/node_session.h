@@ -18,26 +18,30 @@ class MultiSession;
  * @details Public operations require control_io. Stage waits are sequential: installed(), prepared(),
  * activate(), transfer(). Creating their awaitables does not advance the task. Setup waits share the
  * original deadline; data failures and cancellation propagate through the stage waits.
- * NodeSession shares ownership with the native completion handler and any posted stop request.
- * The borrowed transport and optional FlowProtocol must outlive the data task; late completion and
- * stop handlers retain only this object and do not access those dependencies.
+ * NodeSession starts the task at most once. Only its root run() awaits stop(), after closing
+ * admission to attach() and draining stage waits. The task borrows its
+ * transport and optional FlowProtocol until the completion handler runs on control_io.
  */
-class SessionTransfer : public std::enable_shared_from_this<SessionTransfer>
+class SessionTransfer
 {
   public:
     /**
      * @brief Construct a transfer task without starting resource installation.
      * @param control Executor for public operations and data-task completion notifications.
      * @param transport Node-owned transport borrowed until the data task completes.
-     * @param setup Initialization moved into the task; contains an optional borrowed protocol.
      */
-    SessionTransfer(asio::any_io_executor control, RelayTransport &transport, RelayTransport::Setup setup);
+    SessionTransfer(asio::any_io_executor control, RelayTransport &transport);
+    SessionTransfer(const SessionTransfer &) = delete;
+    SessionTransfer &operator=(const SessionTransfer &) = delete;
+    SessionTransfer(SessionTransfer &&) = delete;
+    SessionTransfer &operator=(SessionTransfer &&) = delete;
     /**
      * @brief Launch the only data task from control_io.
+     * @param setup One-time initialization moved into the data coroutine, including any borrowed Flow protocol.
      * @details Native completion confirms exit even when cancellation prevents entry into run().
-     * @pre Shared ownership is established; call exactly once before stage waits or attach().
+     * @pre Call exactly once before stage waits or attach(). Retain this object until stop() completes.
      */
-    void start();
+    void start(RelayTransport::Setup setup);
     /**
      * @brief Await installed attachment credentials on control_io.
      * @return Local AttachPair or remote AttachInfo; throws on installation failure, timeout or cancellation.
@@ -62,7 +66,8 @@ class SessionTransfer : public std::enable_shared_from_this<SessionTransfer>
     /**
      * @brief Submit one validated stream authorization per role on control_io.
      * @param request Copied authorization with a valid ticket, Consumer/Producer role and present connection_id.
-     * @details Identical repeats are ignored; authorizations are ignored once stopping or stopped.
+     * @details Identical repeats are ignored.
+     * @pre NodeSession has not begun closing.
      * @throws std::invalid_argument A different connection was already authorized for the same role.
      */
     void attach(const RelayAttach &request);
@@ -70,8 +75,8 @@ class SessionTransfer : public std::enable_shared_from_this<SessionTransfer>
      * @brief Interrupt data work and await native task completion on control_io.
      * @return Completes after resource cleanup, or immediately if never started or already stopped.
      * @details Drains earlier notifications without rethrowing data failures; stage waits report those failures.
-     * The stop request emits cancellation only on the transfer executor. Repeated calls are idempotent.
-     * @pre Stage waits have finished or been cancelled and drained; the caller has disabled cancellation.
+     * co_spawn forwards cancellation to the transfer executor.
+     * @pre The sole caller has disabled cancellation and drained stage waits. Calls must not overlap.
      */
     asio::awaitable<void> stop();
 
@@ -84,29 +89,20 @@ class SessionTransfer : public std::enable_shared_from_this<SessionTransfer>
         AttachResult attachment{};
         UdpLimits limits{};
     };
-    /** @brief Track task lifetime exclusively on control_io. */
-    enum class State
-    {
-        Created,
-        Running,
-        Stopping,
-        Stopped
-    };
-    asio::awaitable<void> run();
+    asio::awaitable<void> run(RelayTransport::Setup setup);
     /** @brief Send any continuation only when awaited, then receive the expected event or failure on control_io. */
     asio::awaitable<Event> wait(Event::Type expected);
     /** @brief Publish each event at most once from the transfer executor to control_io. */
     void publish(Event event);
 
-    asio::any_io_executor executor_;
     RelayTransport &transport_;
-    RelayTransport::Setup setup_;
+    std::chrono::steady_clock::time_point deadline_;
     asio::experimental::concurrent_channel<void(std::exception_ptr, Event)> events_;
     RelayTransport::Authorizations authorizations_;
     asio::experimental::concurrent_channel<void(asio::error_code)> proceed_;
 
     std::array<std::optional<RelayAttach::ConnectionId>, 2> authorized_;
-    State state_ = State::Created;
+    bool running_ = false; // On control_io, true until the native completion handler runs.
     asio::cancellation_signal cancellation_;
 };
 
@@ -194,11 +190,6 @@ class NodeSession
         Ready
     };
     /**
-     * @brief Create and start the only data task on control_io.
-     * @param setup One-time initialization moved into the task; borrowed services remain Node-owned.
-     */
-    void start_transfer(RelayTransport::Setup setup);
-    /**
      * @brief Check stream authorization on control_io; conflicting role authorization cancels the session.
      * @param request Parsed attachment whose role, Agent identity and UUID were matched by the concrete session.
      * @param expected Installed credentials used to validate the ticket within the original setup deadline.
@@ -230,7 +221,7 @@ class NodeSession
     std::chrono::steady_clock::time_point deadline_;
     SRVTrafficPtr traffic_;
     UdpLimits udp_limits_;
-    std::shared_ptr<SessionTransfer> transfer_;
+    SessionTransfer transfer_;
     Progress progress_ = Progress::Opening;
     std::string stage_ = "open_flow";
     std::optional<std::string> close_reason_;

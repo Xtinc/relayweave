@@ -14,13 +14,8 @@ static std::chrono::milliseconds age(const nlohmann::json &value)
     return Milliseconds(std::min(value.get<std::uint64_t>(), std::uint64_t(Milliseconds::max().count())));
 }
 
-AgentRouting::AgentRouting(asio::io_context &io, std::size_t max_nodes, std::string network_label)
-    : max_nodes_(max_nodes), network_label_(std::move(network_label)), probes_(io)
+AgentRouting::AgentRouting(asio::io_context &io, const AgentConfig &config) : config_(config), probes_(io)
 {
-    if (max_nodes == 0 || max_nodes > MAX_PATH_NODES)
-    {
-        throw std::invalid_argument("routing.max_nodes must be between 1 and 8");
-    }
 }
 
 bool AgentRouting::set_required_targets(ProbeSet::Targets targets)
@@ -104,7 +99,7 @@ std::optional<AgentRouting::SnapshotActions> AgentRouting::accept_snapshot(const
             next.epoch = epoch;
             next.version = version;
             next.created = created;
-            next.parse(nodes, links, network_label_);
+            next.parse(nodes, links, config_.network_label);
             for (const auto &[id, node] : snapshot_.nodes)
             {
                 const auto found = next.nodes.find(id);
@@ -206,11 +201,6 @@ void AgentRouting::stop()
     probes_.stop();
 }
 
-asio::awaitable<void> AgentRouting::close()
-{
-    return probes_.close();
-}
-
 std::chrono::milliseconds AgentRouting::Link::current_age(std::chrono::milliseconds elapsed) const noexcept
 {
     return age + std::min(elapsed, std::chrono::milliseconds::max() - age);
@@ -243,7 +233,7 @@ std::optional<RouteGraph::Path> AgentRouting::best_path(const std::string &desti
                 visit(target, *cost + node.bandwidth_penalty);
         }
     };
-    auto route = RouteGraph::shortest_path(entries, destination, max_nodes_, outgoing);
+    auto route = RouteGraph::shortest_path(entries, destination, config_.routing_max_nodes, outgoing);
     if (route)
     {
         const auto terminal = snapshot_.nodes.find(destination);
@@ -257,7 +247,7 @@ bool AgentRouting::path_available(const std::vector<std::string> &path, const st
                                   Clock::time_point now, bool configured) const
 {
     const auto elapsed = snapshot_.elapsed(now);
-    if (elapsed >= SNAPSHOT_EXPIRY || (configured && (path.size() > max_nodes_ || path.back() != destination)))
+    if (elapsed >= SNAPSHOT_EXPIRY || (configured && (path.size() > config_.routing_max_nodes || path.back() != destination)))
         return false;
 
     // Automatic graph edges require a fresh source report. Configured paths also require the destination.

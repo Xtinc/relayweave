@@ -1,8 +1,9 @@
 #include "node_journal.h"
-#include "node_common.h"
+#include "random_id.h"
 #include <algorithm>
 
-NodeJournal::NodeJournal() : instance_(generate_random_id())
+NodeJournal::NodeJournal(asio::any_io_executor control)
+    : control_(std::move(control)), instance_(generate_random_id())
 {
 }
 
@@ -11,7 +12,7 @@ void NodeJournal::record(Level level, std::string_view code, std::initializer_li
     using namespace std::chrono;
     auto &entry = ring_[(next_ - 1) % capacity];
     entry.time_ms = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
-    entry.uptime_ms = duration_cast<milliseconds>(Clock::now() - started_).count();
+    entry.uptime_ms = duration_cast<milliseconds>(steady_clock::now() - started_).count();
     entry.level = level;
     const auto length = std::min(code.size(), max_code);
     code.copy(entry.code, length);
@@ -32,6 +33,37 @@ void NodeJournal::record(Level level, std::string_view code, std::initializer_li
     }
     entry.detail[used] = 0;
     ++next_;
+}
+
+void NodeJournal::record_blacklist(std::string_view listener, asio::ip::address_v4 source,
+                                   PeerBlacklist::Result result)
+{
+    switch (result)
+    {
+    case PeerBlacklist::Result::None:
+        return;
+    case PeerBlacklist::Result::Banned:
+        record(Level::Warn, "blacklist.ban",
+               {"listener=", listener, " ip=", source.to_string(), " failures=",
+                std::to_string(PeerBlacklist::failure_limit), " rounds=", std::to_string(PeerBlacklist::initial_rounds)});
+        return;
+    case PeerBlacklist::Result::Full:
+        record(Level::Error, "blacklist.full",
+               {"listener=", listener, " limit=", std::to_string(PeerBlacklist::capacity)});
+        return;
+    }
+}
+
+void NodeJournal::post_blacklist(std::string_view listener, asio::ip::address_v4 source,
+                                 PeerBlacklist::Result result)
+{
+    if (result == PeerBlacklist::Result::None)
+        return;
+
+    // The listener can be gone by the time control_io runs this write.
+    asio::post(control_, [this, name = std::string(listener), source, result] {
+        record_blacklist(name, source, result);
+    });
 }
 
 void NodeJournal::validate_query(const njson &cursors)

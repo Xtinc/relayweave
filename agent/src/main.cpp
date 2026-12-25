@@ -6,7 +6,6 @@
 #include <future>
 #include <iostream>
 #include <thread>
-#include <vector>
 
 void print_usage(std::string_view program)
 {
@@ -58,6 +57,7 @@ int main(int argc, char *argv[])
         auto signal = signals.async_wait(asio::use_future);
         std::exception_ptr failure;
         auto control_work = asio::make_work_guard(control_io);
+        auto transfer_work = asio::make_work_guard(transfer_io);
         // Startup runs before workers, but even partial startup must drain with both workers live.
         try
         {
@@ -67,20 +67,23 @@ int main(int argc, char *argv[])
         {
             failure = std::current_exception();
         }
-        std::vector<std::thread> workers;
-        workers.reserve(2);
-        ScopeGuard join_workers([&] {
-            control_work.reset();
-            for (auto &worker : workers)
-            {
-                worker.join();
-            }
-        });
-        workers.emplace_back([&] {
+        std::thread control_worker([&] {
             set_current_thread_name("agent-control");
             control_io.run();
         });
-        workers.emplace_back([&] {
+        std::thread transfer_worker;
+        ScopeGuard join_workers([&] {
+            transfer_work.reset();
+            if (transfer_worker.joinable())
+                transfer_worker.join();
+            else
+                control_io.stop();
+            // Sessions can still submit control messages while transfer_io drains.
+            control_work.reset();
+            control_worker.join();
+            PROXY_INFO_PRINT("Agent stopped");
+        });
+        transfer_worker = std::thread([&] {
             set_current_thread_name("agent-transfer");
             transfer_io.run();
         });

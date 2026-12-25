@@ -1,12 +1,14 @@
 #ifndef RELAYWEAVE_NODE_COMMON_H
 #define RELAYWEAVE_NODE_COMMON_H
 
+#include "node_config.h"
 #include "udp_channel.h"
 #include "async_event.h"
 #include "tls_channel.h"
 #include "xfr_channel.h"
 #include <asio/experimental/concurrent_channel.hpp>
 #include <chrono>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -61,15 +63,6 @@ struct PeerEvent
     std::string stage;
     std::string reason;
     UdpLimits limits;
-};
-
-/** @brief Set service byte rates and burst sizes; a zero rate disables that direction's limit. */
-struct TrafficLimitConfig
-{
-    std::size_t rx_bytes_per_second = 0;
-    std::size_t rx_burst_bytes = 0;
-    std::size_t tx_bytes_per_second = 0;
-    std::size_t tx_burst_bytes = 0;
 };
 
 /**
@@ -181,7 +174,7 @@ class RelayTransport
     /**
      * @brief Carry one-time initialization and borrowed Flow identity into the data task.
      * @details deadline is an absolute steady-clock setup deadline; traffic and accessor move into
-     * the pair during preparation. A null flow_protocol selects a local pair. Otherwise the borrowed
+     * the pair during preparation. An empty flow_protocol selects a local pair. Otherwise the borrowed
      * protocol must outlive the task, epoch/flow_id identify an installed Flow, and role is Consumer or Producer.
      */
     struct Setup
@@ -189,7 +182,7 @@ class RelayTransport
         std::chrono::steady_clock::time_point deadline;
         SRVTrafficPtr traffic;
         std::string accessor;
-        FlowProtocol *flow_protocol = nullptr;
+        std::optional<std::reference_wrapper<FlowProtocol>> flow_protocol;
         std::uint64_t epoch = 0;
         std::uint64_t flow_id = 0;
         int role = RelayAttach::Consumer;
@@ -360,13 +353,5 @@ class RelayIdAllocator
     std::unordered_set<std::uint64_t> active_ids_;
     std::uint64_t next_uuid_ = 1;
 };
-
-/**
- * @brief Generate a nonzero cryptographic ID; throw if OpenSSL random generation fails.
- * @return Cryptographically generated nonzero 64-bit value; uniqueness is checked by the caller where
- * required.
- * @throws std::runtime_error If OpenSSL cannot produce random bytes.
- */
-std::uint64_t generate_random_id();
 
 #endif

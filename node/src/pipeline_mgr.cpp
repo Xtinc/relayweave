@@ -32,10 +32,6 @@ struct StreamPipeline::RemotePair : RemoteRelayPair
     asio::awaitable<void> bind_flow(FlowProtocol &channel, std::uint64_t epoch, std::uint64_t flow_id,
                                     asio::any_io_executor transfer) override
     {
-        if (flow)
-        {
-            throw std::runtime_error("relay endpoint cannot bind flow");
-        }
         flow = co_await asio::co_spawn(
             channel.executor(),
             [&channel, epoch, flow_id, reverse = role == RelayAttach::Producer,
@@ -81,22 +77,15 @@ struct StreamPipeline::PendingConnection
     AsyncEvent announced;
 };
 
-StreamPipeline::StreamPipeline(asio::any_io_executor executor, std::shared_ptr<RelayIdAllocator> id_allocator,
-                               std::string listen_address, std::uint16_t data_port, std::size_t max_setup_connections,
-                               std::size_t capacity, std::chrono::steady_clock::duration setup_timeout,
-                               TrafficLimitConfig config)
-    : executor_(std::move(executor)), id_allocator_(std::move(id_allocator)),
-      listen_address_(std::move(listen_address)), data_port_(data_port), max_setup_connections_(max_setup_connections),
-      capacity_(capacity), setup_timeout_(setup_timeout), config_(std::move(config)), acceptor_(executor_)
+StreamPipeline::StreamPipeline(asio::any_io_executor executor, NodeJournal &journal, RelayIdAllocator &id_allocator,
+                               const StreamNodeConfig &config)
+    : executor_(std::move(executor)), journal_(journal), id_allocator_(id_allocator), config_(config), acceptor_(executor_)
 {
 }
 
 void StreamPipeline::start()
 {
-    if (started_ || stopped_)
-        throw std::logic_error("TCP pipeline can only be started once");
-
-    const tcp::endpoint endpoint(asio::ip::make_address_v4(listen_address_), data_port_);
+    const tcp::endpoint endpoint(asio::ip::make_address_v4(config_.address), config_.port);
     acceptor_.open(endpoint.protocol());
     ScopeGuard close_acceptor([this]() noexcept {
         asio::error_code ignored;
@@ -105,13 +94,12 @@ void StreamPipeline::start()
     acceptor_.set_option(asio::socket_base::reuse_address(true));
     acceptor_.bind(endpoint);
     acceptor_.listen();
-    started_ = true;
 
-    asio::co_spawn(executor_, accept_loop(), [self = shared_from_this()](std::exception_ptr error) {
+    asio::co_spawn(executor_, accept_loop(), [this](std::exception_ptr error) {
         if (error)
         {
             PROXY_ERROR_PRINT("Data listener failed reason=%s", exception_description(error).c_str());
-            self->stop();
+            stop();
         }
     });
     close_acceptor.dismiss();
@@ -139,9 +127,9 @@ asio::awaitable<void> StreamPipeline::accept_loop()
         }
 
         const auto pending = unbound_.size();
-        if (pending >= max_setup_connections_)
+        if (pending >= config_.max_setup_connections)
         {
-            PROXY_ERROR_PRINT("Transfer rejected TCP setting_up=%zu limit=%zu", pending, max_setup_connections_);
+            PROXY_ERROR_PRINT("Transfer rejected TCP setting_up=%zu limit=%zu", pending, config_.max_setup_connections);
             continue;
         }
 
@@ -154,15 +142,10 @@ asio::awaitable<void> StreamPipeline::accept_loop()
             }
         } while (unbound_.contains(id));
         auto connection =
-            std::make_shared<PendingConnection>(std::move(socket), std::chrono::steady_clock::now() + setup_timeout_);
+            std::make_shared<PendingConnection>(std::move(socket), std::chrono::steady_clock::now() + config_.setup_timeout);
         unbound_.emplace(id, connection);
-        setup_tasks_.fetch_add(1);
-        asio::co_spawn(
-            executor_,
-            [self = shared_from_this(), id, connection, address = source.address().to_v4()] {
-                return self->run_transfer_session(id, connection, address);
-            },
-            asio::detached);
+        asio::co_spawn(executor_, run_transfer_session(id, std::move(connection), source.address().to_v4()),
+                       asio::detached);
     }
 }
 
@@ -174,8 +157,6 @@ asio::awaitable<void> StreamPipeline::run_transfer_session(ConnectionId id, std:
         asio::error_code ignored;
         pending->socket.close(ignored);
         pending->announced.notify_all();
-        setup_tasks_.fetch_sub(1);
-        setup_tasks_.notify_all();
     });
     try
     {
@@ -194,8 +175,14 @@ asio::awaitable<void> StreamPipeline::run_transfer_session(ConnectionId id, std:
     }
     if (!stopped_ && unbound_.contains(id))
     {
-        blacklist_.record_failure(source, "data connection not authorized");
+        record_failure(source);
     }
+}
+
+void StreamPipeline::record_failure(asio::ip::address_v4 source)
+{
+    const auto result = blacklist_.record_failure(source, "data connection not authorized");
+    journal_.post_blacklist(blacklist_.listener(), source, result);
 }
 
 asio::awaitable<void> StreamPipeline::bind(RelayAttach request)
@@ -256,16 +243,16 @@ asio::awaitable<void> StreamPipeline::bind(RelayAttach request)
 
 AttachPair StreamPipeline::install_local_pair()
 {
-    if (stopped_ || local_pairs_.size() + remote_pairs_.size() >= capacity_)
+    if (stopped_ || local_pairs_.size() + remote_pairs_.size() >= config_.max_relays)
     {
         throw std::runtime_error(stopped_ ? "server stopping" : "relay capacity reached");
     }
-    const auto uuid = id_allocator_->allocate();
-    ScopeGuard rollback([this, uuid] { id_allocator_->release(uuid); });
+    const auto uuid = id_allocator_.allocate();
+    ScopeGuard rollback([this, uuid] { id_allocator_.release(uuid); });
     auto pair = std::make_shared<LocalPair>(executor_);
     local_pairs_.emplace(uuid, pair);
     rollback.dismiss();
-    return {{uuid, pair->producer_ticket, data_port_}, {uuid, pair->consumer_ticket, data_port_}};
+    return {{uuid, pair->producer_ticket, config_.port}, {uuid, pair->consumer_ticket, config_.port}};
 }
 
 asio::awaitable<void> StreamPipeline::attach_streams(Authorizations &authorizations, int count)
@@ -279,20 +266,16 @@ asio::awaitable<void> StreamPipeline::attach_streams(Authorizations &authorizati
 
 AttachInfo StreamPipeline::install_remote_pair(int role)
 {
-    if (role != RelayAttach::Consumer && role != RelayAttach::Producer)
-    {
-        throw std::invalid_argument("invalid relay endpoint role");
-    }
-    if (stopped_ || local_pairs_.size() + remote_pairs_.size() >= capacity_)
+    if (stopped_ || local_pairs_.size() + remote_pairs_.size() >= config_.max_relays)
     {
         throw std::runtime_error("relay endpoint capacity reached or pipeline stopped");
     }
-    const auto uuid = id_allocator_->allocate();
-    ScopeGuard rollback([this, uuid] { id_allocator_->release(uuid); });
+    const auto uuid = id_allocator_.allocate();
+    ScopeGuard rollback([this, uuid] { id_allocator_.release(uuid); });
     auto endpoint = std::make_shared<RemotePair>(executor_, role);
     remote_pairs_.emplace(uuid, endpoint);
     rollback.dismiss();
-    return {uuid, endpoint->ticket, data_port_};
+    return {uuid, endpoint->ticket, config_.port};
 }
 
 asio::awaitable<UdpLimits> StreamPipeline::prepare_pair(std::uint64_t uuid, Authorizations &authorizations, Setup &setup)
@@ -301,14 +284,14 @@ asio::awaitable<UdpLimits> StreamPipeline::prepare_pair(std::uint64_t uuid, Auth
     {
         auto endpoint = remote_pairs_.at(uuid);
         co_await attach_streams(authorizations, 1);
-        co_await endpoint->prepare(*setup.flow_protocol, setup.epoch, setup.flow_id, executor_, config_,
+        co_await endpoint->prepare(setup.flow_protocol->get(), setup.epoch, setup.flow_id, executor_, config_.traffic,
                                    std::move(setup.traffic), std::move(setup.accessor));
     }
     else
     {
         auto pair = local_pairs_.at(uuid);
         co_await attach_streams(authorizations, 2);
-        co_await pair->prepare(config_, std::move(setup.traffic), std::move(setup.accessor));
+        co_await pair->prepare(config_.traffic, std::move(setup.traffic), std::move(setup.accessor));
     }
     co_return UdpLimits{};
 }
@@ -424,7 +407,7 @@ void StreamPipeline::close_pair(std::uint64_t uuid)
     {
         return;
     }
-    id_allocator_->release(uuid);
+    id_allocator_.release(uuid);
 }
 
 void StreamPipeline::stop()
@@ -443,15 +426,5 @@ void StreamPipeline::stop()
     while (!local_pairs_.empty())
     {
         close_pair(local_pairs_.begin()->first);
-    }
-}
-
-void StreamPipeline::wait_for_setup_tasks() noexcept
-{
-    auto pending = setup_tasks_.load();
-    while (pending != 0)
-    {
-        setup_tasks_.wait(pending);
-        pending = setup_tasks_.load();
     }
 }

@@ -13,13 +13,6 @@ TEST_MEMBER(ICMP, sessions_)
 
 namespace test_routing
 {
-struct Fixture : AgentRouting
-{
-    Fixture(asio::io_context &io, std::size_t max_nodes, std::string label = "default")
-        : AgentRouting(io, max_nodes, std::move(label)), io(io) {}
-    asio::io_context &io;
-};
-
 // Inject samples without starting raw sockets or computing an unused route.
 inline void set_measurements(AgentRouting &routing, asio::io_context &io, std::span<const RouteGraph::Entry> entries)
 {

@@ -1,5 +1,4 @@
 #include "tls_channel.h"
-#include "icmp.h"
 #include "xfr_channel.h"
 #include "asio/experimental/parallel_group.hpp"
 
@@ -65,18 +64,12 @@ void configure_tls_server(TLSStream &stream)
 }
 
 TLSChannel::TLSChannel(tcp::socket &&socket, asio::ssl::context &ssl_context, TLSChannelRole role,
-                       TLSChannelConfig config)
+                       const TLSChannelConfig &config)
     : executor_(socket.get_executor()), stream_(std::move(socket), ssl_context), role_(role),
-      config_(std::move(config)), write_channel_(executor_, config_.max_queued_messages),
-      receive_channel_(executor_, config_.max_queued_messages), close_channel_(executor_, 1),
-      run_done_channel_(executor_, 1)
+      config_(config), write_channel_(executor_, config_.max_queued_messages),
+      receive_channel_(executor_, config_.max_queued_messages), close_channel_(executor_)
 {
     log_context_ = "[" + socket_peer(stream_) + "]";
-}
-
-TLSChannel::~TLSChannel()
-{
-    finalize_close();
 }
 
 asio::awaitable<void> TLSChannel::start(std::string verify_host, std::optional<std::string> sni_name)
@@ -118,61 +111,9 @@ asio::awaitable<void> TLSChannel::start(std::string verify_host, std::optional<s
     }
 }
 
-asio::awaitable<void> TLSChannel::start_control(std::uint16_t &ceiling, std::string host,
-                                               std::optional<std::string> sni)
-{
-    try
-    {
-        co_await start(std::move(host), std::move(sni));
-        ceiling = PathMTU::maximum;
-    }
-    catch (const asio::system_error &error)
-    {
-        if (error.code() == asio::error::operation_aborted || error.code() == asio::error::timed_out)
-        {
-            ceiling = ceiling == PathMTU::maximum ? PathMTU::fallback : PathMTU::minimum;
-        }
-        throw;
-    }
-}
-
 void TLSChannel::disconnect()
 {
-    asio::dispatch(executor(), [self = shared_from_this()] {
-        if (self->state_ == State::Created || self->state_ == State::Handshaking)
-        {
-            self->finalize_close();
-        }
-        else
-        {
-            self->request_close();
-        }
-    });
-}
-
-asio::awaitable<void> TLSChannel::async_disconnect()
-{
-    auto self = shared_from_this();
-    self->disconnect();
-
-    co_await self->async_wait_closed();
-}
-
-asio::awaitable<void> TLSChannel::async_wait_closed()
-{
-    auto self = shared_from_this();
-    co_await asio::dispatch(self->executor(), asio::use_awaitable);
-
-    if (self->state_ == State::Closed)
-    {
-        co_return;
-    }
-
-    auto [ec] = co_await self->run_done_channel_.async_receive(use_nothrow_awaitable);
-    if (ec && ec != asio::experimental::error::channel_closed)
-    {
-        throw asio::system_error(ec, "TLS channel close wait failed");
-    }
+    asio::dispatch(executor(), [self = shared_from_this()] { self->request_close(); });
 }
 
 asio::awaitable<CtrlMessage> TLSChannel::async_receive(std::chrono::steady_clock::duration timeout)
@@ -238,7 +179,7 @@ asio::awaitable<void> TLSChannel::run()
             {
                 std::rethrow_exception(exceptions[first]);
             }
-            if (first == 3 && close_error)
+            if (first == 3 && close_error && close_error != asio::experimental::error::channel_closed)
             {
                 throw asio::system_error(close_error);
             }
@@ -383,55 +324,31 @@ void TLSChannel::enqueue_message(BytesBuf message)
 
 void TLSChannel::request_close()
 {
-    if (state_ != State::Connected)
+    if (state_ == State::Created || state_ == State::Handshaking)
     {
-        return;
+        finalize_close();
     }
-
-    state_ = State::Closing;
-    if (!close_channel_.try_send(asio::error_code{}))
+    else if (state_ == State::Connected)
     {
-        PROXY_ERROR_PRINT("TLS close signal failed state=%s open=%d %s", state_name(state_), close_channel_.is_open(),
-                          log_context_.c_str());
-        asio::error_code cancel_error;
-        stream_.lowest_layer().cancel(cancel_error);
-        if (cancel_error)
-        {
-            PROXY_ERROR_PRINT("TLS cancel failed reason=%s category=%s %s", cancel_error.message().c_str(),
-                              cancel_error.category().name(), log_context_.c_str());
-        }
+        state_ = State::Closing;
+        // Wake run() even if the close request arrived before its first wait.
+        close_channel_.close();
     }
 }
 
 void TLSChannel::finalize_close() noexcept
 {
-    state_ = State::Closing;
-
-    if (write_channel_.is_open())
-    {
-        write_channel_.reset();
-        write_channel_.close();
-    }
-    if (close_channel_.is_open())
-    {
-        close_channel_.reset();
-        close_channel_.close();
-    }
-    if (receive_channel_.is_open())
-    {
-        receive_channel_.reset();
-        receive_channel_.close();
-    }
-
-    auto &socket = stream_.lowest_layer();
-    if (socket.is_open())
-    {
-        asio::error_code ignored;
-        socket.close(ignored);
-    }
+    if (state_ == State::Closed)
+        return;
 
     state_ = State::Closed;
-    run_done_channel_.close();
+    // Discard queued messages before closing so later receives cannot drain stale frames.
+    write_channel_.reset();
+    write_channel_.close();
+    receive_channel_.reset();
+    receive_channel_.close();
+    asio::error_code ignored;
+    stream_.lowest_layer().close(ignored);
 }
 
 const char *TLSChannel::state_name(State state) noexcept
@@ -562,11 +479,11 @@ bool PeerBlacklist::blocked(asio::ip::address_v4 address)
     return true;
 }
 
-void PeerBlacklist::record_failure(asio::ip::address_v4 address, std::string_view reason)
+PeerBlacklist::Result PeerBlacklist::record_failure(asio::ip::address_v4 address, std::string_view reason)
 {
     if (address.is_loopback())
     {
-        return;
+        return Result::None;
     }
     age(Clock::now());
     auto found = entries_.find(address.to_uint());
@@ -578,19 +495,21 @@ void PeerBlacklist::record_failure(asio::ip::address_v4 address, std::string_vie
             {
                 capacity_reported_ = true;
                 PROXY_ERROR_PRINT("Blacklist full listener=%s limit=%zu", listener_.c_str(), capacity);
+                return Result::Full;
             }
-            return;
+            return Result::None;
         }
         found = entries_.try_emplace(address.to_uint()).first;
     }
     auto &entry = found->second;
     if (entry.rounds != 0 || ++entry.failures < failure_limit)
     {
-        return;
+        return Result::None;
     }
     entry.failures = 0;
     entry.rounds = initial_rounds;
     PROXY_INFO_PRINT("Blacklist ban listener=%s ip=%s failures=%u rounds=%u reason=%.*s", listener_.c_str(),
                      address.to_string().c_str(), static_cast<unsigned int>(failure_limit),
                      static_cast<unsigned int>(initial_rounds), static_cast<int>(reason.size()), reason.data());
+    return Result::Banned;
 }

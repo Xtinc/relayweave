@@ -1,9 +1,11 @@
 #include "node_address_fixture.h"
-#include "agent_stop.h"
+#include "tls_test_config.h"
 #include "node_connection.h"
 #include "relay_agent.h"
 #include "xfr_channel.h"
 #include "test_data.h"
+#include <array>
+#include <cstdint>
 #include <future>
 #include <iostream>
 #include <iterator>
@@ -67,7 +69,7 @@ class Peer
                 co_return;
             }
             ++accepted;
-            channel = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::S);
+            channel = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::S, test_tls::defaults);
             try
             {
                 co_await channel->start({});
@@ -89,7 +91,7 @@ class Peer
             catch (const asio::system_error &)
             {
             }
-            co_await channel->async_disconnect();
+            channel->disconnect();
             channel.reset();
         }
     }
@@ -193,6 +195,7 @@ asio::awaitable<void> verify_registration(Peer &peer, AgentControl &control)
     const auto &request = test_access::AgentControl_registration_request_(control);
     const auto &due = test_access::AgentControl_registration_due_(control);
     co_await peer.expect_batch(all_services);
+    require(request == UINT64_MAX, "Registration did not use the last nonzero request ID");
     verify_invalid_result(control);
     const auto first_due = due;
     const auto conflict = failure("first", "name_conflict");
@@ -202,6 +205,7 @@ asio::awaitable<void> verify_registration(Peer &peer, AgentControl &control)
     peer.reply(0, njson::array({conflict, conflict}));
     // Keep heartbeats alive but omit a valid reply. The real maintenance timer must resend the entire batch.
     co_await peer.expect_batch(all_services, 7s);
+    require(request == 1, "Registration retry did not wrap to the first nonzero request ID");
     require(Clock::now() >= first_due && peer.accepted == 1, "Timeout retried early or reconnected");
     peer.reply(0); // Late success for the timed-out batch.
     auto missing = failure("fourth", "global_limit");
@@ -234,12 +238,44 @@ asio::awaitable<void> verify_registration(Peer &peer, AgentControl &control)
     require(!request && due == Clock::time_point::max(), "Empty registration batch scheduled a request");
 }
 
-asio::awaitable<void> exercise(NodeConnection &connection, Peer &primary, Peer &entry,
-                               std::shared_ptr<RelayAgent> agent)
+// Become a real primary, then trigger a local protocol error and withhold the TLS close reply.
+asio::awaitable<void> retire_primary(Peer &primary, TLSStream &peer, NodeConnection &connection,
+                                     std::weak_ptr<TLSChannel> &retired)
+{
+    co_await primary.acceptor.async_accept(peer.next_layer(), asio::use_awaitable);
+    configure_tls_server(peer);
+    co_await peer.async_handshake(asio::ssl::stream_base::server, asio::use_awaitable);
+    const auto identify = co_await read_ctrl_frame(peer, Clock::now() + 2s);
+    require(identify.type() == CtrlCommand::ServerIdentify, "Missing initial identification");
+    auto params = test_node_address("127.0.0.1").to_params();
+    params["node_id"] = "retiring-primary";
+    const auto reply = WireMessage::pack(CtrlMessage{CtrlCommand::ServerIdentified, std::move(params)});
+    co_await asio::async_write(peer, asio::buffer(reply), asio::use_awaitable);
+    const auto batch = co_await read_ctrl_frame(peer, Clock::now() + 2s);
+    require(batch.type() == CtrlCommand::ServiceRegister && connection.ready(), "Old primary was never ready");
+    retired = connection.route().channel;
+
+    // relay.ready requires node_id. The Agent must retire this connection before retrying.
+    const auto invalid = WireMessage::pack(CtrlMessage{CtrlCommand::RelayReady, njson::object()});
+    co_await asio::async_write(peer, asio::buffer(invalid), asio::use_awaitable);
+    std::array<char, 512> buffer{};
+    for (;;)
+    {
+        const auto [error, size] = co_await peer.async_read_some(asio::buffer(buffer),
+            asio::cancel_after(2s, use_nothrow_awaitable));
+        if (error == asio::error::eof)
+            break;
+        require(!error && size, "Old primary did not receive close_notify");
+    }
+    require(!connection.ready(), "Old primary was still eligible for new work");
+}
+
+asio::awaitable<void> exercise(NodeConnection &connection, Peer &primary, Peer &entry, RelayAgent &agent,
+                               TLSStream &old_peer, const std::weak_ptr<TLSChannel> &retired)
 {
     co_await wait_for([&] { return primary.identified == 1; });
     require(!connection.ready(), "Primary became ready before server identification");
-    auto &control = test_access::RelayAgent_control_(*agent);
+    auto &control = test_access::RelayAgent_control_(agent);
     auto &pending = test_access::AgentControl_registrations_(control);
     const auto &in_flight = test_access::AgentControl_registration_request_(control);
     pending.emplace(ServiceKey{"early", RelayProtocol::Tcp}, Clock::time_point::max());
@@ -248,10 +284,21 @@ asio::awaitable<void> exercise(NodeConnection &connection, Peer &primary, Peer &
     pending.clear();
     primary.identify_node();
     co_await wait_for([&] { return connection.ready(); });
-    const auto &targets = test_access::AgentRouting_required_targets_(test_access::RelayAgent_routing_(*agent));
+    const auto replacement = connection.route().channel;
+    {
+        auto old = retired.lock();
+        require(old && old != replacement.lock(), "Reconnect waited for TLS shutdown or reused the old channel");
+        old->disconnect();
+    }
+    co_await old_peer.async_shutdown(asio::cancel_after(1s, asio::use_awaitable));
+    co_await wait_for([&] { return retired.expired(); });
+    require(connection.ready() && connection.route().channel.lock() == replacement.lock() &&
+                connection.node_id() == primary.node, "Late TLS close affected the new primary");
+    const auto &targets = test_access::AgentRouting_required_targets_(test_access::RelayAgent_routing_(agent));
     require(targets.size() == 1 && targets.at(primary.node) == "127.0.0.1",
             "Producer did not select its primary as its only probe target");
     co_await verify_registration(primary, control);
+    const auto original = connection.route();
     const ServiceKey service{"ready-entry", RelayProtocol::Tcp};
     const auto request = test_access::AgentControl_next_request_id_(control);
     for (unsigned i = 0; i < 10; ++i)
@@ -259,9 +306,9 @@ asio::awaitable<void> exercise(NodeConnection &connection, Peer &primary, Peer &
         const auto destination = "entry-" + std::to_string(i);
         test_access::AgentControl_service_locations_(control)[service] =
             {0, destination, "127.0.0.1"};
-        auto selected = co_await agent->select_relay(service, destination, Clock::now() + 1s);
+        auto selected = co_await agent.select_relay(service, destination, Clock::now() + 1s, {});
         require(selected.server.node == destination &&
-                    selected.server.channel.lock() == test_access::NodeConnection_channel_(connection).lock(),
+                    selected.server.channel.lock() == original.channel.lock(),
                 "Destination selection did not reuse the primary channel");
     }
     require(entry.accepted == 0 && primary.accepted == 1 &&
@@ -270,7 +317,7 @@ asio::awaitable<void> exercise(NodeConnection &connection, Peer &primary, Peer &
     bool expired = false;
     try
     {
-        co_await agent->select_relay(service, "entry-9", Clock::now());
+        co_await agent.select_relay(service, "entry-9", Clock::now(), {});
     }
     catch (const std::runtime_error &)
     {
@@ -281,6 +328,7 @@ asio::awaitable<void> exercise(NodeConnection &connection, Peer &primary, Peer &
     primary.hold_identification = false;
     primary.channel->disconnect();
     co_await wait_for([&] { return connection.ready() && connection.node_id() == primary.node; });
+    co_await wait_for([&] { return original.channel.expired(); });
     for (const auto code : {"session_limit", "registry_stopped"})
     {
         co_await primary.expect_batch(all_services);
@@ -302,11 +350,6 @@ asio::awaitable<void> exercise(NodeConnection &connection, Peer &primary, Peer &
     co_await wait_for([&] { return primary.identified == 6; });
     require(!connection.ready(), "Primary retry skipped identification");
     require(!in_flight && pending.empty() && targets.empty(), "Disconnect retained a registration or probe target");
-    const auto channel = test_access::NodeConnection_channel_(connection);
-    co_await test_agent::stop_from_owner(agent);
-    require(!connection.ready() && channel.expired(), "Stop did not drain the sole primary control");
-    primary.stop();
-    entry.stop();
 }
 } // namespace
 
@@ -331,7 +374,7 @@ int main()
         config.host = "127.0.0.1";
         config.port = primary.acceptor.local_endpoint().port();
         config.reconnect_initial_delay = 50ms;
-        config.channel.disconnect_timeout = 100ms;
+        config.channel.disconnect_timeout = 3s;
         config.channel.heartbeat_interval = 100ms;
         config.channel.heartbeat_timeout = 3s;
         config.channel.max_queued_messages = 8;
@@ -340,28 +383,41 @@ int main()
             config.services.push_back({name, "127.0.0.1", 1, RelayProtocol::Tcp});
         }
         asio::io_context transfer(1);
-        auto agent = std::make_shared<RelayAgent>(io, transfer, client, config);
-        auto &connection = test_access::RelayAgent_connection_(*agent);
-        agent->start();
-        auto primary_done = asio::co_spawn(io, primary.run(), asio::use_future);
+        RelayAgent agent(io, transfer, client, config);
+        auto &connection = test_access::RelayAgent_connection_(agent);
+        agent.start();
         auto entry_done = asio::co_spawn(io, entry.run(), asio::use_future);
-        auto result = asio::co_spawn(io, exercise(connection, primary, entry, agent), asio::use_future);
         const auto deadline = Clock::now() + 9s;
-        while (result.wait_for(0ms) != std::future_status::ready)
-        {
-            require(Clock::now() < deadline, "Connection lifecycle test did not drain");
-            io.restart();
-            io.run_for(5ms);
-            transfer.restart();
-            transfer.poll();
-        }
-        result.get();
+        auto pump = [&](std::future<void> result) {
+            while (result.wait_for(0ms) != std::future_status::ready)
+            {
+                require(Clock::now() < deadline, "Connection lifecycle test did not drain");
+                io.restart();
+                io.run_for(5ms);
+                transfer.restart();
+                transfer.poll();
+            }
+            result.get();
+        };
+        TLSStream old_peer(io, server);
+        std::weak_ptr<TLSChannel> retired;
+        pump(asio::co_spawn(io, retire_primary(primary, old_peer, connection, retired), asio::use_future));
+        // Force the replacement's registration retry through the reserved zero ID.
+        test_access::AgentControl_next_request_id_(test_access::RelayAgent_control_(agent)) = UINT64_MAX;
+        auto primary_done = asio::co_spawn(io, primary.run(), asio::use_future);
+        pump(asio::co_spawn(io, exercise(connection, primary, entry, agent, old_peer, retired), asio::use_future));
+        const std::weak_ptr<TLSChannel> channel = test_access::NodeConnection_channel_(connection);
+        require(!channel.expired(), "Missing primary channel during identification");
+        pump(std::async(std::launch::async, [&agent] { agent.stop(); }));
+        primary.stop();
+        entry.stop();
+        transfer.restart();
+        transfer.run();
+        io.restart();
         io.run();
         primary_done.get();
         entry_done.get();
-        const std::weak_ptr<RelayAgent> owner = agent;
-        agent.reset();
-        require(owner.expired(), "Drained connection or background task retained the Agent");
+        require(!connection.ready() && channel.expired(), "Shutdown did not release the primary control");
         std::cout << "[PASS] Primary identification, batch registration, timeout, partial retry, reconnect and drain\n";
         return 0;
     }

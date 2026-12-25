@@ -3,9 +3,8 @@
 #include "tls_channel.h"
 #include <algorithm>
 
-ProbeSet::ProbeSet(asio::io_context &io) : io_(io), resolver_(io), finished_wait_(io)
+ProbeSet::ProbeSet(asio::io_context &io) : io_(io), resolver_(io)
 {
-    finished_wait_.expires_at(ICMP::Clock::time_point::max());
 }
 
 bool ProbeSet::set_targets(Targets targets)
@@ -34,7 +33,7 @@ bool ProbeSet::set_targets(Targets targets)
 asio::awaitable<bool> ProbeSet::refresh()
 {
     using namespace std::chrono_literals;
-    if (state_ != State::Open)
+    if (stopped_)
     {
         co_return true;
     }
@@ -45,10 +44,7 @@ asio::awaitable<bool> ProbeSet::refresh()
     if (refreshing_)
         throw std::logic_error("ProbeSet refresh must not overlap another refresh");
     refreshing_ = true;
-    ScopeGuard finish([this] {
-        refreshing_ = false;
-        notify_finished();
-    });
+    ScopeGuard finish([this] { refreshing_ = false; });
 
     const auto revision = revision_;
     const auto targets = targets_; // DNS may suspend while set_targets replaces the input.
@@ -63,9 +59,9 @@ asio::awaitable<bool> ProbeSet::refresh()
         {
             const auto [resolve_error, endpoints] = co_await resolver_.async_resolve(
                 asio::ip::tcp::v4(), host, "0", asio::cancel_after(1s, asio::as_tuple(asio::use_awaitable)));
-            if (state_ != State::Open || revision != revision_)
+            if (stopped_ || revision != revision_)
             {
-                co_return state_ != State::Open;
+                co_return stopped_;
             }
             if (resolve_error || endpoints.empty())
             {
@@ -97,9 +93,9 @@ asio::awaitable<bool> ProbeSet::refresh()
             history_ = icmp_->history();
             icmp_.reset();
         }
-        if (state_ != State::Open || revision != revision_)
+        if (stopped_ || revision != revision_)
         {
-            co_return state_ != State::Open;
+            co_return stopped_;
         }
         std::erase_if(history_, [&](const auto &entry) { return !resolved.contains(entry.first); });
         if (!resolved.empty())
@@ -136,7 +132,7 @@ asio::awaitable<bool> ProbeSet::refresh()
 std::vector<ProbeSet::Metric> ProbeSet::metrics() const
 {
     std::vector<Metric> result;
-    if (state_ != State::Open || !icmp_)
+    if (stopped_ || !icmp_)
     {
         return result;
     }
@@ -158,7 +154,7 @@ std::vector<ProbeSet::Metric> ProbeSet::metrics() const
 std::optional<ICMP::Metrics> ProbeSet::metric(const std::string &node) const
 {
     const auto found = addresses_.find(node);
-    if (state_ != State::Open || !icmp_ || found == addresses_.end())
+    if (stopped_ || !icmp_ || found == addresses_.end())
     {
         return std::nullopt;
     }
@@ -167,45 +163,10 @@ std::optional<ICMP::Metrics> ProbeSet::metric(const std::string &node) const
 
 void ProbeSet::stop()
 {
-    if (state_ == State::Open)
-    {
-        state_ = State::Stopping;
-        resolver_.cancel();
-    }
-}
-
-asio::awaitable<void> ProbeSet::close()
-{
-    // Owner destruction must wait for the drain even if the caller is cancelled.
-    co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
-    stop();
-    // One closer drains ICMP. Others wait on the same notification as the active refresh.
-    while (refreshing_ || state_ == State::Closing)
-    {
-        const auto [error] = co_await finished_wait_.async_wait(use_nothrow_awaitable);
-        if (error && error != asio::error::operation_aborted)
-            throw asio::system_error(error, "ProbeSet close wait failed");
-    }
-    if (state_ == State::Closed)
-        co_return;
-    state_ = State::Closing;
+    if (stopped_)
+        return;
+    stopped_ = true;
+    resolver_.cancel();
     if (icmp_)
-    {
-        co_await icmp_->close();
-        icmp_.reset();
-    }
-    history_.clear();
-    state_ = State::Closed;
-    notify_finished();
-}
-
-void ProbeSet::notify_finished() noexcept
-{
-    try
-    {
-        finished_wait_.cancel();
-    }
-    catch (...)
-    {
-    }
+        icmp_->stop();
 }

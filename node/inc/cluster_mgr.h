@@ -1,37 +1,18 @@
 #ifndef PROXY_CLUSTER_MGR_H
 #define PROXY_CLUSTER_MGR_H
 
-#include "async_event.h"
-#include "message.h"
-#include "tls_channel.h"
+#include "node_config.h"
+#include <map>
+#include <memory>
+#include <optional>
+#include <unordered_map>
 
 class RelayNode;
-class ClusterRoom;
 
-inline constexpr std::string_view cluster_broadcast_target = "all";
-inline constexpr std::size_t cluster_max_node_id_length = 256;
 inline constexpr std::size_t cluster_message_headroom = 1024;
 inline constexpr std::size_t cluster_max_message_length = WireMessage::max_message_length - cluster_message_headroom;
 // Allow space for the identity and a generous routing-envelope overhead.
 static_assert(cluster_message_headroom >= cluster_max_node_id_length + 64);
-
-/** @brief Configure the Node role, identity, master control endpoint, and local NodeLink ports. */
-struct ClusterConfig
-{
-    enum class Role
-    {
-        Master,
-        Slave
-    };
-
-    Role role = Role::Master;
-    std::string node_id;
-    std::string address;
-    std::uint16_t control_port = 0;
-    std::uint16_t tcp_port = 0;
-    std::uint16_t udp_port = 0;
-    NodeAddress network_ports;
-};
 
 /**
  * @brief Own cluster control transport and route authenticated messages on control_io.
@@ -39,7 +20,7 @@ struct ClusterConfig
  * retry timing and joined-channel state. All operations require control_io. The RelayNode
  * and TLS context are borrowed and must outlive all owned tasks.
  */
-class ClusterMgr : public std::enable_shared_from_this<ClusterMgr>
+class ClusterMgr
 {
     using tcp = asio::ip::tcp;
     using message_channel = asio::experimental::channel<void(asio::error_code, CtrlMessage)>;
@@ -60,20 +41,22 @@ class ClusterMgr : public std::enable_shared_from_this<ClusterMgr>
      * @param server Owning RelayNode receiving validated cluster messages.
      * @param executor Single-threaded control executor owning cluster sockets and member routing.
      * @param context TLS context borrowed for the lifetime of the connection resources.
-     * @param config Local master/slave role, Node identity, control endpoint, and advertised address.
-     * @param channel TLS handshake, heartbeat, and bounded-message-queue settings.
-     * @param max_connections Maximum remote cluster sessions accepted by the master.
+     * @param config Node-owned cluster, control admission and TLS settings borrowed through shutdown.
      */
-    ClusterMgr(RelayNode &server, asio::any_io_executor executor, asio::ssl::context &context, ClusterConfig config,
-               TLSChannelConfig channel, std::size_t max_connections);
+    ClusterMgr(RelayNode &server, asio::any_io_executor executor, asio::ssl::context &context, const NodeConfig &config);
+    ClusterMgr(const ClusterMgr &) = delete;
+    ClusterMgr &operator=(const ClusterMgr &) = delete;
+    ClusterMgr(ClusterMgr &&) = delete;
+    ClusterMgr &operator=(ClusterMgr &&) = delete;
 
     /** @brief Start once during bootstrap or on control_io; the owner must retain this manager until drainage. */
     void start();
     /**
-     * @brief Cancel and drain the control loop and member sessions on control_io.
-     * @return False after fatal control failure or handled shutdown errors; normal returns guarantee drainage.
+     * @brief Stop admission and cancel cluster I/O on control_io without waiting for loop completion.
+     * @details Keep this manager and its dependencies alive until control_io drains.
+     * @return False after a fatal control failure or synchronous shutdown error.
      */
-    asio::awaitable<bool> async_stop();
+    bool stop();
     /**
      * @brief Submit a unicast directly on control_io; delivery is not acknowledged by this call.
      * @param target Destination Node identity, or the reserved broadcast target where supported.
@@ -91,13 +74,44 @@ class ClusterMgr : public std::enable_shared_from_this<ClusterMgr>
     SendResult broadcast(CtrlMessage message);
 
   private:
+    class ClusterParticipant;
+    class ClusterSession;
     class LocalParticipant;
 
+    /** @brief Master-only room. Remote readers borrow it until their completion handlers call leave(). */
+    class ClusterRoom
+    {
+      public:
+        explicit ClusterRoom(ClusterMgr &manager);
+        ~ClusterRoom();
+
+        void join(std::unique_ptr<ClusterParticipant> participant);
+        void ready(ClusterParticipant &member);
+        bool available(std::string_view node_id) const;
+        void leave(ClusterParticipant &participant);
+        std::size_t size() const noexcept { return participants_.size(); }
+        void deliver_remote(std::string_view source, CtrlMessage message);
+        void deliver_local(CtrlMessage message);
+        void stop();
+
+      private:
+        void route(std::string_view source, CtrlMessage message);
+        void broadcast(std::string_view source, CtrlMessage message);
+        void publish_members();
+
+        std::unordered_map<ClusterParticipant *, std::unique_ptr<ClusterParticipant>> participants_;
+        // Each index key borrows the immutable node ID of a participant.
+        std::map<std::string_view, ClusterParticipant *> members_;
+        ClusterMgr &manager_;
+        std::uint64_t epoch_;
+        std::uint64_t version_ = 0;
+    };
+
     asio::awaitable<void> accept_loop();
-    /** @brief Resolve, connect, join and receive on control_io; drain each channel before retrying. */
+    /** @brief Resolve, connect, join and receive on control_io. Retire the old channel before retrying. */
     asio::awaitable<void> slave_loop();
-    asio::awaitable<void> accept_sessions(ClusterRoom &room);
-    asio::awaitable<void> deliver_messages(ClusterRoom &room);
+    asio::awaitable<void> accept_sessions();
+    asio::awaitable<void> deliver_messages();
     void receive(CtrlMessage message);
     /** @brief Fail a running master: reject submissions, close transport and notify its owner. */
     void fail(std::string reason);
@@ -105,22 +119,17 @@ class ClusterMgr : public std::enable_shared_from_this<ClusterMgr>
     RelayNode &server_;
     asio::any_io_executor executor_;
     asio::ssl::context &context_;
-    ClusterConfig config_;
-    TLSChannelConfig channel_config_;
-    std::size_t max_connections_;
+    const NodeConfig &config_;
     tcp::acceptor acceptor_;
     PeerBlacklist blacklist_{"cluster-control"};
     tcp::resolver resolver_;
     tcp::socket connect_socket_;
     asio::steady_timer retry_timer_;
-    AsyncEvent loop_done_;
-    std::exception_ptr drain_error_;
     message_channel outbound_channel_;
-    std::weak_ptr<TLSChannel> master_channel_;
-    std::uint64_t epoch_ = 0;
+    std::shared_ptr<TLSChannel> master_channel_;
+    std::optional<ClusterRoom> room_;
     bool running_ = false;
     bool joined_ = false;
-    bool started_ = false;
     bool stop_ok_ = true;
 };
 

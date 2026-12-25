@@ -14,17 +14,17 @@ TEST_MEMBER(NodeLinkMgr, start_link)
 
 namespace test_node
 {
-inline NodeMetrics &metrics(const std::shared_ptr<RelayNode> &node)
+inline NodeMetrics &metrics(RelayNode &node)
 {
-    return *test_access::RelayNode_metrics_(*node);
+    return test_access::RelayNode_metrics_(node);
 }
-inline NodeLinkMgr &links(const std::shared_ptr<RelayNode> &node)
+inline NodeLinkMgr &links(RelayNode &node)
 {
-    return *test_access::RelayNode_nodelink_mgr_(*node);
+    return test_access::RelayNode_nodelink_mgr_(node);
 }
-inline ClusterMgr &cluster(const std::shared_ptr<RelayNode> &node)
+inline ClusterMgr &cluster(RelayNode &node)
 {
-    return *test_access::RelayNode_cluster_mgr_(*node);
+    return test_access::RelayNode_cluster_mgr_(node);
 }
 /** @brief Snapshot one Link attempt for tests without adding a production waiting API. */
 struct LinkResult
@@ -44,14 +44,14 @@ struct LinkResult
 
 /**
  * @brief Start or reuse a Link and observe its completion on control_io for tests.
- * @param node Node retained until observation ends.
+ * @param node Borrowed node that outlives the observation.
  * @param left First adjacent Node identity.
  * @param right Second adjacent Node identity; order is normalized by the production starter.
  * @param transport TCP or UDP transport to observe.
  * @return Observed Link identity, stage and reason; invalid start requests return an ensure failure.
  * @details The bounded test-only poll leaves production free of Link waiter events and coroutine wrappers.
  */
-inline asio::awaitable<LinkResult> ensure_link(std::shared_ptr<RelayNode> node, std::string left,
+inline asio::awaitable<LinkResult> ensure_link(RelayNode &node, std::string left,
                                                std::string right, RelayProtocol transport)
 {
     using Request = decltype(test_access::NodeLinkMgr_start_link(links(node), left, right, transport));
@@ -77,32 +77,32 @@ inline asio::awaitable<LinkResult> ensure_link(std::shared_ptr<RelayNode> node, 
     }
     co_return LinkResult{request->params.id, request->stage, request->reason};
 }
-inline asio::awaitable<FlowResult> open_flow(std::shared_ptr<RelayNode> node, std::vector<std::string> path,
+inline asio::awaitable<FlowResult> open_flow(RelayNode &node, std::vector<std::string> path,
                                             RelayProtocol transport)
 {
     co_return co_await links(node).open_flow(std::move(path), transport);
 }
-inline asio::awaitable<void> close_flow(std::shared_ptr<RelayNode> node, std::uint64_t epoch, std::uint64_t id)
+inline asio::awaitable<void> close_flow(RelayNode &node, std::uint64_t epoch, std::uint64_t id)
 {
     co_await links(node).close_flow(epoch, id);
 }
-inline asio::awaitable<bool> send_data(std::shared_ptr<RelayNode> node, std::uint64_t epoch,
+inline asio::awaitable<bool> send_data(RelayNode &node, std::uint64_t epoch,
                                       std::uint64_t id, bool reverse, BytesBuf payload)
 {
-    co_return co_await test_flow::send_data(links(node).protocol().shared_from_this(), epoch, id, reverse,
+    co_return co_await test_flow::send_data(links(node).protocol(), epoch, id, reverse,
                                           std::move(payload));
 }
-inline asio::awaitable<test_flow::Port> port(std::shared_ptr<RelayNode> node, std::uint64_t epoch,
+inline asio::awaitable<test_flow::Port> port(RelayNode &node, std::uint64_t epoch,
                                           std::uint64_t id, bool reverse)
 {
-    co_return co_await test_flow::port(links(node).protocol().shared_from_this(), epoch, id, reverse);
+    co_return co_await test_flow::port(links(node).protocol(), epoch, id, reverse);
 }
-inline asio::awaitable<std::optional<BytesBuf>> receive_flow(std::shared_ptr<RelayNode> node, std::uint64_t epoch,
+inline asio::awaitable<std::optional<BytesBuf>> receive_flow(RelayNode &node, std::uint64_t epoch,
                                                            std::uint64_t id)
 {
-    co_return co_await test_flow::receive(links(node).protocol().shared_from_this(), epoch, id);
+    co_return co_await test_flow::receive(links(node).protocol(), epoch, id);
 }
-inline asio::awaitable<void> close_link(std::shared_ptr<RelayNode> node, std::uint64_t id)
+inline asio::awaitable<void> close_link(RelayNode &node, std::uint64_t id)
 {
     // Inject the same authenticated endpoint notification as a closed data socket.
     auto &manager = links(node);

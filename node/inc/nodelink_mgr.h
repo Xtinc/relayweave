@@ -43,14 +43,13 @@ class NodeLinkMgr
      * @brief Borrow cluster and topology state and construct the protocol for its data executor.
      * @param control Single-threaded control executor owning Link/Flow transaction state.
      * @param data Executor owning the protocol's NodeLink sockets, Flow state, and credit accounting.
-     * @param config Local cluster role, Node identity, and inter-Node listener ports.
-     * @param tcp_address Local bind address for the inter-Node TCP listener.
-     * @param udp_address Local bind address for the inter-Node UDP listener.
+     * @param config Node-owned settings. The manager borrows the cluster section for its lifetime.
      * @param cluster Node-owned cluster control manager borrowed for message routing.
      * @param topology Node-owned topology and current membership state borrowed on control_io.
+     * @param journal Node-owned journal on control_io.
      */
-    NodeLinkMgr(asio::any_io_executor control, asio::any_io_executor data, ClusterConfig config,
-                std::string tcp_address, std::string udp_address, ClusterMgr &cluster, Topology &topology);
+    NodeLinkMgr(asio::any_io_executor control, asio::any_io_executor data, const NodeConfig &config,
+                ClusterMgr &cluster, Topology &topology, NodeJournal &journal);
     /** @brief Open NodeLink listeners during serialized Node startup before publishing data tasks. */
     void start();
     /** @brief Activate protocol tasks and schedule the control-side notification receiver at startup. */
@@ -110,9 +109,8 @@ class NodeLinkMgr
     asio::awaitable<std::string> wait_flow_closed(std::uint64_t epoch, std::uint64_t id,
                                                    std::chrono::steady_clock::duration timeout = {});
     /**
-     * @brief Stop transactions and protocol work; every normal return guarantees all tasks drained.
-     * @return True after successful shutdown; false for handled errors. Every normal return guarantees
-     * protocol and manager tasks have drained.
+     * @brief Stop transactions and drain protocol data tasks. The event receiver exits on control_io.
+     * @return Whether the protocol shut down successfully.
      */
     asio::awaitable<bool> stop();
     /**
@@ -120,9 +118,9 @@ class NodeLinkMgr
      * @return Borrowed protocol service; its mutable data operations require protocol().executor(), not
      * control_io.
      */
-    FlowProtocol &protocol() const
+    FlowProtocol &protocol()
     {
-        return *protocol_;
+        return protocol_;
     }
 
   private:
@@ -288,13 +286,11 @@ class NodeLinkMgr
                            const std::string &source);
     /** @brief Receive data-domain events on control_io; notification loss terminates the data service. */
     asio::awaitable<void> receive_events();
-    /** @brief Stop requests and await data tasks on control_io before cluster control disconnects. */
-    asio::awaitable<void> shutdown();
     asio::any_io_executor control_;
-    ClusterConfig config_;
+    const ClusterConfig &config_;
     ClusterMgr &cluster_;
     Topology &topology_;
-    std::shared_ptr<FlowProtocol> protocol_;
+    FlowProtocol protocol_;
     // Master-wide coordination. Closing paths remain in paths_ until acknowledgement or timeout.
     std::map<LinkKey, std::shared_ptr<SharedLink>> shared_links_;
     std::map<std::uint64_t, std::shared_ptr<MasterPath>> paths_;
@@ -302,10 +298,7 @@ class NodeLinkMgr
     std::map<std::uint64_t, LinkParams> local_links_;
     std::map<std::uint64_t, LocalFlow> local_flows_;
     std::map<std::uint64_t, PendingOpen> pending_opens_;
-    asio::steady_timer events_done_;
-    bool stop_ok_ = true;
     bool running_ = false;
-    bool events_running_ = false;
 };
 
 #endif

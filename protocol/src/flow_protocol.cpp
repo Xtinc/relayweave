@@ -11,14 +11,18 @@ namespace
 constexpr std::size_t flow_window_bytes = 320 * 1024;
 constexpr std::size_t frame_overhead = LnkFrame::buffer_overhead;
 constexpr auto retired_flow_ttl = std::chrono::seconds(10);
+
+std::string endpoint_close_reason(std::string reason)
+{
+    return reason.empty() ? "flow closed" : std::move(reason);
+}
 } // namespace
 
 // Endpoint I/O runs on the transfer executor.
-FlowStream::FlowStream(asio::any_io_executor transfer, asio::any_io_executor data,
-                       std::weak_ptr<FlowProtocol> channel, std::uint64_t flow_id, bool direction,
+FlowStream::FlowStream(asio::any_io_executor transfer, FlowProtocol &protocol, std::uint64_t flow_id, bool direction,
                        std::shared_ptr<std::pmr::synchronized_pool_resource> payload_pool)
     : pool(std::move(payload_pool)), id_(flow_id), reverse_(direction), send_queue_(transfer, 0),
-      receive_queue_(transfer, 1), receive_completed_(transfer, 1), send_space_(data, 1), protocol_(std::move(channel))
+      receive_queue_(transfer, 1), receive_completed_(transfer, 1), send_space_(protocol.executor(), 1), protocol_(protocol)
 {
 }
 
@@ -104,13 +108,14 @@ void FlowStream::complete_receive()
 
 void FlowStream::reset(std::string reset_reason)
 {
-    reset_reason.resize(std::min(reset_reason.size(), LnkFrameHeader::maximum_reason));
-    if (auto channel = protocol_.lock())
+    if (closed_)
     {
-        asio::post(channel->executor(), [channel, port = shared_from_this(), reason = std::move(reset_reason)] {
-            channel->stream_.reset_port(port, reason);
-        });
+        return;
     }
+    reset_reason.resize(std::min(reset_reason.size(), LnkFrameHeader::maximum_reason));
+    asio::post(protocol_.executor(), [port = shared_from_this(), reason = std::move(reset_reason)]() mutable {
+        port->protocol_.stream_.reset_port(port, std::move(reason));
+    });
 }
 
 void FlowStream::close(std::string close_reason)
@@ -119,16 +124,21 @@ void FlowStream::close(std::string close_reason)
     {
         return;
     }
-    closed_ = true;
-    reason_ = close_reason.empty() ? "flow closed" : std::move(close_reason);
-    // Queue Flow closure before cancelling its data tasks. Exact port identity rejects late closes.
-    if (auto channel = protocol_.lock())
+    // Queue the close before cancelling endpoint I/O. The protocol checks port identity.
+    asio::post(protocol_.executor(), [port = shared_from_this(), reason = close_reason]() mutable {
+        port->protocol_.stream_.close_port(port, std::move(reason));
+    });
+    close_local(std::move(close_reason));
+}
+
+void FlowStream::close_local(std::string close_reason)
+{
+    if (closed_)
     {
-        asio::post(channel->executor(), [channel, port = shared_from_this(), close_reason = reason_] {
-            channel->stream_.close_port(port, close_reason);
-        });
+        return;
     }
-    // Sending has a single transfer-executor producer: no new send can interleave reset/close here.
+    closed_ = true;
+    reason_ = endpoint_close_reason(std::move(close_reason));
     send_queue_.reset();
     send_queue_.close();
     receive_queue_.reset();
@@ -137,11 +147,11 @@ void FlowStream::close(std::string close_reason)
     receive_completed_.close();
 }
 
-FlowDatagram::FlowDatagram(asio::any_io_executor transfer, std::weak_ptr<FlowProtocol> channel,
+FlowDatagram::FlowDatagram(asio::any_io_executor transfer, FlowProtocol &protocol,
                            std::uint64_t flow_id, bool direction, std::shared_ptr<Queue> queue,
                            std::shared_ptr<std::pmr::synchronized_pool_resource> pool)
     : id_(flow_id), reverse_(direction), send_queue_(transfer, UdpLimits::routed_burst),
-      receive_queue_(std::move(queue)), protocol_(std::move(channel)), pool_(std::move(pool))
+      receive_queue_(std::move(queue)), protocol_(protocol), pool_(std::move(pool))
 {
 }
 
@@ -192,14 +202,21 @@ void FlowDatagram::close(std::string close_reason)
     {
         return;
     }
-    closed_ = true;
-    reason_ = close_reason.empty() ? "flow closed" : std::move(close_reason);
-    if (auto channel = protocol_.lock())
+    // Queue the close before cancelling endpoint I/O. The protocol checks port identity.
+    asio::post(protocol_.executor(), [port = shared_from_this(), reason = close_reason]() mutable {
+        port->protocol_.datagram_.close_port(port, std::move(reason));
+    });
+    close_local(std::move(close_reason));
+}
+
+void FlowDatagram::close_local(std::string close_reason)
+{
+    if (closed_)
     {
-        asio::post(channel->executor(), [channel, port = shared_from_this(), close_reason = reason_] {
-            channel->datagram_.close_port(port, close_reason);
-        });
+        return;
     }
+    closed_ = true;
+    reason_ = endpoint_close_reason(std::move(close_reason));
     send_queue_.reset();
     send_queue_.close();
     receive_queue_->reset();
@@ -209,11 +226,12 @@ void FlowDatagram::close(std::string close_reason)
 // Protocol service lifecycle and all Flow state run on the data executor.
 FlowProtocol::FlowProtocol(asio::any_io_executor executor, asio::any_io_executor event_executor, std::string node_id,
                            std::string tcp_address, std::uint16_t tcp_port, std::string udp_address,
-                           std::uint16_t udp_port)
+                           std::uint16_t udp_port, NodeJournal &journal)
     : executor_(executor),
       payload_pool_(std::make_shared<std::pmr::synchronized_pool_resource>(
           std::pmr::pool_options{.largest_required_pool_block = 65536}, std::pmr::new_delete_resource())),
-      links_(*this, executor, std::move(node_id), std::move(tcp_address), tcp_port, std::move(udp_address), udp_port),
+      links_(*this, executor, std::move(node_id), std::move(tcp_address), tcp_port, std::move(udp_address), udp_port,
+             journal),
       stream_(*this), datagram_(*this), events_(event_executor, 4096), monitor_timer_(executor), tasks_done_(executor)
 {
     monitor_timer_.expires_at(Clock::time_point::max());
@@ -234,9 +252,8 @@ void FlowProtocol::emit(Event message)
 
 asio::awaitable<FlowProtocol::Event> FlowProtocol::receive_event()
 {
-    auto self = shared_from_this();
-    auto [error, message] = co_await self->events_.async_receive(use_nothrow_awaitable);
-    if (self->event_overflow_.load())
+    auto [error, message] = co_await events_.async_receive(use_nothrow_awaitable);
+    if (event_overflow_.load())
     {
         throw std::runtime_error("Node control event queue capacity exceeded");
     }
@@ -249,13 +266,13 @@ asio::awaitable<FlowProtocol::Event> FlowProtocol::receive_event()
 
 void FlowProtocol::activate()
 {
-    asio::post(executor_, [self = shared_from_this()] {
-        if (self->stopping_ || self->activated_)
+    asio::post(executor_, [this] {
+        if (stopping_ || activated_)
         {
             return;
         }
-        self->activated_ = true;
-        self->spawn(self->run());
+        activated_ = true;
+        spawn(run());
     });
 }
 
@@ -285,24 +302,24 @@ asio::awaitable<void> FlowProtocol::run()
 void FlowProtocol::spawn(asio::awaitable<void> task)
 {
     ++tasks_;
-    asio::co_spawn(executor_, std::move(task), [self = shared_from_this()](std::exception_ptr error) {
+    asio::co_spawn(executor_, std::move(task), [this](std::exception_ptr error) {
         if (error)
         {
-            if (self->stopping_)
+            if (stopping_)
             {
-                self->stop_ok_ = false;
+                stop_ok_ = false;
                 PROXY_ERROR_PRINT("Node data task close failed reason=%s", exception_description(error).c_str());
             }
             else
             {
                 const auto reason = "Node data task failed: " + exception_description(error);
                 PROXY_ERROR_PRINT("%s", reason.c_str());
-                self->request_stop(reason);
+                request_stop(reason);
             }
         }
-        if (--self->tasks_ == 0 && self->stopping_)
+        if (--tasks_ == 0 && stopping_)
         {
-            self->tasks_done_.notify_all();
+            tasks_done_.notify_all();
         }
     });
 }
@@ -663,7 +680,7 @@ std::shared_ptr<FlowStream> FlowProtocol::Stream::bind(const std::shared_ptr<Flo
         throw std::invalid_argument("invalid or duplicate flow endpoint binding");
     }
     auto port = std::shared_ptr<FlowStream>(new FlowStream(
-        transfer, protocol_.executor_, protocol_.weak_from_this(), flow->id, reverse, protocol_.payload_pool_));
+        transfer, protocol_, flow->id, reverse, protocol_.payload_pool_));
     stream.port = port;
     port->send_finished_ = stream.directions[std::size_t(reverse)].finished;
     protocol_.spawn(run(flow));
@@ -683,7 +700,7 @@ void FlowProtocol::Stream::close(FlowState &flow, const std::string &reason)
     if (stream.port)
     {
         stream.port->send_space_.close();
-        asio::post(stream.port->executor(), [port = stream.port, reason] { port->close(reason); });
+        asio::post(stream.port->executor(), [port = stream.port, reason] { port->close_local(reason); });
     }
 }
 
@@ -940,7 +957,7 @@ void FlowProtocol::Stream::close_port(const std::shared_ptr<FlowStream> &port, s
     const auto it = protocol_.flows_.find(port->id_);
     if (it != protocol_.flows_.end() && it->second->transport == RelayProtocol::Tcp && it->second->stream->port == port)
     {
-        protocol_.close_flow(port->id_, std::move(reason));
+        protocol_.close_flow(port->id_, endpoint_close_reason(std::move(reason)));
     }
 }
 
@@ -1061,7 +1078,7 @@ std::shared_ptr<FlowDatagram> FlowProtocol::Datagram::bind(const std::shared_ptr
         throw std::invalid_argument("invalid or duplicate flow endpoint binding");
     }
     auto port = std::shared_ptr<FlowDatagram>(new FlowDatagram(
-        transfer, protocol_.weak_from_this(), flow->id, reverse, datagram.receive_queue, protocol_.payload_pool_));
+        transfer, protocol_, flow->id, reverse, datagram.receive_queue, protocol_.payload_pool_));
     datagram.port = port;
     protocol_.spawn(run(flow));
     return port;
@@ -1076,7 +1093,7 @@ void FlowProtocol::Datagram::close(FlowState &flow, const std::string &reason)
     auto &datagram = flow.datagram;
     if (datagram.port)
     {
-        asio::post(datagram.port->executor(), [port = datagram.port, reason] { port->close(reason); });
+        asio::post(datagram.port->executor(), [port = datagram.port, reason] { port->close_local(reason); });
     }
     datagram.receive_queue->reset();
     datagram.receive_queue->close();
@@ -1116,7 +1133,7 @@ void FlowProtocol::Datagram::close_port(const std::shared_ptr<FlowDatagram> &por
     const auto it = protocol_.flows_.find(port->id_);
     if (it != protocol_.flows_.end() && it->second->datagram.port == port)
     {
-        protocol_.close_flow(port->id_, std::move(reason));
+        protocol_.close_flow(port->id_, endpoint_close_reason(std::move(reason)));
     }
 }
 

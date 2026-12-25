@@ -9,6 +9,7 @@
 #include <future>
 #include <iostream>
 #include <openssl/ssl.h>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 
@@ -253,34 +254,27 @@ int main()
         tcp::acceptor echo_acceptor(transfer_io, tcp::endpoint(asio::ip::address_v4::loopback(), target_port));
         asio::co_spawn(transfer_io, echo_accept_loop(echo_acceptor), asio::detached);
 
-        auto server = std::make_shared<RelayNode>(control_io, transfer_io, server_udp_io, cluster_data.io, server_context,
-                                                  server_config(control_port, transfer_port));
-        server->start();
+        RelayNode server(control_io, transfer_io, server_udp_io, cluster_data.io, server_context,
+                         server_config(control_port, transfer_port));
+        server.start();
+        std::optional<RelayNode> replacement;
 
         auto producer_settings = client_config(control_port);
         producer_settings.services.push_back(AgentServiceConfig{"echo", "127.0.0.1", target_port});
-        auto producer =
-            std::make_shared<RelayAgent>(control_io, transfer_io, producer_context, std::move(producer_settings));
+        RelayAgent producer(control_io, transfer_io, producer_context, std::move(producer_settings));
         auto consumer_settings = client_config(control_port);
         consumer_settings.forwards.push_back(AgentForwardConfig{"echo", "127.0.0.1", forward_port});
-        auto consumer =
-            std::make_shared<RelayAgent>(control_io, transfer_io, consumer_context, std::move(consumer_settings));
-        std::weak_ptr<RelayAgent> weak_producer = producer;
-        std::weak_ptr<RelayAgent> weak_consumer = consumer;
-        producer->start();
-        consumer->start();
+        RelayAgent consumer(control_io, transfer_io, consumer_context, std::move(consumer_settings));
+        producer.start();
+        consumer.start();
 
         control_thread = std::thread([&control_io]() { control_io.run(); });
         transfer_thread = std::thread([&transfer_io]() { transfer_io.run(); });
         server_udp_thread = std::thread([&server_udp_io]() { server_udp_io.run(); });
         ScopeGuard thread_cleanup([&]() noexcept {
-            control_io.stop();
             transfer_io.stop();
             server_udp_io.stop();
-            if (control_thread.joinable())
-            {
-                control_thread.join();
-            }
+            cluster_data.io.stop();
             if (transfer_thread.joinable())
             {
                 transfer_thread.join();
@@ -289,43 +283,45 @@ int main()
             {
                 server_udp_thread.join();
             }
+            cluster_data.join();
+            control_io.stop();
+            if (control_thread.joinable())
+            {
+                control_thread.join();
+            }
         });
         wait_for_round_trip(control_io, forward_port);
 
         auto active_relay_result =
             asio::co_spawn(control_io, open_active_relay(forward_port), asio::use_future);
         auto active_relay = active_relay_result.get();
-        server->stop();
-        server.reset();
+        server.stop();
         server_udp_thread.join();
         auto active_relay_closed =
             asio::co_spawn(control_io, require_relay_closed(active_relay), asio::use_future);
         active_relay_closed.get();
         active_relay.reset();
         server_udp_io.restart();
-        auto replacement = std::make_shared<RelayNode>(control_io, transfer_io, server_udp_io, cluster_data.io, server_context,
-                                                       server_config(control_port, transfer_port));
-        replacement->start();
+        replacement.emplace(control_io, transfer_io, server_udp_io, cluster_data.io,
+                            server_context, server_config(control_port, transfer_port));
+        asio::post(control_io, asio::use_future([&] { replacement->start(); })).get();
         server_udp_thread = std::thread([&server_udp_io]() { server_udp_io.run(); });
         wait_for_round_trip(control_io, forward_port);
 
-        consumer->stop();
-        producer->stop();
-        consumer.reset();
-        producer.reset();
+        consumer.stop();
+        producer.stop();
         replacement->stop();
-        replacement.reset();
         asio::post(transfer_io, [&echo_acceptor]() {
             asio::error_code ignored;
             echo_acceptor.close(ignored);
         });
-        control_work.reset();
         transfer_work.reset();
         server_udp_thread.join();
-        control_thread.join();
         transfer_thread.join();
+        cluster_data.join();
+        control_work.reset();
+        control_thread.join();
         thread_cleanup.dismiss();
-        require(weak_producer.expired() && weak_consumer.expired(), "Stopped clients retained asynchronous work");
         std::cout << "[PASS] Client forwarding survives control server restart\n";
         return 0;
     }

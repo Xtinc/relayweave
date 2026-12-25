@@ -44,16 +44,16 @@ template <class Socket> std::string socket_peer(const Socket &socket)
     return socket_peer(endpoint);
 }
 
-/** @brief Apply the peer MTU and retry ceiling before connecting to a selected TCP endpoint. */
+/** @brief Wait for the peer MTU and apply it before connecting to a selected TCP endpoint. */
 asio::awaitable<asio::error_code> connect_relay_endpoint(asio::ip::tcp::socket &socket, asio::ip::tcp::endpoint peer,
                                                         std::chrono::steady_clock::time_point deadline,
-                                                        std::uint16_t ceiling, asio::any_io_executor probes = {});
+                                                        asio::any_io_executor probes = {});
 
 /** @brief Try resolved relay addresses in order, sharing a single deadline across probes and connections. */
 asio::awaitable<asio::ip::tcp::endpoint> connect_relay(asio::ip::tcp::socket &socket,
                                                        const asio::ip::tcp::resolver::results_type &endpoints,
                                                        std::chrono::steady_clock::duration timeout,
-                                                       std::uint16_t ceiling, asio::any_io_executor probes = {});
+                                                       asio::any_io_executor probes = {});
 
 class TrafficCounter
 {

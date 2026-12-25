@@ -27,7 +27,7 @@ void set_current_thread_name(const char *name)
 
 asio::awaitable<asio::error_code> connect_relay_endpoint(tcp::socket &socket, tcp::endpoint peer,
                                                         std::chrono::steady_clock::time_point deadline,
-                                                        std::uint16_t ceiling, asio::any_io_executor probes)
+                                                        asio::any_io_executor probes)
 {
     asio::error_code error;
     socket.close(error);
@@ -39,26 +39,27 @@ asio::awaitable<asio::error_code> connect_relay_endpoint(tcp::socket &socket, tc
     if (peer.address().is_v4())
     {
         const auto address = peer.address().to_v4();
-        std::uint16_t initial;
+        std::uint16_t mtu;
         if (probes)
         {
-            initial = co_await asio::co_spawn(probes, ICMP::estimate(address, deadline), asio::use_awaitable);
+            mtu = co_await asio::co_spawn(probes, ICMP::estimate(address, deadline), asio::use_awaitable);
         }
         else
         {
-            initial = co_await ICMP::estimate(address, deadline);
+            mtu = co_await ICMP::estimate(address, deadline);
         }
         if (!socket.is_open()) // Cancelled while switching executors.
         {
             co_return asio::error::operation_aborted;
         }
-        const auto mtu = std::min(ceiling, initial);
 #if RELAYWEAVE_PLATFORM_LINUX
         const int mss = mtu - 40;
         if (::setsockopt(socket.native_handle(), IPPROTO_TCP, TCP_MAXSEG, &mss, sizeof(mss)) != 0)
         {
             throw std::system_error(errno, std::system_category(), "TCP_MAXSEG");
         }
+        PROXY_DEBUG_PRINT("Relay TCP peer=%s mtu=%u TCP_MAXSEG=%d", socket_peer(peer).c_str(),
+                          static_cast<unsigned>(mtu), mss);
 #elif RELAYWEAVE_PLATFORM_WINDOWS && defined(IP_USER_MTU)
         // Winsock takes the full IPv4 packet size. TCP_MAXSEG is read-only.
         const DWORD limit = mtu;
@@ -78,14 +79,14 @@ asio::awaitable<asio::error_code> connect_relay_endpoint(tcp::socket &socket, tc
 }
 
 asio::awaitable<tcp::endpoint> connect_relay(tcp::socket &socket, const tcp::resolver::results_type &endpoints,
-                                             std::chrono::steady_clock::duration timeout, std::uint16_t ceiling,
+                                             std::chrono::steady_clock::duration timeout,
                                              asio::any_io_executor probes)
 {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     asio::error_code last = asio::error::host_not_found;
     for (const auto &entry : endpoints)
     {
-        last = co_await connect_relay_endpoint(socket, entry.endpoint(), deadline, ceiling, probes);
+        last = co_await connect_relay_endpoint(socket, entry.endpoint(), deadline, probes);
         if (!last)
         {
             co_return entry.endpoint();

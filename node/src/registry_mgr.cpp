@@ -1,5 +1,6 @@
 #include "registry_mgr.h"
 #include "node_journal.h"
+#include "random_id.h"
 #include <cassert>
 
 RegistryMgr::Diagnostic RegistryMgr::describe(Result result)
@@ -23,16 +24,13 @@ RegistryMgr::Diagnostic RegistryMgr::describe(Result result)
     return {"unknown", "unknown"};
 }
 
-RegistryMgr::RegistryMgr(std::size_t max_sessions, std::size_t max_services, std::size_t max_services_per_session,
-                         NodeJournal &journal)
-    : max_sessions_(max_sessions), max_services_(max_services), max_services_per_session_(max_services_per_session),
-      journal_(journal)
+RegistryMgr::RegistryMgr(const ControlNodeConfig &config, NodeJournal &journal) : config_(config), journal_(journal)
 {
 }
 
 bool RegistryMgr::full() noexcept
 {
-    return stopped_ || sessions_.size() >= max_sessions_;
+    return stopped_ || sessions_.size() >= config_.max_connections;
 }
 
 std::size_t RegistryMgr::session_count() noexcept
@@ -72,12 +70,12 @@ RegistryMgr::Result RegistryMgr::register_service(SessionId id, const std::strin
 
     // A full registry still accepts an identical registration and reports conflicts by name.
     const auto before = services_.size();
-    const bool full = before >= max_services_;
-    const auto *entry = services_.try_emplace(service, id, full ? 0 : max_services_per_session_, protocol);
+    const bool full = before >= config_.max_services;
+    const auto *entry = services_.try_emplace(service, id, full ? 0 : config_.max_services_per_session, protocol);
     if (!entry)
     {
         // Only global capacity can recover while the same session remains registered.
-        if (full && services_.group_size(id) < max_services_per_session_)
+        if (full && services_.group_size(id) < config_.max_services_per_session)
             return Result::GlobalLimitReached;
         return Result::SessionLimitReached;
     }

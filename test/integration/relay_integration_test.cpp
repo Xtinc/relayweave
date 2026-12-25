@@ -1,4 +1,5 @@
 #include "service_registration.h"
+#include "tls_test_config.h"
 #include "node_address_fixture.h"
 #include "stream_attach.h"
 #include "agent_network_check.h"
@@ -89,16 +90,6 @@ std::uint16_t unused_port(asio::io_context &io)
     return acceptor.local_endpoint().port();
 }
 
-TLSChannelConfig channel_config()
-{
-    TLSChannelConfig config;
-    config.handshake_timeout = 2s;
-    config.disconnect_timeout = 2s;
-    config.heartbeat_interval = 100ms;
-    config.heartbeat_timeout = 2s;
-    return config;
-}
-
 const njson &params_of(const CtrlMessage &message)
 {
     require(message.params.has_value() && message.params->is_object(),
@@ -112,7 +103,7 @@ asio::awaitable<std::shared_ptr<TLSChannel>> connect_control(asio::ssl::context 
     tcp::socket socket(executor);
     co_await socket.async_connect(tcp::endpoint(asio::ip::address_v4::loopback(), port),
                                   asio::cancel_after(1s, asio::use_awaitable));
-    auto channel = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::C, channel_config());
+    auto channel = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::C, test_tls::fast);
     co_await channel->start("127.0.0.1");
     co_return channel;
 }
@@ -443,7 +434,7 @@ asio::awaitable<void> verify_incomplete_relay_lifecycle(asio::ssl::context &prod
     require(sampled_stats.at("tx_bytes_per_second").get<std::uint64_t>() > 0,
             "TCP TX bandwidth EMA was not sampled");
 
-    co_await producer->async_disconnect();
+    producer->disconnect();
     co_await require_socket_closed(active_producer_half,
                                    "Producer control disconnect did not close the active Producer half");
     co_await require_socket_closed(active_consumer_half,
@@ -477,8 +468,8 @@ asio::awaitable<void> verify_incomplete_relay_lifecycle(asio::ssl::context &prod
     require(params_of(located).at("service") == "other", "Conflict suppressed another service");
 
     co_await relay_status(consumer, 302, 2);
-    co_await replacement->async_disconnect();
-    co_await consumer->async_disconnect();
+    replacement->disconnect();
+    consumer->disconnect();
 }
 
 asio::awaitable<void> echo_session(tcp::socket socket, bool wait_for_fin)
@@ -563,7 +554,7 @@ asio::awaitable<void> relay_round_trip(std::uint16_t port, bool half_close, asio
         require(relays.size() == 1 && relays.at(0).at("mode") == "single" &&
                 relays.at(0).at("protocol") == "tls" && relays.at(0).at("service") == "echo",
                 "Ready TLS Single relay missing from public status");
-        co_await monitor->async_disconnect();
+        monitor->disconnect();
         co_return;
     }
 
@@ -634,14 +625,16 @@ int main()
         server_config.tcp.setup_timeout = 500ms;
 
         server_config.datagram.setup_timeout = 500ms;
-        server_config.channel = channel_config();
-        auto server = std::make_shared<RelayNode>(control_io, transfer_tcp_io, transfer_udp_io, cluster_data.io, server_context,
-                                                  std::move(server_config));
-        server->start();
+        server_config.channel = test_tls::fast;
+        RelayNode server(control_io, transfer_tcp_io, transfer_udp_io, cluster_data.io, server_context,
+                         std::move(server_config));
+        server.start();
 
         asio::post(transfer_tcp_io, []() { std::this_thread::sleep_for(1200ms); });
         asio::post(transfer_udp_io, []() { std::this_thread::sleep_for(1200ms); });
 
+        auto control_work = asio::make_work_guard(control_io);
+        auto transfer_work = asio::make_work_guard(transfer_tcp_io);
         std::thread control_thread([&control_io]() { control_io.run(); });
         std::thread transfer_tcp_thread([&transfer_tcp_io]() { transfer_tcp_io.run(); });
         std::thread transfer_udp_thread([&transfer_udp_io]() { transfer_udp_io.run(); });
@@ -656,14 +649,17 @@ int main()
         catch (...)
         {
             // Drain Node owners while all borrowed execution contexts are still alive.
-            server->stop();
+            server.stop();
             asio::post(transfer_tcp_io, [&echo_acceptor] {
                 asio::error_code ignored;
                 echo_acceptor.close(ignored);
             });
-            control_thread.join();
+            transfer_work.reset();
             transfer_tcp_thread.join();
             transfer_udp_thread.join();
+            cluster_data.join();
+            control_work.reset();
+            control_thread.join();
             throw;
         }
 
@@ -677,11 +673,10 @@ int main()
         producer_config.connect_timeout = 1s;
         producer_config.reconnect_initial_delay = 50ms;
         producer_config.reconnect_max_delay = 200ms;
-        producer_config.channel = channel_config();
+        producer_config.channel = test_tls::fast;
         producer_config.services.push_back(
             AgentServiceConfig{"echo", "127.0.0.1", target_port, RelayProtocol::Tls});
-        auto producer =
-            std::make_shared<RelayAgent>(control_io, transfer_tcp_io, producer_context, std::move(producer_config));
+        RelayAgent producer(control_io, transfer_tcp_io, producer_context, std::move(producer_config));
 
         AgentConfig consumer_config;
         consumer_config.network_label = "vpc-a";
@@ -691,14 +686,13 @@ int main()
         consumer_config.reconnect_initial_delay = 50ms;
         consumer_config.reconnect_max_delay = 200ms;
         consumer_config.relay_open_timeout = 2s;
-        consumer_config.channel = channel_config();
+        consumer_config.channel = test_tls::fast;
         consumer_config.forwards.push_back(
             AgentForwardConfig{"echo", "127.0.0.1", forward_port, RelayProtocol::Tls});
-        auto consumer =
-            std::make_shared<RelayAgent>(control_io, transfer_tcp_io, consumer_context, std::move(consumer_config));
+        RelayAgent consumer(control_io, transfer_tcp_io, consumer_context, std::move(consumer_config));
 
-        producer->start();
-        consumer->start();
+        producer.start();
+        consumer.start();
         std::size_t completed_round_trips = 0;
         std::string last_failure;
         for (std::size_t round = 0; round < 4; ++round)
@@ -709,7 +703,7 @@ int main()
             for (int attempt = 0; attempt < 20 && !succeeded; ++attempt)
             {
                 auto result = asio::co_spawn(control_io, relay_round_trip(forward_port, half_close, consumer_context, control_port,
-                    transfer_tcp_io, *producer, *consumer), asio::use_future);
+                    transfer_tcp_io, producer, consumer), asio::use_future);
                 try
                 {
                     result.get();
@@ -733,13 +727,9 @@ int main()
             control_io,
             require_socket_closed(stopping_transfer, "Server stop did not close a transfer setup socket"),
             asio::use_future);
-        std::weak_ptr<RelayAgent> weak_consumer = consumer;
-        std::weak_ptr<RelayAgent> weak_producer = producer;
-        consumer->stop();
-        producer->stop();
-        consumer.reset();
-        producer.reset();
-        server->stop();
+        consumer.stop();
+        producer.stop();
+        server.stop();
         std::exception_ptr stopping_error;
         try
         {
@@ -753,15 +743,17 @@ int main()
             asio::error_code ignored;
             echo_acceptor.close(ignored);
         });
-        control_thread.join();
+        transfer_work.reset();
         transfer_tcp_thread.join();
         transfer_udp_thread.join();
+        cluster_data.join();
+        control_work.reset();
+        control_thread.join();
 
         if (stopping_error)
         {
             std::rethrow_exception(stopping_error);
         }
-        require(weak_consumer.expired() && weak_producer.expired(), "Stopped Agents are retained by Forwarder tasks");
         require(completed_round_trips == 4, "Pipeline capacity was not released after the first transfer");
         std::cout << "[PASS] Server lifecycle, resource limits, Pipe forwarding, and half-close\n";
         return 0;

@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <limits>
+#include <optional>
 
 class FlowProtocol;
 class Topology;
@@ -16,9 +17,9 @@ class NodeJournal;
  * @brief Own executor queue probes and control-side service and forwarding samples.
  * @details RegistryMgr and FlowProtocol are borrowed. Three timers run on their respective
  * control/TCP/UDP executors; queue delays are atomic snapshots, while rates and uptime
- * require control_io. Timer handlers retain this object until cancellation completes.
+ * require control_io. The owner keeps this object alive until all three workers exit.
  */
-class NodeMetrics : public std::enable_shared_from_this<NodeMetrics>
+class NodeMetrics
 {
   public:
     /** @brief Report queue delays in microseconds; UINT32_MAX means no valid sample. */
@@ -42,14 +43,10 @@ class NodeMetrics : public std::enable_shared_from_this<NodeMetrics>
     NodeMetrics(asio::any_io_executor control, asio::any_io_executor tcp, asio::any_io_executor udp,
                 RegistryMgr &registry, std::uint64_t bandwidth_mbps);
     /**
-     * @brief Record uptime and borrow the protocol during bootstrap before cluster queries arrive.
-     * @param protocol Node-owned protocol borrowed for forwarded-byte sampling until control sampling stops.
-     * @param started_at Steady-clock startup timestamp used for uptime and bandwidth sample intervals.
-     * @pre Called before activate() and before cluster queries can observe uptime.
+     * @brief Record startup time and schedule the three probes before cluster queries arrive.
+     * @param protocol Borrowed for forwarded-byte sampling until the probes drain.
      */
-    void start(FlowProtocol &protocol, std::chrono::steady_clock::time_point started_at);
-    /** @brief Schedule probes during startup after protocol binding and Node activation. */
-    void activate();
+    void start(FlowProtocol &protocol);
     /** @brief Disable probe rescheduling and cancel the control timer on control_io. */
     void stop_control();
     /** @brief Cancel the TCP probe on transfer_tcp_io after stop_control(). */
@@ -77,11 +74,10 @@ class NodeMetrics : public std::enable_shared_from_this<NodeMetrics>
   private:
     using atomic_u32 = std::atomic<std::uint32_t>;
 
-    void schedule_queue_probe(asio::steady_timer &timer, std::atomic<std::uint32_t> &queue_delay_us);
+    void schedule_queue_probe(asio::steady_timer &timer, atomic_u32 &queue_delay_us, FlowProtocol &protocol);
 
     RegistryMgr &registry_;
     std::uint64_t bandwidth_mbps_;
-    FlowProtocol *protocol_ = nullptr;
     asio::steady_timer control_probe_timer_;
     asio::steady_timer transfer_tcp_probe_timer_;
     asio::steady_timer transfer_udp_probe_timer_;
@@ -112,12 +108,10 @@ class NodeControl
      * @param metrics Node-owned metrics provider borrowed for control-side snapshots.
      * @param journal Node-owned operational events on control_io.
      * @param relays Node-owned business container borrowed for read-only status reporting.
-     * @param node_id Unique nonempty cluster Node identity.
-     * @param network_ports Labeled Node addresses borrowed from the owning Node configuration through destruction.
+     * @param config Node-owned identity and advertised addresses borrowed through shutdown.
      */
     NodeControl(RegistryMgr &registry, ClusterMgr &cluster, Topology &topology, const NodeMetrics &metrics,
-                const NodeSessionList &relays, std::string node_id, const NodeAddress &network_ports,
-                NodeJournal &journal);
+                const NodeSessionList &relays, const ClusterConfig &config, NodeJournal &journal);
     /**
      * @brief Handle a public client command; return false if the command belongs elsewhere.
      * @pre RelayNode has validated the params object; command-specific fields are checked here.
@@ -161,8 +155,7 @@ class NodeControl
     Topology &topology_;
     const NodeMetrics &metrics_;
     const NodeSessionList &relay_sessions_;
-    std::string node_id_;
-    const NodeAddress &network_ports_;
+    const ClusterConfig &config_;
     NodeJournal &journal_;
 };
 

@@ -1,8 +1,9 @@
-#include "icmp.h"
 #include "test_data.h"
-#include "tls_channel.h"
+#include "tls_test_config.h"
 
+#include <array>
 #include <chrono>
+#include <exception>
 #include <filesystem>
 #include <future>
 #include <iostream>
@@ -11,12 +12,23 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 
 namespace
 {
 using namespace std::chrono_literals;
 using tcp = asio::ip::tcp;
+
+template <typename... Config>
+constexpr bool can_construct_channel =
+    std::is_constructible_v<TLSChannel, tcp::socket &&, asio::ssl::context &, TLSChannelRole, Config...>;
+
+static_assert(can_construct_channel<TLSChannelConfig &>);
+static_assert(can_construct_channel<const TLSChannelConfig &>);
+static_assert(!can_construct_channel<>);
+static_assert(!can_construct_channel<TLSChannelConfig &&>);
+static_assert(!can_construct_channel<const TLSChannelConfig &&>);
 
 struct DataFiles
 {
@@ -45,7 +57,8 @@ class IoRunner
     ~IoRunner()
     {
         guard_.reset();
-        io_.stop();
+        if (std::uncaught_exceptions())
+            io_.stop();
     }
 
   private:
@@ -123,16 +136,6 @@ SocketPair make_socket_pair(asio::io_context &io)
     return {std::move(client), std::move(server)};
 }
 
-TLSChannelConfig channel_config()
-{
-    TLSChannelConfig config;
-    config.handshake_timeout = 2s;
-    config.disconnect_timeout = 2s;
-    config.heartbeat_interval = 100ms;
-    config.heartbeat_timeout = 2s;
-    return config;
-}
-
 bool failed(std::future<void> &result)
 {
     try
@@ -163,15 +166,6 @@ bool failed_with_logic_error(std::future<void> &result)
     }
 }
 
-void disconnect_pair(asio::io_context &io, const std::shared_ptr<TLSChannel> &client,
-                     const std::shared_ptr<TLSChannel> &server)
-{
-    auto client_result = asio::co_spawn(io, client->async_disconnect(), asio::use_future);
-    auto server_result = asio::co_spawn(io, server->async_disconnect(), asio::use_future);
-    client_result.get();
-    server_result.get();
-}
-
 void test_success_and_start_contract(const DataFiles &files)
 {
     asio::ssl::context server_context(asio::ssl::context::tls_server);
@@ -181,32 +175,25 @@ void test_success_and_start_contract(const DataFiles &files)
 
     asio::io_context io;
     IoRunner runner(io);
-    std::uint16_t ceiling = PathMTU::maximum;
-    for (const auto expected : {PathMTU::fallback, PathMTU::minimum})
     {
         auto idle = make_socket_pair(io);
-        auto config = channel_config();
+        auto config = test_tls::fast;
         config.handshake_timeout = 50ms;
         auto attempt = std::make_shared<TLSChannel>(std::move(idle.client), client_context, TLSChannelRole::C, config);
-        auto result = asio::co_spawn(io, attempt->start_control(ceiling, "localhost"), asio::use_future);
-        require(failed(result) && ceiling == expected, "Handshake timeout did not lower the next control MTU");
+        auto result = asio::co_spawn(io, attempt->start("localhost"), asio::use_future);
+        require(failed(result), "TLS handshake did not time out with an idle peer");
     }
 
     auto sockets = make_socket_pair(io);
     auto client =
-        std::make_shared<TLSChannel>(std::move(sockets.client), client_context, TLSChannelRole::C, channel_config());
+        std::make_shared<TLSChannel>(std::move(sockets.client), client_context, TLSChannelRole::C, test_tls::fast);
     auto server =
-        std::make_shared<TLSChannel>(std::move(sockets.server), server_context, TLSChannelRole::S, channel_config());
+        std::make_shared<TLSChannel>(std::move(sockets.server), server_context, TLSChannelRole::S, test_tls::fast);
 
-    auto client_start = asio::co_spawn(io, client->start_control(ceiling, "localhost"), asio::use_future);
+    auto client_start = asio::co_spawn(io, client->start("localhost"), asio::use_future);
     auto server_start = asio::co_spawn(io, server->start({}), asio::use_future);
     client_start.get();
     server_start.get();
-    require(ceiling == PathMTU::maximum, "Successful control handshake did not reset the MTU ceiling");
-
-    auto closed = asio::co_spawn(io, client->async_wait_closed(), asio::use_future);
-    require(closed.wait_for(50ms) == std::future_status::timeout,
-            "start() did not return while the TLS channel remained connected");
 
     const CtrlMessage large{"test.large", njson{{"value", std::string(200000, 'x')}}};
     auto received = asio::co_spawn(io, server->async_receive(2s), asio::use_future);
@@ -221,12 +208,9 @@ void test_success_and_start_contract(const DataFiles &files)
     auto repeated_start = asio::co_spawn(io, client->start("localhost"), asio::use_future);
     require(failed_with_logic_error(repeated_start), "A second start() call did not throw std::logic_error");
 
-    auto server_closed = asio::co_spawn(io, server->async_wait_closed(), asio::use_future);
     client->disconnect();
     client->disconnect();
     server->disconnect();
-    closed.get();
-    server_closed.get();
 }
 
 void test_missing_client_certificate(const DataFiles &files)
@@ -239,9 +223,9 @@ void test_missing_client_certificate(const DataFiles &files)
     asio::io_context io;
     auto sockets = make_socket_pair(io);
     auto client =
-        std::make_shared<TLSChannel>(std::move(sockets.client), client_context, TLSChannelRole::C, channel_config());
+        std::make_shared<TLSChannel>(std::move(sockets.client), client_context, TLSChannelRole::C, test_tls::fast);
     auto server =
-        std::make_shared<TLSChannel>(std::move(sockets.server), server_context, TLSChannelRole::S, channel_config());
+        std::make_shared<TLSChannel>(std::move(sockets.server), server_context, TLSChannelRole::S, test_tls::fast);
     auto client_start = asio::co_spawn(io, client->start("localhost"), asio::use_future);
     auto server_start = asio::co_spawn(io, server->start({}), asio::use_future);
     IoRunner runner(io);
@@ -250,7 +234,8 @@ void test_missing_client_certificate(const DataFiles &files)
     const bool server_failed = failed(server_start);
     require(server_failed, "The server accepted a client that did not present a certificate");
     require(client_failed || server_failed, "The certificate-less mTLS handshake unexpectedly succeeded");
-    disconnect_pair(io, client, server);
+    client->disconnect();
+    server->disconnect();
 }
 
 void test_host_name_mismatch(const DataFiles &files)
@@ -263,16 +248,17 @@ void test_host_name_mismatch(const DataFiles &files)
     asio::io_context io;
     auto sockets = make_socket_pair(io);
     auto client =
-        std::make_shared<TLSChannel>(std::move(sockets.client), client_context, TLSChannelRole::C, channel_config());
+        std::make_shared<TLSChannel>(std::move(sockets.client), client_context, TLSChannelRole::C, test_tls::fast);
     auto server =
-        std::make_shared<TLSChannel>(std::move(sockets.server), server_context, TLSChannelRole::S, channel_config());
+        std::make_shared<TLSChannel>(std::move(sockets.server), server_context, TLSChannelRole::S, test_tls::fast);
     auto client_start = asio::co_spawn(io, client->start("wrong-host.invalid"), asio::use_future);
     auto server_start = asio::co_spawn(io, server->start({}), asio::use_future);
     IoRunner runner(io);
 
     require(failed(client_start), "The client accepted a server certificate with the wrong host name");
     failed(server_start);
-    disconnect_pair(io, client, server);
+    client->disconnect();
+    server->disconnect();
 }
 
 void test_disconnect_during_handshake(const DataFiles &files)
@@ -283,14 +269,48 @@ void test_disconnect_during_handshake(const DataFiles &files)
     asio::io_context io;
     auto sockets = make_socket_pair(io);
     auto client =
-        std::make_shared<TLSChannel>(std::move(sockets.client), client_context, TLSChannelRole::C, channel_config());
+        std::make_shared<TLSChannel>(std::move(sockets.client), client_context, TLSChannelRole::C, test_tls::fast);
     auto start_result = asio::co_spawn(io, client->start("localhost"), asio::use_future);
-    auto disconnect_result = asio::co_spawn(io, client->async_wait_closed(), asio::use_future);
-    asio::post(io, [client] { client->disconnect(); });
-    IoRunner runner(io);
+    client->disconnect();
+    io.run();
 
     require(failed(start_result), "Disconnecting during the TLS handshake did not cancel start()");
-    disconnect_result.get();
+}
+
+void test_shutdown_timeout(const DataFiles &files)
+{
+    asio::ssl::context server_context(asio::ssl::context::tls_server);
+    asio::ssl::context client_context(asio::ssl::context::tls_client);
+    configure_server(server_context, files);
+    configure_client(client_context, files, true);
+    asio::io_context io;
+    auto sockets = make_socket_pair(io);
+    TLSStream peer(std::move(sockets.server), server_context);
+    configure_tls_server(peer);
+    auto config = test_tls::fast;
+    config.disconnect_timeout = 100ms;
+    std::weak_ptr<TLSChannel> retired;
+    std::chrono::steady_clock::time_point closing;
+    {
+        IoRunner runner(io);
+        auto client = std::make_shared<TLSChannel>(std::move(sockets.client), client_context, TLSChannelRole::C, config);
+        retired = client;
+        auto started = asio::co_spawn(io, client->start("localhost"), asio::use_future);
+        peer.handshake(asio::ssl::stream_base::server);
+        started.get();
+
+        closing = std::chrono::steady_clock::now();
+        client->disconnect();
+        client.reset();
+        // Read close_notify without replying. Only the channel's own timeout can finish shutdown.
+        std::array<char, 1> data{};
+        asio::error_code error;
+        peer.read_some(asio::buffer(data), error);
+        require(error == asio::error::eof, "Peer did not receive TLS close_notify");
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - closing;
+    require(elapsed >= config.disconnect_timeout && elapsed < 2s, "TLS shutdown ignored its configured timeout");
+    require(retired.expired(), "Channel survived executor drainage");
 }
 
 void test_send_encoding_failure_closes_channel(const DataFiles &files)
@@ -303,24 +323,19 @@ void test_send_encoding_failure_closes_channel(const DataFiles &files)
     asio::io_context io;
     auto sockets = make_socket_pair(io);
     auto client =
-        std::make_shared<TLSChannel>(std::move(sockets.client), client_context, TLSChannelRole::C, channel_config());
+        std::make_shared<TLSChannel>(std::move(sockets.client), client_context, TLSChannelRole::C, test_tls::fast);
     auto server =
-        std::make_shared<TLSChannel>(std::move(sockets.server), server_context, TLSChannelRole::S, channel_config());
+        std::make_shared<TLSChannel>(std::move(sockets.server), server_context, TLSChannelRole::S, test_tls::fast);
     auto client_start = asio::co_spawn(io, client->start("localhost"), asio::use_future);
     auto server_start = asio::co_spawn(io, server->start({}), asio::use_future);
     IoRunner runner(io);
     client_start.get();
     server_start.get();
 
-    auto client_closed = asio::co_spawn(io, client->async_wait_closed(), asio::use_future);
-    auto server_closed = asio::co_spawn(io, server->async_wait_closed(), asio::use_future);
+    auto client_closed = asio::co_spawn(io, test_tls::expect_closed(*client, 3s), asio::use_future);
+    auto server_closed = asio::co_spawn(io, test_tls::expect_closed(*server, 3s), asio::use_future);
     client->send(CtrlMessage{"invalid-command"});
-
-    require(client_closed.wait_for(3s) == std::future_status::ready,
-            "A control message encoding failure did not close the sending channel");
     client_closed.get();
-    require(server_closed.wait_for(3s) == std::future_status::ready,
-            "The peer did not observe closure after a control message encoding failure");
     server_closed.get();
 }
 } // namespace
@@ -338,6 +353,8 @@ int main()
         std::cout << "[PASS] server host-name mismatch rejected\n";
         test_disconnect_during_handshake(files);
         std::cout << "[PASS] disconnect during handshake\n";
+        test_shutdown_timeout(files);
+        std::cout << "[PASS] shutdown timeout and final channel release\n";
         test_send_encoding_failure_closes_channel(files);
         std::cout << "[PASS] send encoding failure closes channel\n";
         return 0;

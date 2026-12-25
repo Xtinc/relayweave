@@ -1,4 +1,4 @@
-#include "relay_node.h"
+#include "node_config.h"
 #include <limits>
 
 namespace

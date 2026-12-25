@@ -64,10 +64,12 @@ NodeLink::NodeLink(asio::any_io_executor executor, LinkSpec values)
 }
 
 LnkChannel::LnkChannel(FlowProtocol &protocol, asio::any_io_executor executor, std::string node_id,
-                       std::string tcp_address, std::uint16_t tcp_port, std::string udp_address, std::uint16_t udp_port)
+                       std::string tcp_address, std::uint16_t tcp_port, std::string udp_address, std::uint16_t udp_port,
+                       NodeJournal &journal)
     : protocol_(protocol), executor_(executor), node_id_(std::move(node_id)), acceptor_(executor),
-      udp_socket_(executor), tcp_address_(std::move(tcp_address)), udp_address_(std::move(udp_address)),
-      tcp_port_(tcp_port), udp_port_(udp_port), udp_writes_(executor, udp_send_queue_capacity)
+      journal_(journal), udp_socket_(executor), tcp_address_(std::move(tcp_address)),
+      udp_address_(std::move(udp_address)), tcp_port_(tcp_port), udp_port_(udp_port),
+      udp_writes_(executor, udp_send_queue_capacity)
 {
 }
 
@@ -321,7 +323,7 @@ asio::awaitable<void> LnkChannel::establish(std::shared_ptr<NodeLink> link)
         }
         auto endpoint = endpoints.begin()->endpoint();
         link->phase = LinkPhase::Connecting;
-        if (auto error = co_await connect_relay_endpoint(*link->socket, endpoint, link->deadline, PathMTU::maximum,
+        if (auto error = co_await connect_relay_endpoint(*link->socket, endpoint, link->deadline,
                                                          protocol_.events_.get_executor()))
         {
             throw asio::system_error(error);
@@ -382,6 +384,12 @@ asio::awaitable<void> LnkChannel::accept_loop()
     }
 }
 
+void LnkChannel::record_failure(asio::ip::address_v4 source, std::string_view reason)
+{
+    const auto result = blacklist_.record_failure(source, reason);
+    journal_.post_blacklist(blacklist_.listener(), source, result);
+}
+
 asio::awaitable<void> LnkChannel::accept(std::unique_ptr<tcp::socket> socket, asio::ip::address_v4 source)
 {
     std::shared_ptr<NodeLink> link;
@@ -415,7 +423,7 @@ asio::awaitable<void> LnkChannel::accept(std::unique_ptr<tcp::socket> socket, as
         {
             if (!protocol_.stopping_)
             {
-                blacklist_.record_failure(source, e.what());
+                record_failure(source, e.what());
             }
             co_return;
         }

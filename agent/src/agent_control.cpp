@@ -6,12 +6,10 @@
 
 static constexpr auto maintenance_interval = std::chrono::seconds(5);
 
-AgentControl::AgentControl(asio::any_io_executor control_executor, asio::any_io_executor transfer_executor,
-                           const AgentConfig &config, NodeConnection &connection, AgentRouting &routing,
-                           Forwarder &forwarder)
-    : control_executor_(std::move(control_executor)), transfer_executor_(std::move(transfer_executor)), config_(config),
-      routing_(routing), forwarder_(forwarder), connection_(connection), discovery_timer_(control_executor_),
-      discovery_done_(control_executor_)
+AgentControl::AgentControl(asio::any_io_executor control_executor, const AgentConfig &config,
+                           NodeConnection &connection, AgentRouting &routing, Forwarder &forwarder)
+    : control_executor_(std::move(control_executor)), config_(config), routing_(routing), forwarder_(forwarder),
+      connection_(connection), discovery_timer_(control_executor_)
 {
     for (const auto &forward : config_.forwards)
     {
@@ -26,23 +24,12 @@ void AgentControl::start()
     {
         return;
     }
-    discovery_active_ = true;
-    try
-    {
-        asio::co_spawn(control_executor_, discovery_loop(), [this](std::exception_ptr failure) {
-            if (failure && running_)
-            {
-                PROXY_ERROR_PRINT("Discovery stopped reason=%s", exception_description(failure).c_str());
-            }
-            discovery_active_ = false;
-            discovery_done_.notify_all();
-        });
-    }
-    catch (...)
-    {
-        discovery_active_ = false;
-        throw;
-    }
+    asio::co_spawn(control_executor_, discovery_loop(), [this](std::exception_ptr failure) {
+        if (failure && running_)
+        {
+            PROXY_ERROR_PRINT("Discovery stopped reason=%s", exception_description(failure).c_str());
+        }
+    });
 }
 
 void AgentControl::stop()
@@ -50,14 +37,6 @@ void AgentControl::stop()
     running_ = false;
     clear_registration();
     discovery_timer_.cancel();
-}
-
-asio::awaitable<void> AgentControl::close()
-{
-    if (discovery_active_ && !co_await discovery_done_.wait())
-    {
-        throw asio::system_error(asio::error::operation_aborted);
-    }
 }
 
 asio::awaitable<void> AgentControl::discovery_loop()
@@ -110,7 +89,7 @@ void AgentControl::poll_discovery()
     const auto now = AgentRouting::Clock::now();
     if (!routing_.request_pending(now))
     {
-        const auto request = allocate_request_id();
+        const auto request = allocate_request_id(next_request_id_);
         routing_.begin_request(request, now);
         connection_.send(CtrlMessage{CtrlCommand::TopologyQuery, njson{{"request_id", request}}});
     }
@@ -158,7 +137,7 @@ void AgentControl::send_registration(Clock::time_point now)
     for (const auto &[service, _] : registrations_)
         services.push_back(njson{{"service", service.service}, {"protocol", relay_protocol_name(service.protocol)}});
 
-    registration_request_ = allocate_request_id();
+    registration_request_ = allocate_request_id(next_request_id_);
     registration_due_ = now + maintenance_interval;
     connection_.send(CtrlMessage{CtrlCommand::ServiceRegister,
                                  njson{{"request_id", registration_request_}, {"services", std::move(services)}}});
@@ -249,7 +228,7 @@ void AgentControl::connection_ready()
 void AgentControl::connection_closed()
 {
     clear_registration();
-    asio::post(transfer_executor_, [&forwarder = forwarder_] { forwarder.control_disconnected(); });
+    asio::post(forwarder_.executor(), [&forwarder = forwarder_] { forwarder.control_disconnected(); });
     routing_.invalidate_snapshot();
     discovery_timer_.cancel();
     for (auto &[service, location] : service_locations_)
@@ -261,7 +240,7 @@ void AgentControl::connection_closed()
 void AgentControl::request_location(const ServiceKey &service, ServiceLocation &location)
 {
     location = {};
-    location.request = allocate_request_id();
+    location.request = allocate_request_id(next_request_id_);
     connection_.send(CtrlMessage{CtrlCommand::ServiceLookup,
                                  njson{{"request_id", location.request},
                                        {"service", service.service},
@@ -284,7 +263,7 @@ void AgentControl::locate_service(const njson &params)
                      relay_protocol_name(service.protocol).data(), node.c_str(),
                      desired->second.address.c_str());
     update_probe_targets();
-    asio::post(transfer_executor_,
+    asio::post(forwarder_.executor(),
                [&forwarder = forwarder_, service = std::move(service), node = std::move(node)]() mutable {
                    forwarder.set_service(std::move(service), std::move(node));
                });
@@ -308,7 +287,7 @@ void AgentControl::handle_control_message(CtrlMessage message)
             {
                 request_location(service, destination->second);
                 update_probe_targets();
-                asio::post(transfer_executor_, [&forwarder = forwarder_, service, reason] {
+                asio::post(forwarder_.executor(), [&forwarder = forwarder_, service, reason] {
                     forwarder.clear_service(service, reason);
                 });
             }
@@ -321,7 +300,7 @@ void AgentControl::handle_control_message(CtrlMessage message)
     case CtrlCommand::RelayClosed: {
         auto route = connection_.route();
         route.node = params.at("node_id").get<std::string>();
-        asio::post(transfer_executor_,
+        asio::post(forwarder_.executor(),
                    [&forwarder = forwarder_, route = std::move(route), message = std::move(message)]() mutable {
                        forwarder.relay_message(std::move(route), std::move(message));
                    });
@@ -346,7 +325,7 @@ void AgentControl::handle_control_message(CtrlMessage message)
                         request_location(service, location);
                     }
                 }
-                asio::post(transfer_executor_,
+                asio::post(forwarder_.executor(),
                            [&forwarder = forwarder_, nodes = std::move(nodes), epoch = routing_.epoch()] {
                                forwarder.retain_nodes(nodes, epoch);
                            });
@@ -371,16 +350,6 @@ void AgentControl::handle_control_message(CtrlMessage message)
         break;
     }
     PROXY_ERROR_PRINT("Server command rejected command=%s", message.command.c_str());
-}
-
-std::uint64_t AgentControl::allocate_request_id()
-{
-    const auto request_id = next_request_id_++;
-    if (next_request_id_ == 0)
-    {
-        next_request_id_ = 1;
-    }
-    return request_id;
 }
 
 asio::awaitable<RelaySelection> AgentControl::select_relay(ServiceKey service, std::string destination,

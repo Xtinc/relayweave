@@ -10,15 +10,16 @@
 #include <span>
 
 using namespace std::chrono_literals;
+static constexpr auto failure_ttl = 5s;
 
 std::span<const std::uint16_t> PathMTU::next(bool reachable, Clock::time_point now) noexcept
 {
-    static constexpr std::array<std::uint16_t, 7> sizes{maximum, 1400, 1300, fallback, 1100, 1024, minimum};
+    static constexpr std::array<std::uint16_t, 7> sizes{maximum, 1400, 1300, 1200, 1100, 1024, minimum};
     constexpr unsigned refresh_interval = 60;
-    if (!reachable || pending() || now < retry_)
+    const bool cold = !cached(now);
+    if (!reachable || pending() || (!cold && !mtu_))
         return {};
 
-    const bool cold = !measured(now);
     if (cold || transmitted_ >= refresh_interval)
     {
         transmitted_ %= refresh_interval;
@@ -27,6 +28,7 @@ std::span<const std::uint16_t> PathMTU::next(bool reachable, Clock::time_point n
     }
     if (cold)
     {
+        mtu_ = 0;
         outstanding_ = sizes.size();
         return sizes;
     }
@@ -45,23 +47,32 @@ std::span<const std::uint16_t> PathMTU::next(bool reachable, Clock::time_point n
     return {&candidate_, 1};
 }
 
-void PathMTU::record(std::uint16_t size, bool passed, std::uint16_t hint, Clock::time_point now) noexcept
+bool PathMTU::record(std::uint16_t size, bool passed, std::uint16_t hint, Clock::time_point now) noexcept
 {
     --outstanding_;
+    if (lower_ == maximum) // Smaller replies after a confirmed maximum cannot change the result.
+        return false;
     if (passed)
     {
         // A reply is stronger evidence than silence, even if the batch arrives out of order.
-        mtu_ = lower_ = std::max(lower_, size);
-        expires_ = now + 120s;
+        lower_ = std::max(lower_, size);
     }
     else if (size > lower_)
     {
         upper_ = std::min<std::uint16_t>(upper_, size - 1);
         if (hint >= minimum && hint >= lower_ && hint <= upper_)
             upper_ = hint_ = hint;
-        if (!pending() && !measured(now))
-            retry_ = now + 5s;
     }
+    // Publish the largest reply only once the batch has settled or reached the maximum.
+    if (pending() && lower_ != maximum)
+        return false;
+    // A failed refresh must not extend the lifetime of an older measurement.
+    if (passed || !mtu_)
+    {
+        mtu_ = lower_;
+        expires_ = now + (mtu_ ? 120s : failure_ttl);
+    }
+    return true;
 }
 
 namespace
@@ -69,14 +80,15 @@ namespace
 using Clock = ICMP::Clock;
 using asio::ip::icmp;
 using asio::ip::address_v4;
-constexpr auto cold_lookup_budget = 500ms;
+constexpr auto cold_echo_timeout = 250ms;
 
 // Quality sampling and connection setup share this entry on the probe executor.
 struct Peer
 {
     PathMTU mtu;
     unsigned sampling = 0;
-    Clock::time_point retry{};
+    // An ordinary Echo failure delays new lookups, but a successful RTT sample can still start a batch.
+    Clock::time_point echo_retry{};
     std::list<asio::steady_timer> waiters;
 
     void wake()
@@ -349,19 +361,19 @@ struct ICMP::Probes : asio::execution_context::service
         if (peer && size == 40)
         {
             --peer->sampling;
-            if (df)
-                for (const auto candidate : peer->mtu.next(passed, now))
-                    send(probe.destination, peer, candidate, 800ms);
-            if (!peer->sampling && !peer->mtu.pending())
+            const bool reachable = passed && df;
+            const auto sizes = peer->mtu.next(reachable, now);
+            for (const auto candidate : sizes)
+                send(probe.destination, peer, candidate, 800ms);
+            if (sizes.empty() && !peer->sampling && !peer->mtu.pending())
+            {
+                if (!reachable && (!probe.sampler || !probe.sampler->stopping_))
+                    peer->echo_retry = now + failure_ttl;
                 peer->wake();
+            }
         }
-        else if (peer)
-        {
-            const bool first = !peer->mtu.measured(now);
-            peer->mtu.record(size, passed, hint, now);
-            if (!peer->mtu.pending() || (passed && (first || size == PathMTU::maximum)))
-                peer->wake();
-        }
+        else if (peer && peer->mtu.record(size, passed, hint, now))
+            peer->wake();
         idle();
     }
 
@@ -397,69 +409,55 @@ struct ICMP::Probes : asio::execution_context::service
         return peer;
     }
 
-    struct Estimate
-    {
-        std::uint16_t mtu = PathMTU::fallback;
-        std::shared_ptr<Peer> pending;
-    };
-
-    // Both callers use the same immediate answer. Only a bounded lookup waits for pending work.
-    Estimate ensure(asio::any_io_executor executor, address_v4 address, Clock::time_point now)
+    // Return a cached or in-flight lookup. No peer means the caller should use the fallback.
+    std::shared_ptr<Peer> ensure(asio::any_io_executor executor, address_v4 address, Clock::time_point now)
     {
         auto peer = lookup(address);
-        if (!peer)
+        if (!peer || peer->mtu.cached(now) || peer->mtu.pending())
+            return peer;
+        if (now < peer->echo_retry)
             return {};
-        if (const auto mtu = peer->mtu.measured(now))
-            return {mtu, {}};
-        if (peer->sampling || peer->mtu.pending())
-            return {.pending = std::move(peer)};
-        if (now < peer->retry)
-            return {};
-        peer->retry = now + 5s;
+        if (peer->sampling)
+            return peer;
+
         try
         {
             open(executor);
         }
         catch (const asio::system_error &)
         {
+            peer->echo_retry = now + failure_ttl;
             return {}; // Raw ICMP is optional for relay connections.
         }
-        // Reserve the second round trip for size probes after the first echo.
-        ping(address, peer, cold_lookup_budget / 2);
-        return {.pending = peer->sampling ? std::move(peer) : nullptr};
+        ping(address, peer, cold_echo_timeout);
+        return peer->sampling ? peer : nullptr;
     }
 };
 
+static std::uint16_t mtu_or_fallback(const std::shared_ptr<Peer> &peer)
+{
+    const auto mtu = peer ? peer->mtu.measured(Clock::now()) : 0;
+    return mtu ? mtu : PathMTU::fallback;
+}
+
 std::uint16_t ICMP::estimate_now(asio::any_io_executor executor, address_v4 address)
 {
-    return asio::use_service<Probes>(executor.context()).ensure(executor, address, Clock::now()).mtu;
+    return mtu_or_fallback(asio::use_service<Probes>(executor.context()).ensure(executor, address, Clock::now()));
 }
 
 asio::awaitable<std::uint16_t> ICMP::estimate(address_v4 address, Clock::time_point deadline)
 {
     auto executor = co_await asio::this_coro::executor;
     const auto now = Clock::now();
-    auto [initial, peer] = asio::use_service<Probes>(executor.context()).ensure(executor, address, now);
-    if (!peer)
-        co_return initial;
-
-    // Allow two round trips. A short caller budget never cancels another waiter.
-    const auto until = std::min(now + cold_lookup_budget, now + (deadline - now) / 3);
-    if (now < until)
+    auto peer = asio::use_service<Probes>(executor.context()).ensure(executor, address, now);
+    if (peer && !peer->mtu.cached(now))
     {
-        const auto timer = peer->waiters.emplace(peer->waiters.end(), executor, until);
+        // Each caller has its own deadline. Timing out never cancels the shared probes.
+        const auto timer = peer->waiters.emplace(peer->waiters.end(), executor, deadline);
         ScopeGuard remove([&] { peer->waiters.erase(timer); });
         co_await timer->async_wait(use_nothrow_awaitable);
-        const auto mtu = peer->mtu.measured(Clock::now());
-        if (mtu && mtu < PathMTU::maximum && peer->mtu.pending() && Clock::now() < until)
-        {
-            // Allow reordered replies from the same batch, without waiting for losses.
-            timer->expires_at(std::min(until, Clock::now() + 10ms));
-            co_await timer->async_wait(use_nothrow_awaitable);
-        }
     }
-    const auto mtu = peer->mtu.measured(Clock::now());
-    co_return mtu ? mtu : initial;
+    co_return mtu_or_fallback(peer);
 }
 
 ICMP::ICMP(asio::io_context &io_context, Duration interval, Duration timeout)
@@ -585,13 +583,19 @@ ICMP::History ICMP::history() const
     return result;
 }
 
+void ICMP::stop()
+{
+    if (stopping_)
+        return;
+    stopping_ = true;
+    if (running_)
+        tick_.cancel();
+}
+
 asio::awaitable<void> ICMP::close()
 {
     co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
-    stopping_ = true;
+    stop();
     if (running_)
-    {
-        tick_.cancel();
         co_await finished_.wait();
-    }
 }

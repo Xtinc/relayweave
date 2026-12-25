@@ -1,6 +1,7 @@
 #include "nodelink_mgr.h"
 #include "icmp.h"
 #include "node_common.h"
+#include "random_id.h"
 #include <algorithm>
 #include <iterator>
 #include <limits>
@@ -93,40 +94,28 @@ njson NodeLinkMgr::FlowParams::to_params() const
     return p;
 }
 
-NodeLinkMgr::NodeLinkMgr(asio::any_io_executor control, asio::any_io_executor data, ClusterConfig config,
-                         std::string tcp_address, std::string udp_address, ClusterMgr &cluster, Topology &topology)
-    : control_(control), config_(std::move(config)), cluster_(cluster), topology_(topology),
-      protocol_(std::make_shared<FlowProtocol>(data, control, config_.node_id, std::move(tcp_address), config_.tcp_port,
-                                               std::move(udp_address), config_.udp_port)),
-      events_done_(control)
+NodeLinkMgr::NodeLinkMgr(asio::any_io_executor control, asio::any_io_executor data, const NodeConfig &config,
+                         ClusterMgr &cluster, Topology &topology, NodeJournal &journal)
+    : control_(control), config_(config.cluster), cluster_(cluster), topology_(topology),
+      protocol_(data, control, config_.node_id, config.tcp.address, config_.tcp_port, config.datagram.address,
+                config_.udp_port, journal)
 {
-    events_done_.expires_at(Clock::time_point::max());
 }
 
 void NodeLinkMgr::start()
 {
-    protocol_->links().start();
+    protocol_.links().start();
 }
 
 void NodeLinkMgr::activate()
 {
     running_ = true;
-    protocol_->activate();
-    asio::post(control_, [this] {
-        if (!running_)
+    protocol_.activate();
+    asio::co_spawn(control_, receive_events(), [](std::exception_ptr error) {
+        if (error)
         {
-            return;
+            PROXY_ERROR_PRINT("Node data notifications: %s", exception_description(error).c_str());
         }
-        events_running_ = true;
-        asio::co_spawn(control_, receive_events(), [this](std::exception_ptr error) {
-            if (error)
-            {
-                stop_ok_ = false;
-                PROXY_ERROR_PRINT("Node data notifications: %s", exception_description(error).c_str());
-            }
-            events_running_ = false;
-            events_done_.cancel();
-        });
     });
 }
 
@@ -155,10 +144,10 @@ asio::awaitable<void> NodeLinkMgr::receive_events()
     {
         for (;;)
         {
-            auto event = co_await protocol_->receive_event();
+            auto event = co_await protocol_.receive_event();
             if (!running_)
             {
-                continue;
+                co_return;
             }
             switch (event.command)
             {
@@ -237,10 +226,12 @@ asio::awaitable<void> NodeLinkMgr::receive_events()
         PROXY_ERROR_PRINT("Node data notifications failed reason=%s", reason.c_str());
         control_failed(reason);
     }
-    co_await shutdown();
+    co_await stop();
 }
-asio::awaitable<void> NodeLinkMgr::shutdown()
+
+asio::awaitable<bool> NodeLinkMgr::stop()
 {
+    co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
     running_ = false;
     fail_waiters("node stopping");
     abort_paths("stop", "node stopping");
@@ -250,19 +241,8 @@ asio::awaitable<void> NodeLinkMgr::shutdown()
     }
     local_flows_.clear();
     local_links_.clear();
-    const bool data_ok = co_await asio::co_spawn(protocol_->executor(), protocol_->stop(), asio::use_awaitable);
-    stop_ok_ = data_ok && stop_ok_;
-}
-
-asio::awaitable<bool> NodeLinkMgr::stop()
-{
-    co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
-    co_await shutdown();
-    while (events_running_)
-    {
-        co_await events_done_.async_wait(use_nothrow_awaitable);
-    }
-    co_return stop_ok_;
+    // Closing the protocol event channel wakes receive_events() on control_io.
+    co_return co_await asio::co_spawn(protocol_.executor(), protocol_.stop(), asio::use_awaitable);
 }
 
 NodeLinkMgr::SharedLink::SharedLink(asio::any_io_executor executor, LinkParams values)
@@ -481,8 +461,8 @@ void NodeLinkMgr::handle_link_command(CtrlCommand type, const njson &p, std::uin
         local_links_.emplace(id, LinkParams{id, epoch, std::string(topology_.master_id()), std::move(left),
                                             std::move(right), transport, std::move(token), config_.tcp_port,
                                             config_.udp_port, left_member, right_member});
-        asio::post(protocol_->executor(),
-                   [data = protocol_, spec = std::move(spec)]() mutable { data->links().prepare(std::move(spec)); });
+        asio::post(protocol_.executor(),
+                   [&data = protocol_, spec = std::move(spec)]() mutable { data.links().prepare(std::move(spec)); });
     }
     else
     {
@@ -503,11 +483,11 @@ void NodeLinkMgr::handle_link_command(CtrlCommand type, const njson &p, std::uin
         }
         if (type == CtrlCommand::LinkConnect)
         {
-            asio::post(protocol_->executor(), [data = protocol_, id] { data->links().connect(id); });
+            asio::post(protocol_.executor(), [&data = protocol_, id] { data.links().connect(id); });
         }
         else
         {
-            asio::post(protocol_->executor(), [data = protocol_, id] { data->links().close(id); });
+            asio::post(protocol_.executor(), [&data = protocol_, id] { data.links().close(id); });
         }
     }
 }
@@ -593,7 +573,7 @@ void NodeLinkMgr::members_changed()
             continue;
         }
         auto id = it->first;
-        asio::post(protocol_->executor(), [data = protocol_, id] { data->links().close(id); });
+        asio::post(protocol_.executor(), [&data = protocol_, id] { data.links().close(id); });
         it = local_links_.erase(it);
     }
     for (auto it = paths_.begin(); it != paths_.end();)
@@ -622,8 +602,8 @@ void NodeLinkMgr::members_changed()
         }
         const auto id = it->first;
         notify_flow_closed(id, "flow path membership changed");
-        asio::post(protocol_->executor(),
-                   [data = protocol_, id] { data->close_flow(id, "flow path membership changed"); });
+        asio::post(protocol_.executor(),
+                   [&data = protocol_, id] { data.close_flow(id, "flow path membership changed"); });
         it = local_flows_.erase(it);
     }
 }
@@ -1085,10 +1065,10 @@ void NodeLinkMgr::handle_flow_command(CtrlCommand type, const njson &p, std::uin
             };
             local->second.limits = {outgoing(spec.next), outgoing(spec.previous)};
         }
-        asio::post(protocol_->executor(), [data = protocol_, spec = std::move(spec)]() mutable {
+        asio::post(protocol_.executor(), [&data = protocol_, spec = std::move(spec)]() mutable {
             try
             {
-                data->prepare_flow(std::move(spec));
+                data.prepare_flow(std::move(spec));
             }
             catch (const std::exception &e)
             {
@@ -1120,13 +1100,13 @@ void NodeLinkMgr::handle_flow_command(CtrlCommand type, const njson &p, std::uin
         }
         if (type == CtrlCommand::FlowCommit)
         {
-            asio::post(protocol_->executor(), [data = protocol_, id] { data->commit_flow(id); });
+            asio::post(protocol_.executor(), [&data = protocol_, id] { data.commit_flow(id); });
             return;
         }
         auto reason = p.value("reason", "");
         local.phase = LocalFlow::Phase::Closing;
-        asio::post(protocol_->executor(), [data = protocol_, id, reason = std::move(reason)]() mutable {
-            data->close_flow(id, std::move(reason));
+        asio::post(protocol_.executor(), [&data = protocol_, id, reason = std::move(reason)]() mutable {
+            data.close_flow(id, std::move(reason));
         });
     }
 }
@@ -1266,8 +1246,8 @@ void NodeLinkMgr::control_failed(std::string reason)
     }
     fail_waiters(reason);
     local_flows_.clear();
-    asio::post(protocol_->executor(),
-               [data = protocol_, reason = std::move(reason)] { data->invalidate_flows(reason); });
+    asio::post(protocol_.executor(),
+               [&data = protocol_, reason = std::move(reason)] { data.invalidate_flows(reason); });
 }
 
 void NodeLinkMgr::handle_flow_request(CtrlCommand command, CtrlMessage message)

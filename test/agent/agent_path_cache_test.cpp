@@ -1,4 +1,5 @@
 #include "node_address_fixture.h"
+#include "tls_test_config.h"
 #include "platform.h"
 #include "test_data.h"
 #include "relay_agent.h"
@@ -102,16 +103,15 @@ class LogCapture
 class IoRunner
 {
   public:
-    explicit IoRunner(asio::io_context &io) : io_(io), work_(asio::make_work_guard(io)), thread_([&io] { io.run(); })
+    explicit IoRunner(asio::io_context &io) : work_(asio::make_work_guard(io)), thread_([&io] { io.run(); })
     {
     }
     ~IoRunner()
     {
-        io_.stop();
+        work_.reset();
     }
 
   private:
-    asio::io_context &io_;
     asio::executor_work_guard<asio::io_context::executor_type> work_;
     std::jthread thread_;
 };
@@ -207,7 +207,7 @@ class ControlPeer
   private:
     asio::awaitable<void> session(tcp::socket socket)
     {
-        auto current = std::make_shared<TLSChannel>(std::move(socket), context_, TLSChannelRole::S);
+        auto current = std::make_shared<TLSChannel>(std::move(socket), context_, TLSChannelRole::S, test_tls::defaults);
         try
         {
             co_await current->start({});
@@ -264,7 +264,7 @@ class ControlPeer
         {
             // Expected on deliberate disconnect and Agent shutdown.
         }
-        co_await current->async_disconnect();
+        current->disconnect();
     }
 
     asio::ssl::context &context_;
@@ -292,8 +292,7 @@ asio::awaitable<void> open_batch(const std::array<std::uint16_t, 2> &ports, std:
     }
 }
 
-asio::awaitable<void> verify_cache(ControlPeer &peer, std::shared_ptr<RelayAgent> agent,
-                                   std::array<std::uint16_t, 2> ports, const LogCapture &logs)
+asio::awaitable<void> verify_cache(ControlPeer &peer, std::array<std::uint16_t, 2> ports, const LogCapture &logs)
 {
     co_await wait_for([&] { return peer.lookups == 2 && peer.topology_request != 0; }, "Service discovery timed out");
     co_await peer.barrier(logs);
@@ -366,7 +365,7 @@ asio::awaitable<void> verify_cache(ControlPeer &peer, std::shared_ptr<RelayAgent
     logs.expect_calculations(3);
 
     const auto identifications = peer.identifications;
-    co_await peer.channel->async_disconnect();
+    peer.channel->disconnect();
     co_await pause(50ms);
     co_await open_batch(ports, 2);
     logs.expect_calculations(3);
@@ -410,21 +409,23 @@ int main()
         config.services = {{"first", "127.0.0.1", 1, RelayProtocol::Tcp}};
         config.forwards = {{"first", "127.0.0.1", ports[0], RelayProtocol::Tcp},
                            {"second", "127.0.0.1", ports[1], RelayProtocol::Tls}};
-        auto agent = std::make_shared<RelayAgent>(control_io, transfer_io, client_context, std::move(config));
+        RelayAgent agent(control_io, transfer_io, client_context, std::move(config));
         {
             LogCapture logs;
             initialize_logger_config(njson{{"log", {{"debug_enable", true}}}});
-            agent->start();
+            agent.start();
             asio::co_spawn(control_io, peer.run(), asio::detached);
-            auto result = asio::co_spawn(control_io, verify_cache(peer, agent, ports, logs), asio::use_future);
+            auto result = asio::co_spawn(control_io, verify_cache(peer, ports, logs), asio::use_future);
             IoRunner control_runner(control_io), transfer_runner(transfer_io);
             try
             {
                 result.get();
-                agent->stop();
+                agent.stop();
             }
             catch (...)
             {
+                transfer_io.stop();
+                control_io.stop();
                 std::cerr << logs.read();
                 throw;
             }

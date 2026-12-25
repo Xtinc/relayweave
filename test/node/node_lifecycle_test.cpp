@@ -1,8 +1,24 @@
 #include "node_test_config.h"
+#include "member_access.h"
 #include <thread>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+
+static_assert(!std::is_copy_constructible_v<RelayNode>);
+static_assert(!std::is_copy_assignable_v<RelayNode>);
+static_assert(!std::is_move_constructible_v<RelayNode>);
+static_assert(!std::is_move_assignable_v<RelayNode>);
+
+TEST_MEMBER(RelayNode, config_)
+static_assert(std::is_same_v<decltype(test_access::RelayNode_config_(std::declval<RelayNode &>())), const NodeConfig &>);
+
+TEST_MEMBER(RelayNode, journal_)
+TEST_MEMBER(RelayNode, registry_)
+TEST_MEMBER(RegistryMgr, sessions_)
+TEST_MEMBER(RelayNode, tcp_pipeline_)
+TEST_MEMBER(StreamPipeline, unbound_)
 
 namespace
 {
@@ -38,8 +54,7 @@ void verify_server_start_lifecycle(asio::ssl::context &server_context)
         bool failed = false;
         try
         {
-            [[maybe_unused]] auto server =
-                std::make_shared<RelayNode>(control_io, transfer_io, transfer_io, cluster_data.io, server_context, std::move(config));
+            [[maybe_unused]] RelayNode server(control_io, transfer_io, transfer_io, cluster_data.io, server_context, std::move(config));
         }
         catch (const std::invalid_argument &)
         {
@@ -62,13 +77,13 @@ void verify_server_start_lifecycle(asio::ssl::context &server_context)
         config.tcp.port = unused_port(transfer_tcp_io);
         config.datagram.address = "127.0.0.1";
         config.datagram.port = config.tcp.port;
-        auto server = std::make_shared<RelayNode>(control_io, transfer_tcp_io, transfer_udp_io, cluster_data.io, server_context,
-                                                  std::move(config));
+        RelayNode server(control_io, transfer_tcp_io, transfer_udp_io, cluster_data.io, server_context,
+                         std::move(config));
 
         bool failed = false;
         try
         {
-            server->start();
+            server.start();
         }
         catch (const std::exception &)
         {
@@ -97,33 +112,51 @@ void verify_server_start_lifecycle(asio::ssl::context &server_context)
         config.tcp.port = transfer_port;
         config.datagram.address = "127.0.0.1";
         config.datagram.port = transfer_port;
-        auto server = std::make_shared<RelayNode>(control_io, transfer_tcp_io, transfer_udp_io, cluster_data.io, server_context,
-                                                  std::move(config));
-        std::weak_ptr<RelayNode> weak_server = server;
-        server->start();
+        RelayNode server(control_io, transfer_tcp_io, transfer_udp_io, cluster_data.io, server_context,
+                         std::move(config));
+        server.start();
 
+        // Leave the control handshake incomplete and one greeted data socket unclaimed.
+        asio::io_context client(1);
+        tcp::socket handshaking(client);
+        handshaking.connect({asio::ip::address_v4::loopback(), control_port});
+        const auto &sessions = test_access::RegistryMgr_sessions_(test_access::RelayNode_registry_(server));
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (sessions.empty() && control_io.run_one_until(deadline) != 0)
+        {
+        }
+        std::weak_ptr<ControlSession> session;
+        if (!sessions.empty())
+            session = sessions.begin()->second;
+        const bool accepted = !session.expired();
+        tcp::socket pending(client);
+        pending.connect({asio::ip::address_v4::loopback(), transfer_port});
+        auto control_work = asio::make_work_guard(control_io);
         std::thread control_thread([&control_io]() { control_io.run(); });
         std::thread transfer_tcp_thread([&transfer_tcp_io]() { transfer_tcp_io.run(); });
         std::thread transfer_udp_thread([&transfer_udp_io]() { transfer_udp_io.run(); });
-        server.reset();
-        auto running_server = weak_server.lock();
-        const bool retained_by_accept_loops = static_cast<bool>(running_server);
-        if (running_server)
-        {
-            running_server->stop();
-        }
-        else
-        {
-            control_io.stop();
-            transfer_tcp_io.stop();
-            transfer_udp_io.stop();
-        }
-        running_server.reset();
-        control_thread.join();
+        RelayAttach::ConnectionId greeting;
+        asio::error_code greeting_error;
+        asio::read(pending, asio::buffer(greeting), greeting_error);
+        const bool stopped = server.stop();
+        // Model a final data handler posting to control_io while the workers drain.
+        auto &journal = test_access::RelayNode_journal_(server);
+        asio::post(cluster_data.io, [&journal] {
+            journal.post_blacklist("nodelink-tcp", asio::ip::make_address_v4("192.0.2.1"),
+                                   PeerBlacklist::Result::Banned);
+        });
         transfer_tcp_thread.join();
         transfer_udp_thread.join();
-        require(retained_by_accept_loops, "Accept loops did not retain the running server");
-        require(weak_server.expired(), "Stopped server was retained after accept loops completed");
+        cluster_data.join();
+        control_work.reset();
+        control_thread.join();
+        require(stopped, "Node shutdown failed");
+        require(accepted && session.expired(), "Control worker did not release a handshaking session");
+        require(!greeting_error, "Unclaimed connection did not receive its greeting");
+        const auto &pipeline = test_access::RelayNode_tcp_pipeline_(server);
+        require(test_access::StreamPipeline_unbound_(pipeline).empty(), "TCP worker left an unclaimed connection");
+        const auto report = journal.report(njson::object(), "node");
+        require(report.at("entries").back().at("code") == "blacklist.ban", "Shutdown lost the last data event");
     }
 }
 

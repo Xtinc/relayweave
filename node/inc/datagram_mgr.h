@@ -7,11 +7,11 @@
 /**
  * @brief Own the shared Agent UDP listener, source bindings, and relay resources.
  * @details Pair operations require transfer_udp_io; RelayNode calls start() during serialized startup.
- * Local pairs forward through the shared receive loop; remote pairs bridge a FlowDatagram.
+ * The owner outlives the receive loop. Local pairs forward through the shared socket; remote pairs bridge a FlowDatagram.
  * Controllers drain pair tasks before close. Closing erases bindings before waking waiters;
  * invalid, oversized, rate-limited, or congested datagrams are dropped as whole packets.
  */
-class DatagramMgr : public RelayTransport, public std::enable_shared_from_this<DatagramMgr>
+class DatagramMgr : public RelayTransport
 {
     using udp = asio::ip::udp;
 
@@ -38,13 +38,10 @@ class DatagramMgr : public RelayTransport, public std::enable_shared_from_this<D
     /**
      * @brief Configure the listener, shared relay ID allocator, capacity, and service traffic limits.
      * @param executor Single-threaded transfer_udp_io executor owning socket, bindings, and pair state.
-     * @param id_allocator Node-wide allocator shared by TCP, TLS, and UDP relay resources.
-     * @param listen_endpoint Local endpoint of the shared Agent UDP socket.
-     * @param capacity Combined limit for local pairs and remote endpoints managed by this listener.
-     * @param config Per-direction service byte rates and burst sizes; excess datagrams are dropped.
+     * @param id_allocator Borrowed Node-wide allocator for TCP, TLS, and UDP relay resources.
+     * @param config Node-owned datagram settings borrowed until all data tasks drain.
      */
-    DatagramMgr(asio::any_io_executor executor, std::shared_ptr<RelayIdAllocator> id_allocator,
-                udp::endpoint listen_endpoint, std::size_t capacity, TrafficLimitConfig config);
+    DatagramMgr(asio::any_io_executor executor, RelayIdAllocator &id_allocator, const DatagramNodeConfig &config);
 
     /** @brief Open the listener and launch its receive or accept task exactly once during bootstrap. */
     void start();
@@ -79,15 +76,13 @@ class DatagramMgr : public RelayTransport, public std::enable_shared_from_this<D
     std::uint64_t allocate_session_id() const;
 
     asio::any_io_executor executor_;
-    std::shared_ptr<RelayIdAllocator> id_allocator_;
-    udp::endpoint listen_endpoint_;
+    RelayIdAllocator &id_allocator_;
+    const DatagramNodeConfig &config_;
+    const udp::endpoint listen_endpoint_;
     udp::socket socket_;
-    std::size_t capacity_;
-    TrafficLimitConfig config_;
     std::unordered_map<std::uint64_t, Binding> bindings_;
     std::unordered_map<std::uint64_t, std::shared_ptr<LocalPair>> local_pairs_;
     std::unordered_map<std::uint64_t, std::shared_ptr<RemotePair>> remote_pairs_;
-    bool started_ = false;
     bool stopped_ = false;
 };
 

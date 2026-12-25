@@ -120,10 +120,10 @@ static void validate_server_status(const njson &params, std::string_view locatio
 }
 
 NodeControl::NodeControl(RegistryMgr &registry, ClusterMgr &cluster, Topology &topology,
-                         const NodeMetrics &metrics, const NodeSessionList &relays, std::string node_id,
-                         const NodeAddress &network_ports, NodeJournal &journal)
+                         const NodeMetrics &metrics, const NodeSessionList &relays, const ClusterConfig &config,
+                         NodeJournal &journal)
     : registry_(registry), cluster_(cluster), topology_(topology), metrics_(metrics), relay_sessions_(relays),
-      node_id_(std::move(node_id)), network_ports_(network_ports), journal_(journal)
+      config_(config), journal_(journal)
 {
 }
 
@@ -136,8 +136,8 @@ bool NodeControl::handle_client(SessionId id, const ControlSessionPtr &session, 
         register_services(id, session, params);
         break;
     case CtrlCommand::ServerIdentify: {
-        auto reply = network_ports_.to_params();
-        reply["node_id"] = node_id_;
+        auto reply = config_.network_ports.to_params();
+        reply["node_id"] = config_.node_id;
         session->send(CtrlMessage{CtrlCommand::ServerIdentified, std::move(reply)});
         break;
     }
@@ -213,7 +213,7 @@ void NodeControl::attach_cluster_reply_route(CtrlMessage &reply, const njson &qu
 ControlSessionPtr NodeControl::prepare_client_reply(CtrlMessage &reply, std::string_view location)
 {
     auto &params = *reply.params;
-    if (config::required_string(params, "requester_node", location) != node_id_)
+    if (config::required_string(params, "requester_node", location) != config_.node_id)
     {
         return {};
     }
@@ -405,19 +405,19 @@ std::optional<CtrlMessage> NodeControl::service_location(const njson &params)
     {
         return std::nullopt;
     }
-    auto reply = network_ports_.to_params();
+    auto reply = config_.network_ports.to_params();
     reply["request_id"] = request_id;
     reply["service"] = service;
     reply["protocol"] = relay_protocol_name(protocol);
-    reply["node_id"] = node_id_;
+    reply["node_id"] = config_.node_id;
     return CtrlMessage{CtrlCommand::ServiceLocated, std::move(reply)};
 }
 
 CtrlMessage NodeControl::server_status_message(std::uint64_t request_id, const njson &query)
 {
-    njson params{{"request_id", request_id}, {"node_id", node_id_}, {"uptime_ms", metrics_.uptime().count()}};
+    njson params{{"request_id", request_id}, {"node_id", config_.node_id}, {"uptime_ms", metrics_.uptime().count()}};
     if (const auto it = query.find("journal_after"); it != query.end())
-        params["journal"] = journal_.report(*it, node_id_);
+        params["journal"] = journal_.report(*it, config_.node_id);
     params["services"] = registry_.traffic_report();
     params["relays"] = njson::array();
     for (const auto &relay : relay_sessions_)
@@ -462,19 +462,13 @@ NodeMetrics::NodeMetrics(asio::any_io_executor control, asio::any_io_executor tc
 {
 }
 
-void NodeMetrics::start(FlowProtocol &protocol, std::chrono::steady_clock::time_point started_at)
+void NodeMetrics::start(FlowProtocol &protocol)
 {
-    protocol_ = &protocol;
-    started_at_ = started_at;
-    bandwidth_at_ = started_at;
-}
-
-void NodeMetrics::activate()
-{
+    started_at_ = bandwidth_at_ = std::chrono::steady_clock::now();
     running_.store(true);
-    schedule_queue_probe(control_probe_timer_, control_queue_delay_us_);
-    schedule_queue_probe(transfer_tcp_probe_timer_, transfer_tcp_queue_delay_us_);
-    schedule_queue_probe(transfer_udp_probe_timer_, transfer_udp_queue_delay_us_);
+    schedule_queue_probe(control_probe_timer_, control_queue_delay_us_, protocol);
+    schedule_queue_probe(transfer_tcp_probe_timer_, transfer_tcp_queue_delay_us_, protocol);
+    schedule_queue_probe(transfer_udp_probe_timer_, transfer_udp_queue_delay_us_, protocol);
 }
 
 void NodeMetrics::stop_control()
@@ -511,15 +505,15 @@ std::chrono::milliseconds NodeMetrics::uptime() const noexcept
                                                            std::chrono::steady_clock::now() - started_at_));
 }
 
-void NodeMetrics::schedule_queue_probe(asio::steady_timer &timer, std::atomic<std::uint32_t> &queue_delay_us)
+void NodeMetrics::schedule_queue_probe(asio::steady_timer &timer, atomic_u32 &queue_delay_us, FlowProtocol &protocol)
 {
     static constexpr auto interval = std::chrono::seconds(1);
     static constexpr auto invalid = std::numeric_limits<std::uint32_t>::max();
 
     timer.expires_after(interval);
     const auto deadline = timer.expiry();
-    timer.async_wait([self = shared_from_this(), &timer, &queue_delay_us, deadline](const asio::error_code &error) {
-        if (error || !self->running_.load())
+    timer.async_wait([this, &timer, &queue_delay_us, &protocol, deadline](const asio::error_code &error) {
+        if (error || !running_.load())
         {
             return;
         }
@@ -529,17 +523,17 @@ void NodeMetrics::schedule_queue_probe(asio::steady_timer &timer, std::atomic<st
         const auto max_valid = static_cast<std::chrono::microseconds::rep>(invalid - 1);
         const auto delay = microseconds < 0 ? invalid : static_cast<std::uint32_t>(std::min(microseconds, max_valid));
         queue_delay_us.store(delay, std::memory_order_relaxed);
-        if (&timer == &self->control_probe_timer_)
+        if (&timer == &control_probe_timer_)
         {
-            const auto service_rate = self->registry_.sample_traffic(now);
-            if (now - self->bandwidth_at_ >= std::chrono::seconds(5))
+            const auto service_rate = registry_.sample_traffic(now);
+            if (now - bandwidth_at_ >= std::chrono::seconds(5))
             {
-                const double seconds = std::chrono::duration<double>(now - self->bandwidth_at_).count();
-                const double used = service_rate + self->protocol_->take_forwarded_bytes() / seconds;
-                self->available_ = std::clamp(1.0 - used * 8.0 / (self->bandwidth_mbps_ * 1e6), 0.0, 1.0);
-                self->bandwidth_at_ = now;
+                const double seconds = std::chrono::duration<double>(now - bandwidth_at_).count();
+                const double used = service_rate + protocol.take_forwarded_bytes() / seconds;
+                available_ = std::clamp(1.0 - used * 8.0 / (bandwidth_mbps_ * 1e6), 0.0, 1.0);
+                bandwidth_at_ = now;
             }
         }
-        self->schedule_queue_probe(timer, queue_delay_us);
+        schedule_queue_probe(timer, queue_delay_us, protocol);
     });
 }

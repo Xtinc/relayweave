@@ -18,11 +18,16 @@ struct TestClusterDataIO
     asio::io_context io{1};
     asio::executor_work_guard<asio::io_context::executor_type> work{io.get_executor()};
     std::thread thread{[this] { io.run(); }};
-    ~TestClusterDataIO()
+    void join()
     {
         work.reset();
+        if (thread.joinable())
+            thread.join();
+    }
+    ~TestClusterDataIO()
+    {
         io.stop();
-        thread.join();
+        join();
     }
 };
 

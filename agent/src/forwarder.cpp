@@ -1,4 +1,5 @@
 #include "forwarder.h"
+#include "relay_agent.h"
 #include "agent_session.h"
 #include "tls_channel.h"
 #include <algorithm>
@@ -9,36 +10,28 @@ using tcp = asio::ip::tcp;
 using udp = asio::ip::udp;
 using Clock = std::chrono::steady_clock;
 
-Forwarder::StreamForward::StreamForward(asio::any_io_executor executor, AgentForwardConfig config)
-    : acceptor(std::move(executor)), config(std::move(config))
+Forwarder::StreamForward::StreamForward(asio::any_io_executor executor, const AgentForwardConfig &config)
+    : acceptor(std::move(executor)), config(config)
 {
 }
 
-Forwarder::DatagramForward::DatagramForward(asio::any_io_executor executor, AgentForwardConfig config)
-    : listener_socket(std::move(executor)), config(std::move(config))
+Forwarder::DatagramForward::DatagramForward(asio::any_io_executor executor, const AgentForwardConfig &config)
+    : listener_socket(std::move(executor)), config(config)
 {
 }
 
 Forwarder::Forwarder(RelayAgent &agent, asio::any_io_executor executor, asio::ssl::context &ssl_context,
                      const AgentConfig &config)
-    : agent_(agent), transfer_work_(asio::make_work_guard(std::move(executor))),
-      session_options_{business_context_, config.channel.handshake_timeout, config.connect_timeout,
-                       config.channel.disconnect_timeout, config.network_label},
-      relay_open_timeout_(config.relay_open_timeout), udp_idle_timeout_(config.udp_idle_timeout),
-      udp_idle_timer_(transfer_work_.get_executor()), stopped_event_(transfer_work_.get_executor())
+    : agent_(agent), executor_(std::move(executor)), config_(config), udp_idle_timer_(executor_)
 {
     if (std::ranges::any_of(config.services, [](const auto &s) { return s.protocol == RelayProtocol::Tls; }) ||
         std::ranges::any_of(config.forwards, [](const auto &f) { return f.protocol == RelayProtocol::Tls; }))
     {
         configure_tls_rpk(business_context_, ssl_context);
     }
-    if (config.udp_idle_timeout <= Clock::duration::zero())
-    {
-        throw std::invalid_argument("UDP idle timeout must be positive");
-    }
     for (const auto &service : config.services)
     {
-        services_.emplace(service.name, service);
+        services_.emplace(service.name, &service);
     }
 
     const auto datagram_count = std::count_if(config.forwards.begin(), config.forwards.end(), [](const auto &forward) {
@@ -50,17 +43,19 @@ Forwarder::Forwarder(RelayAgent &agent, asio::any_io_executor executor, asio::ss
     {
         if (forward.protocol != RelayProtocol::Udp)
         {
-            stream_forwards_.emplace_back(transfer_work_.get_executor(), forward);
+            stream_forwards_.emplace_back(executor_, forward);
         }
         else
         {
-            datagram_forwards_.emplace_back(transfer_work_.get_executor(), forward);
+            datagram_forwards_.emplace_back(executor_, forward);
         }
     }
 }
 
 void Forwarder::start()
 {
+    // stop() must close earlier listeners even if a later bind fails.
+    running_ = true;
     for (auto &forward : stream_forwards_)
     {
         const tcp::endpoint endpoint(asio::ip::make_address(forward.config.listen_address), forward.config.listen_port);
@@ -78,7 +73,6 @@ void Forwarder::start()
         forward.listener_socket.bind(endpoint);
     }
 
-    state_ = State::Running;
     for (auto &forward : stream_forwards_)
     {
         PROXY_INFO_PRINT("Forward listening %s %s:%u -> service=%s",
@@ -155,11 +149,11 @@ void Forwarder::retain_nodes(const std::unordered_set<std::string> &nodes, std::
 
 void Forwarder::stop()
 {
-    if (state_ == State::Stopping || state_ == State::Stopped)
+    if (!running_)
     {
         return;
     }
-    state_ = State::Stopping;
+    running_ = false;
     udp_idle_timer_.cancel();
     for (auto &forward : stream_forwards_)
     {
@@ -175,17 +169,6 @@ void Forwarder::stop()
     {
         relay->cancel("agent stopping");
     }
-    finish_if_stopped();
-}
-
-asio::awaitable<void> Forwarder::close()
-{
-    if (!co_await stopped_event_.wait())
-    {
-        throw asio::system_error(asio::error::operation_aborted);
-    }
-    // Keep transfer_io alive between early cancellation and the control domain's final drain.
-    transfer_work_.reset();
 }
 
 asio::awaitable<void> Forwarder::accept_stream(StreamForward &forward)
@@ -194,7 +177,7 @@ asio::awaitable<void> Forwarder::accept_stream(StreamForward &forward)
     for (;;)
     {
         auto [error, socket] = co_await forward.acceptor.async_accept(use_nothrow_awaitable);
-        if (state_ != State::Running)
+        if (!running_)
         {
             co_return;
         }
@@ -219,8 +202,8 @@ asio::awaitable<void> Forwarder::accept_stream(StreamForward &forward)
         {
             continue;
         }
-        auto relay = std::make_shared<AgentSession>(*this, allocate_request_id(), service, destination->second,
-                                                    Clock::now() + relay_open_timeout_);
+        auto relay = std::make_shared<AgentSession>(*this, allocate_request_id(next_request_id_), service,
+                                                    destination->second, Clock::now() + config_.relay_open_timeout);
         std::get<AgentSession::StreamData>(relay->data).local = std::move(socket);
         start_relay(std::move(relay), forward.config.path);
     }
@@ -236,7 +219,7 @@ asio::awaitable<void> Forwarder::receive_local_datagrams(DatagramForwardId forwa
         udp::endpoint source;
         const auto [error, size] =
             co_await forward.listener_socket.async_receive_from(asio::buffer(payload), source, use_nothrow_awaitable);
-        if (state_ != State::Running)
+        if (!running_)
         {
             co_return;
         }
@@ -266,8 +249,8 @@ asio::awaitable<void> Forwarder::receive_local_datagrams(DatagramForwardId forwa
             }
             try
             {
-                auto relay = std::make_shared<AgentSession>(*this, allocate_request_id(), service, destination->second,
-                                                            Clock::now() + relay_open_timeout_);
+                auto relay = std::make_shared<AgentSession>(*this, allocate_request_id(next_request_id_), service,
+                                                            destination->second, Clock::now() + config_.relay_open_timeout);
                 relay->forward = forward_id;
                 auto &sockets = std::get<AgentSession::DatagramData>(relay->data);
                 sockets.local_peer = source;
@@ -290,12 +273,12 @@ asio::awaitable<void> Forwarder::receive_local_datagrams(DatagramForwardId forwa
 
 asio::awaitable<void> Forwarder::expire_datagrams()
 {
-    const auto interval = std::min(udp_idle_timeout_, Clock::duration(std::chrono::seconds(1)));
-    while (state_ == State::Running)
+    const auto interval = std::min(config_.udp_idle_timeout, Clock::duration(std::chrono::seconds(1)));
+    while (running_)
     {
         udp_idle_timer_.expires_after(interval);
         const auto [error] = co_await udp_idle_timer_.async_wait(use_nothrow_awaitable);
-        if (state_ != State::Running)
+        if (!running_)
         {
             co_return;
         }
@@ -303,7 +286,7 @@ asio::awaitable<void> Forwarder::expire_datagrams()
         {
             throw asio::system_error(error);
         }
-        const auto cutoff = Clock::now() - udp_idle_timeout_;
+        const auto cutoff = Clock::now() - config_.udp_idle_timeout;
         for (const auto &forward : datagram_forwards_)
         {
             for (const auto &[peer, session] : forward.clients)
@@ -337,7 +320,7 @@ void Forwarder::start_relay(std::shared_ptr<AgentSession> relay, std::vector<std
                 throw std::logic_error("duplicate UDP client");
             }
         }
-        spawn_task(relay->run(std::move(path)), "Agent session", relay);
+        spawn_task(relay->run(std::move(path)), "Agent session", relay.get());
     }
     catch (...)
     {
@@ -357,7 +340,7 @@ void Forwarder::relay_message(ServerRoute route, CtrlMessage message)
     const auto command = message.type();
     const auto identity = p.find("uuid");
     const auto uuid = identity != p.end() && identity->is_number_unsigned() ? identity->get<std::uint64_t>() : 0;
-    if (state_ != State::Running)
+    if (!running_)
     {
         if (uuid && (command == CtrlCommand::RelayOpened || command == CtrlCommand::RelayOffer))
         {
@@ -377,7 +360,7 @@ void Forwarder::relay_message(ServerRoute route, CtrlMessage message)
             const auto protocol = config::message_protocol(p);
             const auto service = config::message_service(p);
             const auto target = services_.find(service);
-            if (target == services_.end() || target->second.protocol != protocol)
+            if (target == services_.end() || target->second->protocol != protocol)
             {
                 send_control(route, CtrlMessage(CtrlCommand::RelayReject,
                                                 njson{{"uuid", uuid}, {"reason", relay_service_unavailable}}));
@@ -394,8 +377,9 @@ void Forwarder::relay_message(ServerRoute route, CtrlMessage message)
                                                 njson{{"uuid", uuid}, {"reason", "relay capacity reached"}}));
                 return;
             }
-            auto relay = std::make_shared<AgentSession>(*this, allocate_request_id(), ServiceKey{service, protocol},
-                                                        std::string{}, Clock::now() + relay_open_timeout_);
+            auto relay = std::make_shared<AgentSession>(*this, allocate_request_id(next_request_id_),
+                                                        ServiceKey{service, protocol}, std::string{},
+                                                        Clock::now() + config_.relay_open_timeout);
             relay->target = target->second;
             relay->selection.server = route;
             relay->install_endpoint(p);
@@ -452,43 +436,19 @@ void Forwarder::relay_message(ServerRoute route, CtrlMessage message)
     }
 }
 
-void Forwarder::spawn_task(asio::awaitable<void> task, std::string_view context, std::shared_ptr<AgentSession> relay)
+void Forwarder::spawn_task(asio::awaitable<void> task, std::string_view context, AgentSession *relay)
 {
-    ++active_tasks_;
-    try
-    {
-        auto complete = [this, context, relay = std::move(relay)](std::exception_ptr failure) {
-            if (relay)
-            {
-                relay_finished(*relay);
-            }
-            if (failure)
-            {
-                PROXY_ERROR_PRINT("%.*s stopped reason=%s", static_cast<int>(context.size()), context.data(),
-                                  exception_description(failure).c_str());
-            }
-            assert(active_tasks_ != 0);
-            --active_tasks_;
-            finish_if_stopped();
-        };
-        asio::co_spawn(transfer_work_.get_executor(), std::move(task), std::move(complete));
-    }
-    catch (...)
-    {
-        --active_tasks_;
-        throw;
-    }
-}
-
-void Forwarder::finish_if_stopped()
-{
-    if (state_ != State::Stopping || active_tasks_ != 0)
-    {
-        return;
-    }
-
-    state_ = State::Stopped;
-    stopped_event_.notify_all();
+    asio::co_spawn(executor_, std::move(task), [this, context, relay](std::exception_ptr failure) {
+        if (relay)
+        {
+            relay_finished(*relay);
+        }
+        if (failure)
+        {
+            PROXY_ERROR_PRINT("%.*s stopped reason=%s", static_cast<int>(context.size()), context.data(),
+                              exception_description(failure).c_str());
+        }
+    });
 }
 
 bool Forwarder::send_control(const ServerRoute &route, CtrlMessage message)
@@ -502,22 +462,6 @@ bool Forwarder::send_control(const ServerRoute &route, CtrlMessage message)
     (*message.params)["node_id"] = route.node;
     channel->send(std::move(message));
     return true;
-}
-
-std::uint64_t Forwarder::allocate_request_id()
-{
-    const auto request = next_request_id_++;
-    if (next_request_id_ == 0)
-    {
-        next_request_id_ = 1;
-    }
-    return request;
-}
-
-asio::awaitable<RelaySelection> Forwarder::select_relay(ServiceKey service, std::string destination,
-                                                        Clock::time_point deadline, std::vector<std::string> path)
-{
-    return agent_.select_relay(std::move(service), std::move(destination), deadline, std::move(path));
 }
 
 void Forwarder::relay_ready(AgentSession &relay) noexcept

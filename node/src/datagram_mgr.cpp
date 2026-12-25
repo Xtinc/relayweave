@@ -1,6 +1,7 @@
 #include "datagram_mgr.h"
 #include "flow_protocol.h"
 #include "message.h"
+#include "random_id.h"
 #include <algorithm>
 
 /** @brief Own both Agent UDP identities, authenticated sources, limits, and lifetime events. */
@@ -83,10 +84,6 @@ struct DatagramMgr::RemotePair : RemoteRelayPair
     asio::awaitable<void> bind_flow(FlowProtocol &channel, std::uint64_t epoch, std::uint64_t flow_id,
                                     asio::any_io_executor transfer) override
     {
-        if (flow)
-        {
-            throw std::runtime_error("relay endpoint cannot bind flow");
-        }
         flow = co_await asio::co_spawn(
             channel.executor(),
             [&channel, epoch, flow_id, reverse = role == RelayAttach::Producer,
@@ -97,20 +94,14 @@ struct DatagramMgr::RemotePair : RemoteRelayPair
     }
 };
 
-DatagramMgr::DatagramMgr(asio::any_io_executor executor, std::shared_ptr<RelayIdAllocator> id_allocator,
-                         udp::endpoint listen_endpoint, std::size_t capacity, TrafficLimitConfig config)
-    : executor_(std::move(executor)), id_allocator_(std::move(id_allocator)),
-      listen_endpoint_(std::move(listen_endpoint)), socket_(executor_), capacity_(capacity), config_(std::move(config))
+DatagramMgr::DatagramMgr(asio::any_io_executor executor, RelayIdAllocator &id_allocator, const DatagramNodeConfig &config)
+    : executor_(std::move(executor)), id_allocator_(id_allocator), config_(config),
+      listen_endpoint_(asio::ip::make_address(config.address), config.port), socket_(executor_)
 {
 }
 
 void DatagramMgr::start()
 {
-    if (started_ || stopped_)
-    {
-        throw std::logic_error("UDP manager can only be started once");
-    }
-
     socket_.open(listen_endpoint_.protocol());
     ScopeGuard close_socket([this] {
         asio::error_code ignored;
@@ -119,28 +110,23 @@ void DatagramMgr::start()
     socket_.set_option(asio::socket_base::reuse_address(true));
     socket_.bind(listen_endpoint_);
 
-    started_ = true;
-    asio::co_spawn(executor_, [self = shared_from_this()] { return self->receive_datagram(); }, asio::detached);
+    asio::co_spawn(executor_, receive_datagram(), asio::detached);
     close_socket.dismiss();
 }
 
 AttachInfo DatagramMgr::install_remote_pair(int role)
 {
-    if (role != RelayAttach::Consumer && role != RelayAttach::Producer)
-    {
-        throw std::invalid_argument("invalid relay endpoint role");
-    }
-    if (stopped_ || local_pairs_.size() + remote_pairs_.size() >= capacity_)
+    if (stopped_ || local_pairs_.size() + remote_pairs_.size() >= config_.max_relays)
     {
         throw std::runtime_error("relay endpoint capacity reached or datagram manager stopped");
     }
     auto endpoint = std::make_shared<RemotePair>(executor_, role);
     endpoint->session_id = allocate_session_id();
-    const auto uuid = id_allocator_->allocate();
+    const auto uuid = id_allocator_.allocate();
     ScopeGuard rollback([&] {
         bindings_.erase(endpoint->session_id);
         remote_pairs_.erase(uuid);
-        id_allocator_->release(uuid);
+        id_allocator_.release(uuid);
     });
     remote_pairs_.emplace(uuid, endpoint);
     bindings_.emplace(endpoint->session_id,
@@ -151,17 +137,17 @@ AttachInfo DatagramMgr::install_remote_pair(int role)
 
 AttachPair DatagramMgr::install_local_pair()
 {
-    if (stopped_ || local_pairs_.size() + remote_pairs_.size() >= capacity_)
+    if (stopped_ || local_pairs_.size() + remote_pairs_.size() >= config_.max_relays)
     {
         throw std::runtime_error(stopped_ ? "server stopping" : "relay capacity reached");
     }
     auto pair = std::make_shared<LocalPair>(executor_);
-    const auto uuid = id_allocator_->allocate();
+    const auto uuid = id_allocator_.allocate();
     ScopeGuard rollback([&] {
         bindings_.erase(pair->producer_session_id);
         bindings_.erase(pair->consumer_session_id);
         local_pairs_.erase(uuid);
-        id_allocator_->release(uuid);
+        id_allocator_.release(uuid);
     });
     pair->producer_session_id = allocate_session_id();
     bindings_.emplace(pair->producer_session_id, Binding{uuid, Side::Producer});
@@ -180,12 +166,12 @@ asio::awaitable<UdpLimits> DatagramMgr::prepare_pair(std::uint64_t uuid, Authori
     if (setup.flow_protocol)
     {
         auto endpoint = remote_pairs_.at(uuid);
-        co_await endpoint->prepare(*setup.flow_protocol, setup.epoch, setup.flow_id, executor_, config_,
+        co_await endpoint->prepare(setup.flow_protocol->get(), setup.epoch, setup.flow_id, executor_, config_.traffic,
                                    std::move(setup.traffic), std::move(setup.accessor));
         co_return endpoint->limits;
     }
     auto pair = local_pairs_.at(uuid);
-    co_await pair->prepare(config_, std::move(setup.traffic), std::move(setup.accessor));
+    co_await pair->prepare(config_.traffic, std::move(setup.traffic), std::move(setup.accessor));
     co_return pair->producer_limits.intersect(pair->consumer_limits);
 }
 
@@ -259,7 +245,7 @@ void DatagramMgr::close_pair(std::uint64_t uuid)
     {
         return;
     }
-    id_allocator_->release(uuid);
+    id_allocator_.release(uuid);
 }
 
 void DatagramMgr::stop()

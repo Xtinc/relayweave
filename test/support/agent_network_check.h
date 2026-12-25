@@ -2,7 +2,7 @@
 #define RELAYWEAVE_TEST_AGENT_NETWORK_CHECK_H
 
 #include "agent_session.h"
-#include "forwarder.h"
+#include "relay_agent.h"
 #include "member_access.h"
 
 TEST_MEMBER(RelayAgent, forwarder_)
@@ -20,7 +20,7 @@ namespace test_agent
 inline asio::awaitable<void> check_network(RelayAgent &agent, std::string expected)
 {
     std::size_t connected = 0;
-    for (const auto &[id, session] : test_access::Forwarder_relays_(*test_access::RelayAgent_forwarder_(agent)))
+    for (const auto &[id, session] : test_access::Forwarder_relays_(test_access::RelayAgent_forwarder_(agent)))
     {
         std::visit([&](auto &sockets) {
             asio::error_code error;

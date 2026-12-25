@@ -1,60 +1,35 @@
-#include "icmp.h"
 #include "node_connection.h"
-#include "relay_agent.h"
+#include "agent_config.h"
+#include "agent_control.h"
 #include "xfr_channel.h"
 #include <algorithm>
-
-NodeConnection::Operations::Operations(asio::any_io_executor executor)
-    : resolver(executor), socket(executor), retry(executor)
-{
-}
-
-void NodeConnection::Operations::cancel()
-{
-    resolver.cancel();
-    asio::error_code ignored;
-    socket.close(ignored);
-    retry.cancel();
-}
 
 NodeConnection::NodeConnection(asio::any_io_executor executor, asio::ssl::context &ssl_context,
                                const AgentConfig &config)
     : executor_(std::move(executor)), ssl_context_(ssl_context), config_(config),
-      id_(config.host + ":" + std::to_string(config.port)), stopped_event_(executor_)
+      id_(config.host + ":" + std::to_string(config.port)), resolver_(executor_), socket_(executor_), retry_(executor_)
 {
 }
 
 void NodeConnection::start(AgentControl &control)
 {
-    operations_.emplace(executor_);
-    try
-    {
-        asio::co_spawn(executor_, run(control), asio::detached);
-    }
-    catch (...)
-    {
-        operations_.reset();
-        throw;
-    }
+    asio::co_spawn(executor_, run(control), asio::detached);
 }
 
 asio::awaitable<void> NodeConnection::run(AgentControl &control)
 {
     try
     {
-        auto &operations = *operations_;
-        auto ceiling = PathMTU::maximum;
         auto reconnect_delay = config_.reconnect_initial_delay;
         while (running_)
         {
             std::string failure;
             const char *stage = "resolve control endpoint";
-            std::shared_ptr<TLSChannel> channel;
             try
             {
                 PROXY_DEBUG_PRINT("Control connecting -> %s:%u", config_.host.c_str(),
                                   static_cast<unsigned int>(config_.port));
-                auto endpoints = co_await operations.resolver.async_resolve(
+                auto endpoints = co_await resolver_.async_resolve(
                     config_.host, std::to_string(config_.port),
                     asio::cancel_after(config_.connect_timeout, asio::use_awaitable));
                 if (!running_)
@@ -63,7 +38,7 @@ asio::awaitable<void> NodeConnection::run(AgentControl &control)
                 }
                 stage = "connect control endpoint";
                 const auto endpoint = co_await connect_relay(
-                    operations.socket, endpoints, config_.connect_timeout, ceiling);
+                    socket_, endpoints, config_.connect_timeout);
                 if (!running_)
                 {
                     throw asio::system_error(asio::error::operation_aborted);
@@ -71,13 +46,12 @@ asio::awaitable<void> NodeConnection::run(AgentControl &control)
 
                 PROXY_DEBUG_PRINT("Control TCP connected -> %s", socket_peer(endpoint).c_str());
                 stage = "start control TLS channel";
-                channel = std::make_shared<TLSChannel>(std::move(operations.socket), ssl_context_, TLSChannelRole::C,
-                                                       config_.channel);
-                channel_ = channel;
-                co_await channel->start_control(ceiling, config_.host, config_.server_name);
+                channel_ = std::make_shared<TLSChannel>(std::move(socket_), ssl_context_, TLSChannelRole::C,
+                                                        config_.channel);
+                co_await channel_->start(config_.host, config_.server_name);
                 stage = "identify server node";
-                channel->send(CtrlMessage{CtrlCommand::ServerIdentify, njson::object()});
-                auto identified = co_await channel->async_receive(config_.channel.handshake_timeout);
+                channel_->send(CtrlMessage{CtrlCommand::ServerIdentify, njson::object()});
+                auto identified = co_await channel_->async_receive(config_.channel.handshake_timeout);
                 if (!running_)
                 {
                     throw asio::system_error(asio::error::operation_aborted);
@@ -99,7 +73,7 @@ asio::awaitable<void> NodeConnection::run(AgentControl &control)
                 stage = "receive control message";
                 for (;;)
                 {
-                    auto message = co_await channel->async_receive();
+                    auto message = co_await channel_->async_receive();
                     if (!running_)
                     {
                         break;
@@ -120,7 +94,6 @@ asio::awaitable<void> NodeConnection::run(AgentControl &control)
                 failure = std::string(stage) + " failed: " + exception_description(std::current_exception());
             }
 
-            channel_.reset();
             if (connected_)
             {
                 PROXY_INFO_PRINT("Control [x] node=%s peer=%s reason=%s", node_id_.c_str(), id_.c_str(),
@@ -134,9 +107,10 @@ asio::awaitable<void> NodeConnection::run(AgentControl &control)
                 }
             }
 
-            if (channel)
+            if (channel_)
             {
-                co_await channel->async_disconnect();
+                channel_->disconnect();
+                channel_.reset();
             }
 
             if (!running_)
@@ -158,8 +132,8 @@ asio::awaitable<void> NodeConnection::run(AgentControl &control)
                                       std::chrono::duration_cast<std::chrono::milliseconds>(reconnect_delay).count()));
             }
 
-            operations.retry.expires_after(reconnect_delay);
-            const auto [error] = co_await operations.retry.async_wait(use_nothrow_awaitable);
+            retry_.expires_after(reconnect_delay);
+            const auto [error] = co_await retry_.async_wait(use_nothrow_awaitable);
             if (error)
             {
                 break;
@@ -179,31 +153,24 @@ asio::awaitable<void> NodeConnection::run(AgentControl &control)
     connected_ = false;
     running_ = false;
     channel_.reset();
-    operations_.reset();
-    stopped_event_.notify_all();
 }
 
 void NodeConnection::stop()
 {
     running_ = false;
-    if (operations_)
+    resolver_.cancel();
+    asio::error_code ignored;
+    socket_.close(ignored);
+    retry_.cancel();
+    if (channel_)
     {
-        operations_->cancel();
-    }
-    else
-    {
-        stopped_event_.notify_all();
-    }
-
-    if (auto channel = channel_.lock())
-    {
-        channel->disconnect();
+        channel_->disconnect();
     }
 }
 
 void NodeConnection::send(CtrlMessage message) const
 {
-    channel_.lock()->send(std::move(message));
+    channel_->send(std::move(message));
 }
 
 bool NodeConnection::ready() const noexcept
@@ -219,12 +186,4 @@ const std::string &NodeConnection::node_id() const noexcept
 ServerRoute NodeConnection::route() const
 {
     return ServerRoute{channel_, node_id_};
-}
-
-asio::awaitable<void> NodeConnection::close()
-{
-    if (!co_await stopped_event_.wait())
-    {
-        throw asio::system_error(asio::error::operation_aborted);
-    }
 }

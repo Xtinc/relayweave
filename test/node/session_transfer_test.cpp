@@ -5,6 +5,7 @@
 #include <future>
 #include <iostream>
 #include <thread>
+#include <type_traits>
 
 TEST_MEMBER(StreamPipeline, local_pairs_)
 TEST_MEMBER(StreamPipeline, remote_pairs_)
@@ -17,6 +18,9 @@ TEST_MEMBER(SessionTransfer, cancellation_)
 
 namespace
 {
+static_assert(!std::is_copy_constructible_v<SessionTransfer> && !std::is_copy_assignable_v<SessionTransfer>);
+static_assert(!std::is_move_constructible_v<SessionTransfer> && !std::is_move_assignable_v<SessionTransfer>);
+
 using namespace std::chrono_literals;
 using tcp = asio::ip::tcp;
 using udp = asio::ip::udp;
@@ -35,86 +39,107 @@ bool is_cancelled(const asio::system_error &error)
            error.code() == asio::experimental::error::channel_cancelled;
 }
 
+// Queue stop() before the completion handler, but let the data task fail first.
+// The queued cancellation must remain safe after the owning session is gone.
+void verify_late_cancellation()
+{
+    asio::io_context control(1), data(1);
+    RelayIdAllocator ids;
+    NodeJournal journal(control.get_executor());
+    const StreamNodeConfig config{"127.0.0.1", 0, 1, 1, 2s, {}};
+    StreamPipeline streams(data.get_executor(), journal, ids, config);
+    streams.stop();
+    auto session = [&]() -> asio::awaitable<void> {
+        RelayTransport::Setup options{std::chrono::steady_clock::now() + 2s, {}, "consumer"};
+        SessionTransfer task(control.get_executor(), streams);
+        task.start(std::move(options));
+        co_await asio::post(asio::use_awaitable);
+        co_await task.stop();
+    };
+    auto result = asio::co_spawn(control, session(), asio::use_future);
+    control.run_one();
+    data.run();
+    control.run();
+    result.get();
+    data.restart();
+    data.run();
+}
+
 struct Fixture
 {
     asio::io_context control{1};
     asio::io_context transfer{1};
     asio::executor_work_guard<asio::io_context::executor_type> work{transfer.get_executor()};
-    std::shared_ptr<RelayIdAllocator> ids = std::make_shared<RelayIdAllocator>();
+    RelayIdAllocator ids;
     std::shared_ptr<ServiceTraffic> traffic = std::make_shared<ServiceTraffic>();
-    std::shared_ptr<StreamPipeline> streams;
-    std::shared_ptr<DatagramMgr> datagrams;
-    std::uint16_t tcp_port;
-    std::uint16_t udp_port;
+    NodeJournal journal{control.get_executor()};
+    const StreamNodeConfig tcp_config{
+        "127.0.0.1", tcp::acceptor(control, {asio::ip::address_v4::loopback(), 0}).local_endpoint().port(),
+        16, 16, 2s, {}};
+    const DatagramNodeConfig udp_config{
+        "127.0.0.1", udp::socket(control, {asio::ip::address_v4::loopback(), 0}).local_endpoint().port(),
+        16, 2s, {}};
+    StreamPipeline streams{transfer.get_executor(), journal, ids, tcp_config};
+    DatagramMgr datagrams{transfer.get_executor(), ids, udp_config};
     std::thread worker;
 
     Fixture()
     {
-        tcp::acceptor reserve_tcp(control, {asio::ip::address_v4::loopback(), 0});
-        udp::socket reserve_udp(control, {asio::ip::address_v4::loopback(), 0});
-        tcp_port = reserve_tcp.local_endpoint().port();
-        udp_port = reserve_udp.local_endpoint().port();
-        reserve_tcp.close();
-        reserve_udp.close();
-        streams = std::make_shared<StreamPipeline>(transfer.get_executor(), ids, "127.0.0.1", tcp_port,
-                                                    16, 16, 2s, TrafficLimitConfig{});
-        datagrams = std::make_shared<DatagramMgr>(transfer.get_executor(), ids,
-            udp::endpoint(asio::ip::address_v4::loopback(), udp_port), 16, TrafficLimitConfig{});
-        streams->start();
-        datagrams->start();
+        streams.start();
+        datagrams.start();
         worker = std::thread([this] { transfer.run(); });
     }
 
     ~Fixture()
     {
         asio::post(transfer, asio::use_future([this] {
-            streams->stop();
-            datagrams->stop();
+            streams.stop();
+            datagrams.stop();
         })).get();
-        streams->wait_for_setup_tasks();
         work.reset();
-        transfer.stop();
         worker.join();
+        control.restart();
+        control.run();
     }
 
     asio::awaitable<void> empty()
     {
         co_await asio::co_spawn(transfer,
             [this]() -> asio::awaitable<void> {
-                require(test_access::StreamPipeline_local_pairs_(*streams).empty() &&
-                        test_access::StreamPipeline_remote_pairs_(*streams).empty(), "Stream pair survived stop");
-                require(test_access::DatagramMgr_local_pairs_(*datagrams).empty() &&
-                        test_access::DatagramMgr_remote_pairs_(*datagrams).empty() &&
-                        test_access::DatagramMgr_bindings_(*datagrams).empty(), "UDP resources survived stop");
-                std::lock_guard lock(test_access::RelayIdAllocator_mutex_(*ids));
-                require(test_access::RelayIdAllocator_active_ids_(*ids).empty(), "Relay UUID survived stop");
+                require(test_access::StreamPipeline_local_pairs_(streams).empty() &&
+                        test_access::StreamPipeline_remote_pairs_(streams).empty(), "Stream pair survived stop");
+                require(test_access::DatagramMgr_local_pairs_(datagrams).empty() &&
+                        test_access::DatagramMgr_remote_pairs_(datagrams).empty() &&
+                        test_access::DatagramMgr_bindings_(datagrams).empty(), "UDP resources survived stop");
+                std::lock_guard lock(test_access::RelayIdAllocator_mutex_(ids));
+                require(test_access::RelayIdAllocator_active_ids_(ids).empty(), "Relay UUID survived stop");
                 co_return;
             }, asio::use_awaitable);
         require(traffic->accessors().empty(), "Service accessor survived stop");
     }
 };
 
-using Scenario = std::function<asio::awaitable<void>(std::shared_ptr<SessionTransfer>, AttachPair)>;
+using Scenario = std::function<asio::awaitable<void>(SessionTransfer &, AttachPair)>;
 
 asio::awaitable<void> run_case(Fixture &fixture, Scenario scenario, bool udp = false,
                               std::chrono::milliseconds timeout = 2s)
 {
     RelayTransport::Setup options{std::chrono::steady_clock::now() + timeout, fixture.traffic, "consumer"};
-    RelayTransport &transport = udp ? static_cast<RelayTransport &>(*fixture.datagrams) : *fixture.streams;
-    auto task = std::make_shared<SessionTransfer>(fixture.control.get_executor(), transport, std::move(options));
-    task->start();
+    RelayTransport &transport = udp ? static_cast<RelayTransport &>(fixture.datagrams) : fixture.streams;
+    SessionTransfer task(fixture.control.get_executor(), transport);
+    task.start(std::move(options));
     std::exception_ptr failure;
     try
     {
-        const auto attachment = co_await task->installed();
+        const auto attachment = co_await task.installed();
         co_await scenario(task, std::get<AttachPair>(attachment));
     }
     catch (...)
     {
         failure = std::current_exception();
     }
-    co_await task->stop();
-    co_await task->stop();
+    co_await task.stop();
+    co_await task.stop();
     co_await fixture.empty();
     if (failure)
     {
@@ -122,18 +147,18 @@ asio::awaitable<void> run_case(Fixture &fixture, Scenario scenario, bool udp = f
     }
 }
 
-asio::awaitable<tcp::socket> attach_stream(Fixture &fixture, const std::shared_ptr<SessionTransfer> &task,
+asio::awaitable<tcp::socket> attach_stream(Fixture &fixture, SessionTransfer &task,
                                           AttachInfo info, int role)
 {
     tcp::socket socket(fixture.control);
     co_await socket.async_connect({asio::ip::address_v4::loopback(), info.data_port}, asio::use_awaitable);
     RelayAttach request{role, info.uuid, info.ticket, RelayAttach::ConnectionId{}};
     co_await asio::async_read(socket, asio::buffer(*request.connection_id), asio::cancel_after(1s, asio::use_awaitable));
-    task->attach(request);
+    task.attach(request);
     // Replays must never fill the authorization channel or leave extra bind tasks behind.
     for (int i = 0; i < 1000; ++i)
     {
-        task->attach(request);
+        task.attach(request);
     }
     co_return std::move(socket);
 }
@@ -168,6 +193,26 @@ asio::awaitable<void> attach_datagram(udp::socket &socket, AttachInfo info, int 
 
 asio::awaitable<void> scenarios(Fixture &fixture)
 {
+    // A session may exit before start(), for example if opening its Flow fails.
+    for (RelayTransport *transport : std::array<RelayTransport *, 2>{&fixture.streams, &fixture.datagrams})
+    {
+        SessionTransfer task(fixture.control.get_executor(), *transport);
+        co_await task.stop();
+        co_await task.stop();
+    }
+    co_await fixture.empty();
+
+    // TCP and UDP must reserve IDs in the same node-wide namespace.
+    co_await asio::co_spawn(fixture.transfer, [&fixture]() -> asio::awaitable<void> {
+        const auto stream_id = fixture.streams.install_local_pair().consumer.uuid;
+        const auto datagram_id = fixture.datagrams.install_local_pair().consumer.uuid;
+        require(stream_id != datagram_id, "TCP and UDP allocated the same active relay ID");
+        fixture.streams.close_pair(stream_id);
+        fixture.datagrams.close_pair(datagram_id);
+        co_return;
+    }, asio::use_awaitable);
+    co_await fixture.empty();
+
     // Force cancellation before co_spawn enters run(): completion must still wake installed()/stop().
     {
         std::promise<void> paused;
@@ -180,40 +225,38 @@ asio::awaitable<void> scenarios(Fixture &fixture)
         paused.get_future().wait();
         ScopeGuard release([&] { resume.set_value(); });
         RelayTransport::Setup options{std::chrono::steady_clock::now() + 2s, fixture.traffic, "consumer"};
-        const auto owners = fixture.streams.use_count();
-        auto task = std::make_shared<SessionTransfer>(fixture.control.get_executor(), *fixture.streams, std::move(options));
-        require(fixture.streams.use_count() == owners, "Data task extended manager ownership");
-        asio::post(fixture.transfer, [task] {
-            test_access::SessionTransfer_cancellation_(*task).emit(asio::cancellation_type::all);
+        SessionTransfer task(fixture.control.get_executor(), fixture.streams);
+        asio::post(fixture.transfer, [&task] {
+            test_access::SessionTransfer_cancellation_(task).emit(asio::cancellation_type::all);
         });
-        task->start();
+        task.start(std::move(options));
         resume.set_value();
         release.dismiss();
         bool cancelled = false;
-        try { co_await task->installed(); }
+        try { co_await task.installed(); }
         catch (const asio::system_error &error) { cancelled = is_cancelled(error); }
         require(cancelled, "Pre-launch cancellation did not complete the data task");
-        co_await task->stop();
+        co_await task.stop();
         co_await fixture.empty();
     }
 
     // Stop may reach the transfer executor before installation has run or been observed by control.
     {
         RelayTransport::Setup options{std::chrono::steady_clock::now() + 2s, fixture.traffic, "consumer"};
-        auto task = std::make_shared<SessionTransfer>(fixture.control.get_executor(), *fixture.streams, std::move(options));
-        task->start();
-        co_await task->stop();
+        SessionTransfer task(fixture.control.get_executor(), fixture.streams);
+        task.start(std::move(options));
+        co_await task.stop();
         co_await fixture.empty();
     }
 
-    co_await run_case(fixture, [&](auto task, AttachPair pair) -> asio::awaitable<void> {
+    co_await run_case(fixture, [&](SessionTransfer &task, AttachPair pair) -> asio::awaitable<void> {
         auto producer = co_await attach_stream(fixture, task, pair.producer, RelayAttach::Producer);
         auto consumer = co_await attach_stream(fixture, task, pair.consumer, RelayAttach::Consumer);
-        const auto limits = co_await task->prepared();
+        const auto limits = co_await task.prepared();
         require(!limits.forward && !limits.reverse, "Stream preparation reported UDP limits");
         require(fixture.traffic.use_count() == 2, "Prepared task retained accounting outside its pair");
         require(fixture.traffic->accessors().empty(), "Prepared data became active before activation");
-        auto activation = task->activate();
+        auto activation = task.activate();
         co_await asio::co_spawn(fixture.transfer, [&fixture]() -> asio::awaitable<void> {
             require(fixture.traffic->accessors().empty(), "Creating activation wait activated the pair");
             co_return;
@@ -221,7 +264,7 @@ asio::awaitable<void> scenarios(Fixture &fixture)
         co_await std::move(activation);
         require(fixture.traffic->accessors().at("consumer") == 1, "Activation did not install accounting");
 
-        auto forwarding = task->transfer();
+        auto forwarding = task.transfer();
         const std::string probe = "wait before forwarding";
         co_await asio::async_write(producer, asio::buffer(probe), asio::use_awaitable);
         std::string received(probe.size(), '\0');
@@ -239,26 +282,26 @@ asio::awaitable<void> scenarios(Fixture &fixture)
         require(fixture.traffic->accessors().at("consumer") == 1, "Finished data closed before controller join");
     });
 
-    co_await run_case(fixture, [](auto task, AttachPair pair) -> asio::awaitable<void> {
+    co_await run_case(fixture, [](SessionTransfer &task, AttachPair pair) -> asio::awaitable<void> {
         RelayAttach request{RelayAttach::Producer, pair.producer.uuid, pair.producer.ticket,
                             RelayAttach::ConnectionId{}};
-        task->attach(request);
+        task.attach(request);
         std::string failure;
-        try { co_await task->prepared(); }
+        try { co_await task.prepared(); }
         catch (const std::exception &error) { failure = error.what(); }
         require(failure == "connection ID unknown or expired", "Binding failure lost its original diagnostic");
     });
 
     // One greeted connection can be claimed by only one role, even with both valid tickets.
-    co_await run_case(fixture, [&](auto task, AttachPair pair) -> asio::awaitable<void> {
+    co_await run_case(fixture, [&](SessionTransfer &task, AttachPair pair) -> asio::awaitable<void> {
         tcp::socket socket(fixture.control);
         co_await socket.async_connect({asio::ip::address_v4::loopback(), pair.producer.data_port}, asio::use_awaitable);
         RelayAttach::ConnectionId id;
         co_await asio::async_read(socket, asio::buffer(id), asio::cancel_after(1s, asio::use_awaitable));
-        task->attach({RelayAttach::Producer, pair.producer.uuid, pair.producer.ticket, id});
-        task->attach({RelayAttach::Consumer, pair.consumer.uuid, pair.consumer.ticket, id});
+        task.attach({RelayAttach::Producer, pair.producer.uuid, pair.producer.ticket, id});
+        task.attach({RelayAttach::Consumer, pair.consumer.uuid, pair.consumer.ticket, id});
         std::string failure;
-        try { co_await task->prepared(); }
+        try { co_await task.prepared(); }
         catch (const std::invalid_argument &error) { failure = error.what(); }
         require(failure == "connection ID unknown or expired", "An already claimed socket was attached twice");
         std::array<char, 1> byte{};
@@ -267,27 +310,27 @@ asio::awaitable<void> scenarios(Fixture &fixture)
         require(error == asio::error::eof && size == 0, "Failed attachment retained the first claimed socket");
     });
 
-    co_await run_case(fixture, [](auto task, AttachPair pair) -> asio::awaitable<void> {
+    co_await run_case(fixture, [](SessionTransfer &task, AttachPair pair) -> asio::awaitable<void> {
         RelayAttach request{RelayAttach::Producer, pair.producer.uuid, pair.producer.ticket,
                             RelayAttach::ConnectionId{}};
-        task->attach(request);
+        task.attach(request);
         (*request.connection_id)[0] = 1;
         bool rejected = false;
-        try { task->attach(request); }
+        try { task.attach(request); }
         catch (const std::invalid_argument &) { rejected = true; }
         require(rejected, "Conflicting role authorization was accepted");
         co_return;
     });
 
     // An abandoned controller must interrupt the request wait; pair.close alone cannot wake this wait.
-    co_await run_case(fixture, [](auto, AttachPair) -> asio::awaitable<void> { co_return; });
-    co_await run_case(fixture, [](auto, AttachPair) -> asio::awaitable<void> { co_return; }, true);
+    co_await run_case(fixture, [](SessionTransfer &, AttachPair) -> asio::awaitable<void> { co_return; });
+    co_await run_case(fixture, [](SessionTransfer &, AttachPair) -> asio::awaitable<void> { co_return; }, true);
 
     for (bool udp : {false, true})
     {
-        co_await run_case(fixture, [](auto task, AttachPair) -> asio::awaitable<void> {
+        co_await run_case(fixture, [](SessionTransfer &task, AttachPair) -> asio::awaitable<void> {
             bool expired = false;
-            try { co_await task->prepared(); }
+            try { co_await task.prepared(); }
             catch (const asio::system_error &error) {
                 expired = is_cancelled(error);
             }
@@ -295,16 +338,16 @@ asio::awaitable<void> scenarios(Fixture &fixture)
         }, udp, 60ms);
     }
 
-    co_await run_case(fixture, [&](auto task, AttachPair pair) -> asio::awaitable<void> {
+    co_await run_case(fixture, [&](SessionTransfer &task, AttachPair pair) -> asio::awaitable<void> {
         auto producer = co_await attach_stream(fixture, task, pair.producer, RelayAttach::Producer);
         auto consumer = co_await attach_stream(fixture, task, pair.consumer, RelayAttach::Consumer);
-        co_await task->prepared();
+        co_await task.prepared();
         // Match the session path: cancellation after Prepared must stop the next
         // co_await before its activation command, without another close-reason guard.
         asio::cancellation_signal cancellation;
         auto activate_cancelled = [&]() -> asio::awaitable<void> {
             cancellation.emit(asio::cancellation_type::all);
-            co_await task->activate();
+            co_await task.activate();
         };
         bool cancelled = false;
         try {
@@ -317,34 +360,34 @@ asio::awaitable<void> scenarios(Fixture &fixture)
             require(fixture.traffic->accessors().empty(), "Cancelled activation command reached the data task");
             co_return;
         }, asio::use_awaitable);
-        co_await task->stop();
+        co_await task.stop();
         require(fixture.traffic->accessors().empty(), "Cancelled prepared data was activated");
     });
 
-    co_await run_case(fixture, [&](auto task, AttachPair pair) -> asio::awaitable<void> {
+    co_await run_case(fixture, [&](SessionTransfer &task, AttachPair pair) -> asio::awaitable<void> {
         auto producer = co_await attach_stream(fixture, task, pair.producer, RelayAttach::Producer);
         auto consumer = co_await attach_stream(fixture, task, pair.consumer, RelayAttach::Consumer);
-        co_await task->prepared();
-        co_await task->activate();
+        co_await task.prepared();
+        co_await task.activate();
         bool cancelled = false;
         try {
-            co_await asio::co_spawn(fixture.control, task->transfer(), asio::cancel_after(30ms, asio::use_awaitable));
+            co_await asio::co_spawn(fixture.control, task.transfer(), asio::cancel_after(30ms, asio::use_awaitable));
         }
         catch (const asio::system_error &error) { cancelled = is_cancelled(error); }
         require(cancelled, "Control cancellation did not interrupt the transfer stage wait");
-        co_await task->stop();
+        co_await task.stop();
         std::array<char, 1> byte{};
         const auto [error, _] = co_await producer.async_read_some(asio::buffer(byte),
             asio::cancel_after(1s, use_nothrow_awaitable));
         require(error == asio::error::eof, "Stopping active data did not close the Agent stream");
     });
 
-    co_await run_case(fixture, [&](auto task, AttachPair pair) -> asio::awaitable<void> {
+    co_await run_case(fixture, [&](SessionTransfer &task, AttachPair pair) -> asio::awaitable<void> {
         udp::socket producer(fixture.control, {asio::ip::address_v4::loopback(), 0});
         udp::socket consumer(fixture.control, {asio::ip::address_v4::loopback(), 0});
         co_await attach_datagram(producer, pair.producer, RelayAttach::Producer, {900, 1200});
         co_await attach_datagram(consumer, pair.consumer, RelayAttach::Consumer, {1100, 1000});
-        const auto limits = co_await task->prepared();
+        const auto limits = co_await task.prepared();
         require(limits.forward == 900 && limits.reverse == 1000, "Prepared lost directional UDP limits");
         require(fixture.traffic.use_count() == 2, "Prepared UDP task retained accounting outside its pair");
         const std::string payload = "udp payload";
@@ -358,7 +401,7 @@ asio::awaitable<void> scenarios(Fixture &fixture)
             asio::cancel_after(30ms, use_nothrow_awaitable));
         require(early_error == asio::error::operation_aborted && early_size == 0,
                 "UDP forwarded data before activation");
-        co_await task->activate();
+        co_await task.activate();
         co_await producer.async_send_to(asio::buffer(packet), node, asio::use_awaitable);
         const auto size = co_await consumer.async_receive(asio::buffer(received),
             asio::cancel_after(1s, asio::use_awaitable));
@@ -368,7 +411,7 @@ asio::awaitable<void> scenarios(Fixture &fixture)
                 "Activated UDP data was not routed to the consumer");
         bool cancelled = false;
         try {
-            co_await asio::co_spawn(fixture.control, task->transfer(), asio::cancel_after(30ms, asio::use_awaitable));
+            co_await asio::co_spawn(fixture.control, task.transfer(), asio::cancel_after(30ms, asio::use_awaitable));
         }
         catch (const asio::system_error &error) { cancelled = is_cancelled(error); }
         require(cancelled, "UDP control wait did not cancel");
@@ -376,17 +419,17 @@ asio::awaitable<void> scenarios(Fixture &fixture)
 
     // Installation failure must complete through the same standard co_spawn handler as later failures.
     co_await asio::co_spawn(fixture.transfer, [&fixture]() -> asio::awaitable<void> {
-        fixture.streams->stop();
+        fixture.streams.stop();
         co_return;
     }, asio::use_awaitable);
     RelayTransport::Setup options{std::chrono::steady_clock::now() + 2s, fixture.traffic, "consumer"};
-    auto failed = std::make_shared<SessionTransfer>(fixture.control.get_executor(), *fixture.streams, std::move(options));
-    failed->start();
+    SessionTransfer failed(fixture.control.get_executor(), fixture.streams);
+    failed.start(std::move(options));
     std::string failure;
-    try { co_await failed->installed(); }
+    try { co_await failed.installed(); }
     catch (const std::runtime_error &error) { failure = error.what(); }
     require(failure == "server stopping", "Installation failure lost its original diagnostic");
-    co_await failed->stop();
+    co_await failed.stop();
     co_await fixture.empty();
 }
 } // namespace
@@ -395,6 +438,7 @@ int main()
 {
     try
     {
+        verify_late_cancellation();
         Fixture fixture;
         auto result = asio::co_spawn(fixture.control, scenarios(fixture), asio::use_future);
         fixture.control.run();

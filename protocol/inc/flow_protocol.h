@@ -40,7 +40,7 @@ class FlowStream : public std::enable_shared_from_this<FlowStream>
     friend class FlowProtocol;
     // An engaged value is DATA (including empty DATA); nullopt is an ordered FIN.
     using Queue = asio::experimental::concurrent_channel<void(asio::error_code, std::optional<PooledBuffer>)>;
-    FlowStream(asio::any_io_executor transfer, asio::any_io_executor data, std::weak_ptr<FlowProtocol> protocol,
+    FlowStream(asio::any_io_executor transfer, FlowProtocol &protocol,
                std::uint64_t id, bool reverse, std::shared_ptr<std::pmr::synchronized_pool_resource> payload_pool);
     const std::uint64_t id_;
     const bool reverse_;
@@ -53,7 +53,8 @@ class FlowStream : public std::enable_shared_from_this<FlowStream>
     bool closed_ = false;
     bool send_finished_ = false;
     std::string reason_;
-    std::weak_ptr<FlowProtocol> protocol_;
+    FlowProtocol &protocol_;
+    void close_local(std::string reason);
 };
 
 // Datagram endpoints never wait for queue capacity and never acknowledge delivery.
@@ -72,7 +73,7 @@ class FlowDatagram : public std::enable_shared_from_this<FlowDatagram>
     friend class FlowProtocol;
     friend struct FlowState;
     using Queue = asio::experimental::concurrent_channel<void(asio::error_code, PooledBuffer)>;
-    FlowDatagram(asio::any_io_executor transfer, std::weak_ptr<FlowProtocol> protocol, std::uint64_t id, bool reverse,
+    FlowDatagram(asio::any_io_executor transfer, FlowProtocol &protocol, std::uint64_t id, bool reverse,
                  std::shared_ptr<Queue> received, std::shared_ptr<std::pmr::synchronized_pool_resource> pool);
     const std::uint64_t id_;
     const bool reverse_;
@@ -81,7 +82,8 @@ class FlowDatagram : public std::enable_shared_from_this<FlowDatagram>
     const std::shared_ptr<Queue> receive_queue_;
     bool closed_ = false;
     std::string reason_;
-    std::weak_ptr<FlowProtocol> protocol_;
+    FlowProtocol &protocol_;
+    void close_local(std::string reason);
     const std::shared_ptr<std::pmr::synchronized_pool_resource> pool_;
 };
 
@@ -146,7 +148,8 @@ struct FlowState
 
 // Node-wide logical Flow protocol. A Flow routes between two adjacent NodeLinks,
 // or between one NodeLink and its local endpoint. State belongs to the data executor.
-class FlowProtocol : public std::enable_shared_from_this<FlowProtocol>
+// The owner must stop the protocol and drain all executors borrowing it before destruction.
+class FlowProtocol
 {
   public:
     static constexpr std::size_t max_flow_count = 1000;
@@ -166,8 +169,15 @@ class FlowProtocol : public std::enable_shared_from_this<FlowProtocol>
         asio::ip::address udp_peer{};
     };
 
+    // The journal must outlive the listeners and all posted control writes.
     FlowProtocol(asio::any_io_executor executor, asio::any_io_executor event_executor, std::string node_id,
-                 std::string tcp_address, std::uint16_t tcp_port, std::string udp_address, std::uint16_t udp_port);
+                 std::string tcp_address, std::uint16_t tcp_port, std::string udp_address, std::uint16_t udp_port,
+                 NodeJournal &journal);
+    FlowProtocol(const FlowProtocol &) = delete;
+    FlowProtocol &operator=(const FlowProtocol &) = delete;
+    FlowProtocol(FlowProtocol &&) = delete;
+    FlowProtocol &operator=(FlowProtocol &&) = delete;
+
     LnkChannel &links()
     {
         return links_;

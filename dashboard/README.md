@@ -105,8 +105,10 @@ The Master builds the next version on demand when a query arrives.
 Overview shows cluster status, current alerts, the flow map and history charts.
 Topology expands the map. Analytics groups
 the charts, a directed link matrix and the five largest traffic contributors.
-The matrix supports RTT, jitter, loss, PMTU and quality score. Its cell colors always
-reflect overall link health. Select a cell to open both link directions.
+The matrix supports RTT, jitter, loss, PMTU and quality score. Deeper blue means
+a higher value of the selected metric within the current snapshot. The legend
+shows the measured range. Amber, red and gray dots mark warning, critical and
+unknown link health independently of that metric. Select a cell to open both link directions.
 Services lists all registrations and Events provides the searchable journal.
 The Node picker belongs to the queue chart; the header identifies the collection
 entry. The map shows established TCP/TLS/UDP businesses, independently of the
@@ -119,10 +121,17 @@ Snapshot and source-report ages must remain below 15 seconds, and link age below
 
 ## Node event journal
 
-Each RelayNode owns a [NodeJournal](../node/inc/node_journal.h) on its control
+Each RelayNode owns a [NodeJournal](../protocol/inc/node_journal.h) on its control
 executor. Its fixed 256-entry memory ring is independent of the normal log level.
 It records startup, cluster connection and membership changes, service registration,
 rejection and removal, control failures, relay admission and execution errors.
+All four TCP listeners report new bans as `blacklist.ban` (warning), with the
+listener name, source IP, failure count and initial number of one-minute rounds.
+Repeated blocked connections extend the ban without creating more events.
+When a listener cannot track a new IP because its blacklist is full, it reports
+`blacklist.full` (error) once per round with the listener name and capacity.
+Agent data and NodeLink TCP post blacklist events directly to the journal's
+control executor. These events do not consume Link or Flow notification slots.
 Each registration batch with failures produces one `service.rejected` event for the
 first rejection encountered. The Agent receives every failure in `service.result`.
 Local topology reports sample bandwidth, queue and ICMP health every five seconds.
@@ -564,12 +573,10 @@ The backend returns every topology member with its queue history even before a
 service report arrives. Uptime is unknown and the service list is empty until
 that report is received; the frontend uses this complete Node view directly.
 
-The dashboard uses a categorical palette, thin 2px lines, 8px end-markers,
-hairline gridlines, a crosshair tooltip, a legend for ≥2 series, a table
-view, and light/dark/auto themes. The realtime bandwidth chart uses palette
-slots 5 (blue = RX) and 6 (purple = TX). A
-per-service dropdown picks which service's history to plot, and the same
-RX/TX color pairing carries to the service table's rate columns so identity
-stays consistent across the table and the chart.
+The dashboard supports light, dark and automatic themes. Charts use smooth
+curves bounded by adjacent sample values. The crosshair and tooltip show the
+nearest recorded sample. Blue identifies RX and slate identifies TX across
+the bandwidth chart, traffic ranking and service table. In the ranking,
+diagonal stripes also distinguish TX.
 
 Topology Node 地址宣告使用 `network_ports` 数组，Dashboard 校验报文结构并显示 `default` 地址，地址有效性由 Node 校验。升级时须同步升级 Node/Agent；不接受旧单地址宣告。

@@ -1,5 +1,5 @@
 #include "relay_workload.h"
-#include "forwarder.h"
+#include "relay_agent.h"
 #include "member_access.h"
 #include "node_test_config.h"
 #include <thread>
@@ -201,7 +201,7 @@ struct Business
         Domain producer_data;
         Domain consumer_control;
         Domain consumer_data;
-        auto node = std::make_shared<RelayNode>(master.io, streams.io, packets.io, links.io, server, std::move(config));
+        RelayNode node(master.io, streams.io, packets.io, links.io, server, std::move(config));
         RelayAgent producer(producer_control.io, producer_data.io, publisher, std::move(publish));
         RelayAgent consumer(consumer_control.io, consumer_data.io, subscriber, std::move(subscribe));
         std::exception_ptr failure;
@@ -212,7 +212,7 @@ struct Business
             link.close();
             udp_data.close();
             udp_link.close();
-            node->start();
+            node.start();
             producer.start();
             tcp_entry.close();
             tls_entry.close();
@@ -223,33 +223,36 @@ struct Business
         {
             failure = std::current_exception();
         }
-        const std::array domains{&master, &streams, &packets, &links, &producer_control, &producer_data,
-                                 &consumer_control, &consumer_data};
-        std::vector<std::jthread> workers;
-        ScopeGuard release([&] {
-            for (auto *domain : domains)
-            {
+        const std::array controls{&master, &producer_control, &consumer_control};
+        const std::array transfers{&streams, &packets, &links, &producer_data, &consumer_data};
+        std::vector<std::jthread> control_workers;
+        ScopeGuard release_control([&] {
+            for (auto *domain : controls)
                 domain->work.reset();
-            }
         });
-        for (auto *domain : domains)
-        {
-            workers.emplace_back([domain] { domain->io.run(); });
-        }
+        std::vector<std::jthread> transfer_workers;
+        ScopeGuard release_transfer([&] {
+            for (auto *domain : transfers)
+                domain->work.reset();
+        });
+        for (auto *domain : controls)
+            control_workers.emplace_back([domain] { domain->io.run(); });
+        for (auto *domain : transfers)
+            transfer_workers.emplace_back([domain] { domain->io.run(); });
         try
         {
             if (failure)
             {
                 std::rethrow_exception(failure);
             }
-            auto &in = *test_access::RelayAgent_forwarder_(consumer);
-            auto &out = *test_access::RelayAgent_forwarder_(producer);
+            auto &in = test_access::RelayAgent_forwarder_(consumer);
+            auto &out = test_access::RelayAgent_forwarder_(producer);
             auto drained = [&]() -> asio::awaitable<void> {
                 co_await asio::co_spawn(consumer_data.io, wait_until([&] { return test_access::Forwarder_relays_(in).empty(); },
                     "consumer did not drain"), asio::use_awaitable);
                 co_await asio::co_spawn(producer_data.io, wait_until([&] { return test_access::Forwarder_relays_(out).empty(); },
                     "producer did not drain"), asio::use_awaitable);
-                co_await asio::co_spawn(master.io, wait_until([&] { return test_access::RelayNode_relay_sessions_(*node).empty(); },
+                co_await asio::co_spawn(master.io, wait_until([&] { return test_access::RelayNode_relay_sessions_(node).empty(); },
                     "node did not drain"), asio::use_awaitable);
             };
             auto iteration = [&]() -> asio::awaitable<void> {
@@ -287,7 +290,7 @@ struct Business
         };
         stop([&] { consumer.stop(); });
         stop([&] { producer.stop(); });
-        stop([&] { require(node->stop(), "Node shutdown failed"); });
+        stop([&] { require(node.stop(), "Node shutdown failed"); });
         if (failure)
         {
             std::rethrow_exception(failure);

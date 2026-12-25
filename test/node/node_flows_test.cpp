@@ -1,5 +1,8 @@
 #include "node_address_fixture.h"
 #include "node_fixture.h"
+#include <deque>
+#include <functional>
+#include "random_id.h"
 TEST_MEMBER(NodeMetrics, bandwidth_at_)
 TEST_MEMBER(RelayNode, topology_)
 TEST_MEMBER(RelayNode, control_)
@@ -14,7 +17,7 @@ TEST_MEMBER(NodeLinkMgr, receive_events)
 TEST_MEMBER(NodeLinkMgr, pending_opens_)
 TEST_MEMBER(NodeLinkMgr, notify_flow_closed)
 TEST_MEMBER(ClusterMgr, running_)
-TEST_MEMBER(ClusterMgr, config_)
+TEST_MEMBER(ClusterMgr, room_)
 TEST_MEMBER(ClusterMgr, outbound_channel_)
 TEST_MEMBER(FlowProtocol, emit)
 TEST_MEMBER(FlowProtocol, events_)
@@ -55,10 +58,10 @@ static void verify_flow_transactions()
     asio::ssl::context ssl(asio::ssl::context::tls_server);
     auto config = make_test_node_config();
     config.control.address = config.tcp.address = config.datagram.address = "127.0.0.1";
-    auto node = std::make_shared<RelayNode>(control, transfer, udp, data, ssl, config);
+    RelayNode node(control, transfer, udp, data, ssl, config);
     auto &manager = test_node::links(node);
     auto &cluster = test_node::cluster(node);
-    auto &topology = *test_access::RelayNode_topology_(*node);
+    auto &topology = test_access::RelayNode_topology_(node);
     std::vector<std::string> names{config.cluster.node_id};
     njson members = njson::array({test_node_member(names.front(), "127.0.0.1")});
     for (int i = 1; i < 8; ++i)
@@ -84,7 +87,7 @@ static void verify_flow_transactions()
         return messages;
     };
     const auto query = [&] {
-        auto &control = *test_access::RelayNode_control_(*node);
+        auto &control = test_access::RelayNode_control_(node);
         for (const auto command : {CtrlCommand::ServiceLookup, CtrlCommand::ServerStatusQuery})
             test_access::NodeControl_broadcast_client_query(control, 1, CtrlMessage{command, njson::object()});
         return take();
@@ -352,7 +355,7 @@ static void verify_flow_transactions()
         require_flow(path->result.limits.forward == 1224 && path->result.limits.reverse == 1324,
                      "Directed NodeLink budgets or duplicate acknowledgement handling changed");
         reply(2, {});
-        require_flow(path->result.limits.forward == 1124 && path->result.limits.reverse == 1124,
+        require_flow(path->result.limits.forward == 500 && path->result.limits.reverse == 500,
                      "Missing NodeLink measurement skipped the conservative transit budget");
         take();
         test_access::NodeLinkMgr_close_path(manager, path, "close", "test complete");
@@ -454,15 +457,15 @@ static void verify_flow_transactions()
                      observed_reason == "test local invalidation" && timed->result.reason == "test close timeout",
                  "close timeout lost its cleanup error or closure cause");
 
-    NodeJournal requester_journal;
-    Topology requester_topology(control, names[1], false, cluster, test_node::metrics(node), requester_journal);
+    NodeJournal requester_journal(control.get_executor());
+    auto requester_config = config;
+    requester_config.cluster.role = ClusterConfig::Role::Slave;
+    requester_config.cluster.node_id = names[1];
+    Topology requester_topology(control, requester_config.cluster, cluster, test_node::metrics(node), requester_journal);
     requester_topology.update_members({{"source", names.front()}, {"master", names.front()},
                                       {"epoch", topology.epoch()}, {"version", 1U}, {"members", members}});
-    auto requester_config = config.cluster;
-    requester_config.role = ClusterConfig::Role::Slave;
-    requester_config.node_id = names[1];
-    NodeLinkMgr requester(control.get_executor(), data.get_executor(), std::move(requester_config),
-                         "127.0.0.1", "127.0.0.1", cluster, requester_topology);
+    NodeLinkMgr requester(control.get_executor(), data.get_executor(), requester_config, cluster, requester_topology,
+                          requester_journal);
     enum class RemoteOpenResult
     {
         Ready,
@@ -538,7 +541,7 @@ static void verify_flow_transactions()
     for (const auto failure : {ClusterMgr::SendResult::Stopped, ClusterMgr::SendResult::NotConnected})
     {
         test_access::ClusterMgr_running_(cluster) = failure != ClusterMgr::SendResult::Stopped;
-        test_access::ClusterMgr_config_(cluster).role = ClusterConfig::Role::Slave;
+        test_access::ClusterMgr_room_(cluster).reset();
         auto pending = asio::co_spawn(control, requester.open_flow({names[1], names[2]}, RelayProtocol::Tcp),
                                       asio::use_future);
         poll();
@@ -549,7 +552,7 @@ static void verify_flow_transactions()
                          test_access::NodeLinkMgr_pending_opens_(requester).empty() && take().empty(),
                      "failed open submission retained state or requested remote cleanup");
     }
-    test_access::ClusterMgr_config_(cluster).role = ClusterConfig::Role::Master;
+    test_access::ClusterMgr_room_(cluster).emplace(cluster);
     test_access::ClusterMgr_running_(cluster) = true;
     auto &local = test_access::NodeLinkMgr_local_flows_(requester);
     constexpr std::uint64_t close_id = 4242;
@@ -560,7 +563,7 @@ static void verify_flow_transactions()
     for (const auto failure : {ClusterMgr::SendResult::Stopped, ClusterMgr::SendResult::NotConnected})
     {
         test_access::ClusterMgr_running_(cluster) = failure != ClusterMgr::SendResult::Stopped;
-        test_access::ClusterMgr_config_(cluster).role = ClusterConfig::Role::Slave;
+        test_access::ClusterMgr_room_(cluster).reset();
         auto rejected = asio::co_spawn(control, requester.close_flow(epoch, close_id), asio::use_future);
         poll();
         require_flow(rejected.wait_for(0s) == std::future_status::ready, "failed close submission did not complete");
@@ -578,7 +581,7 @@ static void verify_flow_transactions()
                          local.contains(close_id) && observed.wait_for(0s) != std::future_status::ready && take().empty(),
                      "failed close submission was hidden or invalidated a healthy Flow");
     }
-    test_access::ClusterMgr_config_(cluster).role = ClusterConfig::Role::Master;
+    test_access::ClusterMgr_room_(cluster).emplace(cluster);
     test_access::ClusterMgr_running_(cluster) = true;
     auto unanswered = asio::co_spawn(control, requester.close_flow(epoch, close_id), asio::use_future);
     poll();
@@ -635,10 +638,10 @@ static void verify_path_progression()
     asio::ssl::context ssl(asio::ssl::context::tls_server);
     auto config = make_test_node_config();
     config.control.address = config.tcp.address = config.datagram.address = "127.0.0.1";
-    auto node = std::make_shared<RelayNode>(control, tcp, udp, data, ssl, config);
+    RelayNode node(control, tcp, udp, data, ssl, config);
     auto &manager = test_node::links(node);
     auto &cluster = test_node::cluster(node);
-    auto &topology = *test_access::RelayNode_topology_(*node);
+    auto &topology = test_access::RelayNode_topology_(node);
     std::vector<std::string> names{config.cluster.node_id};
     njson members = njson::array({test_node_member(names.front(), "127.0.0.1")});
     for (unsigned i = 1; i < 8; ++i)
@@ -966,7 +969,7 @@ static void verify_local_notifications(ClusterConfig::Role role)
     auto config = make_test_node_config();
     config.cluster.role = role;
     config.control.address = config.tcp.address = config.datagram.address = "127.0.0.1";
-    auto node = std::make_shared<RelayNode>(control, transfer, udp, data, ssl, config);
+    RelayNode node(control, transfer, udp, data, ssl, config);
     auto &manager = test_node::links(node);
     test_access::NodeLinkMgr_running_(manager) = true;
     auto &flows = test_access::NodeLinkMgr_local_flows_(manager);
@@ -1064,7 +1067,9 @@ void flow_integration()
     const auto up = flow_udp_port(data);
     const std::vector<std::string> names{"master", "a", "b", "c", "d", "e", "f", "g"};
     std::vector<NodeConfig> configs;
-    std::vector<std::shared_ptr<RelayNode>> nodes;
+    // Keep replaced nodes alive until the shared workers have drained.
+    std::deque<RelayNode> owners;
+    std::vector<std::reference_wrapper<RelayNode>> nodes;
     for (std::size_t i = 0; i < names.size(); ++i)
     {
         auto config = make_test_node_config();
@@ -1075,8 +1080,8 @@ void flow_integration()
             i == 0 ? ClusterConfig::Role::Master : ClusterConfig::Role::Slave, names[i], "127.0.0.1", cp, tp, up};
         config.cluster.network_ports = test_node_address(address);
         config.channel.disconnect_timeout = 100ms;
-        auto node = std::make_shared<RelayNode>(control, transfer, udp, data, ssl, config);
-        node->start();
+        auto &node = owners.emplace_back(control, transfer, udp, data, ssl, config);
+        node.start();
         configs.push_back(config);
         nodes.push_back(node);
     }
@@ -1353,7 +1358,7 @@ void flow_integration()
                     // Start the receiver first on the shared data executor, before RESET can remove the Flow.
                     using namespace asio::experimental::awaitable_operators;
                     co_await asio::co_spawn(data,
-                        receive_reset() && test_flow::reset(test_node::links(nodes[1]).protocol().shared_from_this(),
+                        receive_reset() && test_flow::reset(test_node::links(nodes[1]).protocol(),
                                                            reset.epoch, reset.id, false), asio::use_awaitable);
                 }
                 co_await test_node::close_flow(nodes[0], s2.epoch, s2.id);
@@ -1394,11 +1399,11 @@ void flow_integration()
         };
         asio::co_spawn(control, scenario(), asio::use_future).get();
         // Restart a path Node at inconsistent ports: return one prepare failure and allow outer retry.
-        nodes[3]->stop();
+        nodes[3].get().stop();
         auto bad = configs[3];
         bad.cluster.tcp_port = flow_tcp_port(data);
-        nodes[3] = std::make_shared<RelayNode>(control, transfer, udp, data, ssl, bad);
-        nodes[3]->start();
+        nodes[3] = owners.emplace_back(control, transfer, udp, data, ssl, bad);
+        nodes[3].get().start();
         auto failures = [&]() -> asio::awaitable<void> {
             FlowResult result;
             for (int i = 0; i < 100; ++i)
@@ -1433,7 +1438,7 @@ void flow_integration()
         })).get();
         require_flow(receiver.wait_for(3s) == std::future_status::ready,
                      "master control failure retained a remote receiver before owner shutdown");
-        require_flow(!nodes[0]->stop(), "master control failure was reported as a successful shutdown");
+        require_flow(!nodes[0].get().stop(), "master control failure was reported as a successful shutdown");
         const auto stopped = pending.get();
         require_flow(bool(stopped) || !stopped.reason.empty(), "stop left open unresolved");
         bool invalidated = false;
@@ -1453,16 +1458,16 @@ void flow_integration()
     }
     for (auto it = nodes.rbegin(); it != nodes.rend(); ++it)
     {
-        (*it)->stop();
+        it->get().stop();
     }
-    cw.reset();
     tw.reset();
     uw.reset();
     dw.reset();
-    c.join();
     t.join();
     u.join();
     d.join();
+    cw.reset();
+    c.join();
     require_flow(control.stopped() && data.stopped() && transfer.stopped() && udp.stopped(),
                  "Node shutdown retained tasks");
     if (failure)

@@ -41,7 +41,7 @@
   <symbol id="icon-chart" viewBox="0 0 24 24"><path d="M3 3v17h18M6 14l5-6 4 4 6-8"/></symbol>
   <symbol id="icon-layers" viewBox="0 0 24 24"><path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></symbol>
   <symbol id="icon-search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
-  <symbol id="icon-pause" viewBox="0 0 20 20"><path d="M7 5v10m6-10v10" stroke-width="2.3"/></symbol>
+  <symbol id="icon-pause" viewBox="0 0 20 20"><path d="M7 5v10m6-10v10"/></symbol>
   <symbol id="icon-play" viewBox="0 0 20 20"><path d="M6 4v12l10-6z"/></symbol>
   <symbol id="icon-sun" viewBox="0 0 20 20"><circle cx="10" cy="10" r="3.6"/><path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4"/></symbol>
   <symbol id="icon-moon" viewBox="0 0 20 20"><path d="M16.5 11.7A6.5 6.5 0 1 1 8.3 3.5a5.2 5.2 0 0 0 8.2 8.2z"/></symbol>
@@ -57,9 +57,9 @@
   <header class="topbar"><div class="topbar-inner">
     <div class="brand">
       <svg class="brand-mark" viewBox="0 0 36 36" fill="none" stroke-width="3.6" stroke-linecap="round" aria-hidden="true">
-        <path stroke="#2563eb" d="M4 9h6q4 0 7 6l4 7q3 5 7 5h4"/>
-        <path stroke="#059669" d="M4 27h5q4 0 7-6l4-7q3-5 7-5h5"/>
-        <circle cx="4" cy="9" r="3" fill="#2563eb"/><circle cx="32" cy="9" r="3" fill="#059669"/>
+        <path stroke="currentColor" d="M4 9h6q4 0 7 6l4 7q3 5 7 5h4"/>
+        <path stroke="currentColor" d="M4 27h5q4 0 7-6l4-7q3-5 7-5h5"/>
+        <circle cx="4" cy="9" r="3" fill="currentColor"/><circle cx="32" cy="9" r="3" fill="currentColor"/>
       </svg>
       <h1>RelayWeave</h1>
     </div>
@@ -88,28 +88,28 @@
       </a>
     </div>
 
-    <section class="metrics" data-views="overview" aria-label="Cluster summary">
-      <a class="card metric" href="#topology" style="--accent:var(--status-good)">
+    <section class="card metrics" data-views="overview" aria-label="Cluster summary">
+      <a class="metric" href="#topology">
         <div class="metric-top"><span class="metric-icon"><svg class="icon" aria-hidden="true"><use href="#icon-servers"/></svg></span><span class="metric-label">Online nodes</span></div>
         <strong id="total-nodes">—</strong><div class="metric-note" id="note-nodes">—</div>
       </a>
-      <a class="card metric" href="#topology" style="--accent:var(--series-1)">
+      <a class="metric" href="#topology">
         <div class="metric-top"><span class="metric-icon"><svg class="icon" aria-hidden="true"><use href="#icon-flow"/></svg></span><span class="metric-label">Active flows</span></div>
         <strong id="total-flows">—</strong><div class="metric-note" id="note-flows">—</div>
       </a>
-      <a class="card metric" href="#services" style="--accent:var(--accent-indigo)">
+      <a class="metric" href="#services">
         <div class="metric-top"><span class="metric-icon"><svg class="icon" aria-hidden="true"><use href="#icon-layers"/></svg></span><span class="metric-label">Services</span></div>
         <strong id="total-services">—</strong><div class="metric-note" id="note-services">—</div>
       </a>
-      <a class="card metric" id="metric-links" href="#analytics" style="--accent:var(--status-warning)">
+      <a class="metric" href="#analytics">
         <div class="metric-top"><span class="metric-icon"><svg class="icon" aria-hidden="true"><use href="#icon-link"/></svg></span><span class="metric-label">Usable links</span></div>
         <strong id="total-links">—</strong><div class="metric-note" id="note-links">—</div>
       </a>
-      <a class="card metric" href="#analytics" style="--accent:var(--series-5)">
+      <a class="metric" href="#analytics" style="--accent:var(--series-5)">
         <div class="metric-top"><span class="metric-icon"><svg class="icon" aria-hidden="true"><use href="#icon-rx"/></svg></span><span class="metric-label">Total RX</span></div>
         <strong id="total-rx">—</strong><div class="metric-note" id="note-rx">—</div>
       </a>
-      <a class="card metric" href="#analytics" style="--accent:var(--series-6)">
+      <a class="metric" href="#analytics" style="--accent:var(--series-6)">
         <div class="metric-top"><span class="metric-icon"><svg class="icon" aria-hidden="true"><use href="#icon-tx"/></svg></span><span class="metric-label">Total TX</span></div>
         <strong id="total-tx">—</strong><div class="metric-note" id="note-tx">—</div>
       </a>
@@ -151,7 +151,7 @@
       <section class="card chart-card" aria-labelledby="queue-heading">
         <div class="card-head">
           <span class="head-text"><h2 id="queue-heading"><svg class="icon" aria-hidden="true"><use href="#icon-pulse"/></svg>Queue delay</h2></span>
-          <select class="svc-select" id="node-select" aria-label="Queue delay Node"></select>
+          <select class="svc-select" id="node-select" aria-label="Queue delay node"></select>
           <div class="range-segmented" data-chart="chart-queue" role="group" aria-label="Queue chart time range"></div>
         </div>
         <div class="chart-toolbar">
@@ -192,7 +192,7 @@
           </select>
         </div>
         <div id="matrix-body"></div>
-        <div class="matrix-key"><span class="good">Healthy</span><span class="warning">Warning</span><span class="critical">Critical</span><span>Unavailable</span></div>
+        <div class="matrix-key"><span class="scale" id="matrix-scale"></span><span class="warning">Warning</span><span class="critical">Critical</span><span>Unavailable</span></div>
       </section>
       <section class="card ranks" data-views="analytics services">
         <div class="card-head">

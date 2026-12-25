@@ -7,6 +7,7 @@
 #include <array>
 #include <bit>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -195,7 +196,7 @@ class Benchmark
             failure = std::current_exception();
         }
         stopping_ = true;
-        for (auto &node : nodes_) co_await node->stop();
+        for (auto &node : nodes_) co_await node.stop();
         // A test receiver can still be inside its independent limiter or pause timer.
         // Keep pumping the executor before retrieving its result.
         auto pending = [](auto &f) { return f.valid() && f.wait_for(0s) != std::future_status::ready; };
@@ -213,15 +214,15 @@ class Benchmark
         }
         std::vector<std::weak_ptr<std::pmr::synchronized_pool_resource>> pools;
         for (const auto &node : nodes_)
-            pools.push_back(test_access::FlowProtocol_payload_pool_(*node));
+            pools.push_back(test_access::FlowProtocol_payload_pool_(node));
         for (auto &pair : pairs_)
         {
             pair.source.reset();
             pair.sink.reset();
         }
-        nodes_.clear();
-        // Let the final completion handler unwind and release its captured owners.
+        // Drain queued endpoint commands before destroying the protocols they borrow.
         co_await asio::post(asio::use_awaitable);
+        nodes_.clear();
         const bool released = std::ranges::all_of(pools, [](const auto &pool) { return pool.expired(); });
         metadata_["pool_resources_released_after_cleanup"] = released;
         if (!released && !failure) failure = std::make_exception_ptr(std::runtime_error("cleanup retained pool resources"));
@@ -245,13 +246,13 @@ class Benchmark
         return now >= end_ ? options_.rates.back() : options_.rates[index < 0 ? 0 : index];
     }
 
-    asio::awaitable<void> watch(std::shared_ptr<FlowProtocol> node)
+    asio::awaitable<void> watch(FlowProtocol &node)
     {
         try
         {
             for (;;)
             {
-                auto event = co_await node->receive_event();
+                auto event = co_await node.receive_event();
                 if (event.command == CtrlCommand::LinkReady)
                 {
                     ++ready_;
@@ -281,11 +282,11 @@ class Benchmark
             asio::ip::udp::socket udp_probe(io_, {ip, 0});
             const auto udp_port = udp_probe.local_endpoint().port();
             udp_probe.close();
-            auto node = std::make_shared<FlowProtocol>(io_.get_executor(), io_.get_executor(), std::to_string(i),
-                                                     address, tcp_port, address, udp_port);
-            nodes_.push_back(node);
-            node->links().start();
-            node->activate();
+            auto &journal = journals_.emplace_back(io_.get_executor());
+            auto &node = nodes_.emplace_back(io_.get_executor(), io_.get_executor(), std::to_string(i),
+                                             address, tcp_port, address, udp_port, journal);
+            node.links().start();
+            node.activate();
             watchers_.push_back(asio::co_spawn(io_, watch(node), asio::use_future));
         }
         if (!options_.network_control.empty())
@@ -302,10 +303,10 @@ class Benchmark
         {
             for (const auto [here, peer] : {std::pair{i, i + 1}, std::pair{i + 1, i}})
             {
-                const auto peer_port = test_access::LnkChannel_acceptor_(nodes_[peer]->links()).local_endpoint().port();
-                nodes_[here]->links().prepare({i + 1, 7, RelayProtocol::Tcp, std::to_string(peer),
+                const auto peer_port = test_access::LnkChannel_acceptor_(nodes_[peer].links()).local_endpoint().port();
+                nodes_[here].links().prepare({i + 1, 7, RelayProtocol::Tcp, std::to_string(peer),
                     "127.0.0." + std::to_string(peer + 1), "benchmark-link-" + std::to_string(i), peer_port, 0, here == i});
-                nodes_[here]->links().connect(i + 1);
+                nodes_[here].links().connect(i + 1);
             }
         }
         const auto timeout = Clock::now() + 5s;
@@ -321,11 +322,11 @@ class Benchmark
                 FlowSpec spec{id, 7, RelayProtocol::Tcp};
                 if (i) { spec.previous = i; spec.previous_peer = std::to_string(i - 1); }
                 if (i + 1 < nodes_.size()) { spec.next = i + 1; spec.next_peer = std::to_string(i + 1); }
-                nodes_[i]->prepare_flow(std::move(spec));
-                nodes_[i]->commit_flow(id);
+                nodes_[i].prepare_flow(std::move(spec));
+                nodes_[i].commit_flow(id);
             }
-            pairs_[id - 1].source = nodes_.front()->bind_stream_flow(7, id, false, io_.get_executor());
-            pairs_[id - 1].sink = nodes_.back()->bind_stream_flow(7, id, true, io_.get_executor());
+            pairs_[id - 1].source = nodes_.front().bind_stream_flow(7, id, false, io_.get_executor());
+            pairs_[id - 1].sink = nodes_.back().bind_stream_flow(7, id, true, io_.get_executor());
             if (options_.duplex)
             {
                 pairs_[options_.flows + id - 1].source = pairs_[id - 1].sink;
@@ -337,7 +338,7 @@ class Benchmark
             njson sockets = njson::array();
             for (unsigned i = 0; i + 1 < nodes_.size(); ++i)
             {
-                auto &socket = *test_access::LnkChannel_connections_(nodes_[i]->links()).at(i + 1)->socket;
+                auto &socket = *test_access::LnkChannel_connections_(nodes_[i].links()).at(i + 1)->socket;
                 const auto local = socket.local_endpoint(), remote = socket.remote_endpoint();
                 sockets.push_back({{"src", local.address().to_string()}, {"sport", local.port()},
                                    {"dst", remote.address().to_string()}, {"dport", remote.port()}});
@@ -360,7 +361,7 @@ class Benchmark
         njson listeners = njson::array();
         for (unsigned i = 1; i < nodes_.size(); ++i)
         {
-            const auto endpoint = test_access::LnkChannel_acceptor_(nodes_[i]->links()).local_endpoint();
+            const auto endpoint = test_access::LnkChannel_acceptor_(nodes_[i].links()).local_endpoint();
             listeners.push_back({{"address", endpoint.address().to_string()}, {"port", endpoint.port()}});
         }
         fs::create_directories(options_.network_control);
@@ -503,11 +504,11 @@ class Benchmark
                 << (cpu - previous_cpu) / dt * 100 << ',' << rss_bytes() << ',' << paused << ',' << healthy_delta * 8.0 / dt / 1e6;
             for (unsigned i = 0; i < nodes_.size(); ++i)
             {
-                const auto buffered = test_access::flow_buffered_bytes(*nodes_[i]);
+                const auto buffered = test_access::flow_buffered_bytes(nodes_[i]);
                 peak_buffers_[i] = std::max(peak_buffers_[i], buffered);
                 // Each active direction also permits one ordered FIN.
                 require(buffered <= pairs_.size() * (test_flow::window_bytes + LnkFrame::buffer_overhead), "Flow cache exceeded fixed windows");
-                for (const auto &[id, flow] : test_access::FlowProtocol_flows_(*nodes_[i]))
+                for (const auto &[id, flow] : test_access::FlowProtocol_flows_(nodes_[i]))
                     for (const auto &direction : flow->stream->directions)
                         require(direction.buffered_bytes <= test_flow::window_bytes + LnkFrame::buffer_overhead,
                                 "individual Flow direction exceeded its window");
@@ -611,7 +612,9 @@ class Benchmark
 
     asio::io_context &io_;
     Options options_;
-    std::vector<std::shared_ptr<FlowProtocol>> nodes_;
+    // Keep journal references stable as simulated nodes are added.
+    std::deque<NodeJournal> journals_;
+    std::deque<FlowProtocol> nodes_;
     std::vector<Pair> pairs_;
     std::vector<std::future<void>> workers_, watchers_;
     std::vector<std::string> errors_;

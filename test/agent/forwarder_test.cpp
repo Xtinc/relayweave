@@ -1,6 +1,7 @@
 #include "node_address_fixture.h"
+#include "tls_test_config.h"
 #include "agent_session.h"
-#include "forwarder.h"
+#include "relay_agent.h"
 #include "message.h"
 #include "member_access.h"
 #include "test_data.h"
@@ -21,7 +22,6 @@ TEST_MEMBER(AgentControl, service_locations_)
 TEST_MEMBER(Forwarder, datagram_forwards_)
 TEST_MEMBER(Forwarder, relays_)
 TEST_MEMBER(Forwarder, udp_opening_)
-TEST_MEMBER(Forwarder, active_tasks_)
 TEST_MEMBER(AgentSession, data)
 TEST_MEMBER(AgentSession, reason)
 TEST_MEMBER(AgentSession, changed)
@@ -128,7 +128,7 @@ void ready(Forwarder &owner, const ServerRoute &route, const Attached &session)
                                           njson{{"uuid", session.uuid}}));
 }
 
-asio::awaitable<void> exercise(std::shared_ptr<RelayAgent> &agent, asio::io_context &control, asio::io_context &transfer,
+asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asio::io_context &transfer,
                                asio::ssl::context &server_ssl, asio::ssl::context &client_ssl)
 {
     // Both contexts are pumped by one thread. Sessions still select through control_io.
@@ -136,22 +136,16 @@ asio::awaitable<void> exercise(std::shared_ptr<RelayAgent> &agent, asio::io_cont
     tcp::socket socket(transfer);
     co_await socket.async_connect(listener.local_endpoint(), asio::use_awaitable);
     auto peer = std::make_shared<TLSChannel>(co_await listener.async_accept(asio::use_awaitable), server_ssl,
-                                            TLSChannelRole::S);
-    auto channel = std::make_shared<TLSChannel>(std::move(socket), client_ssl, TLSChannelRole::C);
+                                            TLSChannelRole::S, test_tls::defaults);
+    auto channel = std::make_shared<TLSChannel>(std::move(socket), client_ssl, TLSChannelRole::C, test_tls::defaults);
     co_await await_transfers(peer->start({}), channel->start("localhost"));
-    AgentConfig config;
-    config.udp_idle_timeout = 400ms;
-    config.relay_open_timeout = 300ms;
-    config.forwards = {{"udp-test", "127.0.0.1", 0, RelayProtocol::Udp},
-                       {"udp-test", "127.0.0.1", 0, RelayProtocol::Udp}};
-    agent = std::make_shared<RelayAgent>(control, transfer, client_ssl, config);
-    auto &owner = *test_access::RelayAgent_forwarder_(*agent);
-    auto &connection = test_access::RelayAgent_connection_(*agent);
+    auto &owner = test_access::RelayAgent_forwarder_(agent);
+    auto &connection = test_access::RelayAgent_connection_(agent);
     test_access::NodeConnection_connected_(connection) = true;
     test_access::NodeConnection_channel_(connection) = channel;
     test_access::NodeConnection_node_id_(connection) = "node";
     test_access::NodeConnection_address_(connection) = "127.0.0.1";
-    auto &agent_control = test_access::RelayAgent_control_(*agent);
+    auto &agent_control = test_access::RelayAgent_control_(agent);
     test_access::AgentControl_running_(agent_control) = true;
     const ServiceKey service{"udp-test", RelayProtocol::Udp};
     test_access::AgentControl_service_locations_(agent_control)[service] = {0, "node", "127.0.0.1"};
@@ -174,6 +168,7 @@ asio::awaitable<void> exercise(std::shared_ptr<RelayAgent> &agent, asio::io_cont
     co_await a.async_send(asio::buffer(first), asio::use_awaitable);
     const auto pending = co_await command(*peer, CtrlCommand::RelayOpen);
     const auto request = pending.params->at("request_id").get<std::uint64_t>();
+    require(sessions.at(request).use_count() == 1, "Pending relay retained outside the session registry");
     auto waiting = sessions.at(request);
     auto &changed = test_access::AgentSession_changed(*waiting);
     const auto deadline = changed.expiry();
@@ -361,10 +356,6 @@ asio::awaitable<void> exercise(std::shared_ptr<RelayAgent> &agent, asio::io_cont
     owner.control_disconnected();
     owner.stop();
     owner.stop();
-    co_await owner.close();
-    co_await owner.close();
-    require(sessions.empty() && forwards[0].clients.empty() && forwards[1].clients.empty() &&
-                test_access::Forwarder_active_tasks_(owner) == 0, "Shutdown did not drain UDP resources");
     for (;;)
     {
         try
@@ -381,15 +372,9 @@ asio::awaitable<void> exercise(std::shared_ptr<RelayAgent> &agent, asio::io_cont
     }
     channel->disconnect();
     peer->disconnect();
-    co_await await_transfers(channel->async_disconnect(), peer->async_disconnect());
+    channel->disconnect();
+    peer->disconnect();
 
-    // Stop before the expiry coroutine starts must also drain without waiting for its timer.
-    config.udp_idle_timeout = 60s;
-    auto second = std::make_unique<Forwarder>(*agent, transfer.get_executor(), client_ssl, config);
-    second->start();
-    second->stop();
-    co_await second->close();
-    require(test_access::Forwarder_active_tasks_(*second) == 0, "Unstarted idle task prevented shutdown");
 }
 } // namespace
 
@@ -406,8 +391,12 @@ int main()
         client_ssl.use_certificate_chain_file((data / "tls_channel_test_client.pem").string());
         client_ssl.use_private_key_file((data / "tls_channel_test_client.key").string(), asio::ssl::context::pem);
         asio::io_context control(1), transfer(1);
-        // Keep the owner alive until pumping stops, including assertion failures in exercise().
-        std::shared_ptr<RelayAgent> agent;
+        AgentConfig config;
+        config.udp_idle_timeout = 400ms;
+        config.relay_open_timeout = 300ms;
+        config.forwards = {{"udp-test", "127.0.0.1", 0, RelayProtocol::Udp},
+                           {"udp-test", "127.0.0.1", 0, RelayProtocol::Udp}};
+        RelayAgent agent(control, transfer, client_ssl, config);
         auto result = asio::co_spawn(transfer, exercise(agent, control, transfer, server_ssl, client_ssl), asio::use_future);
         const auto deadline = std::chrono::steady_clock::now() + 8s;
         while (result.wait_for(0ms) != std::future_status::ready)
@@ -419,6 +408,21 @@ int main()
             transfer.run_for(1ms);
         }
         result.get();
+        transfer.restart();
+        transfer.run();
+        auto &owner = test_access::RelayAgent_forwarder_(agent);
+        const auto &forwards = test_access::Forwarder_datagram_forwards_(owner);
+        require(test_access::Forwarder_relays_(owner).empty() && forwards[0].clients.empty() && forwards[1].clients.empty(),
+                "Shutdown did not drain UDP resources");
+
+        // Stop before the expiry coroutine starts must also drain without waiting for its timer.
+        config.udp_idle_timeout = 60s;
+        Forwarder second(agent, transfer.get_executor(), client_ssl, config);
+        transfer.restart();
+        second.start();
+        second.stop();
+        transfer.run_for(1s);
+        require(transfer.stopped(), "Unstarted idle task prevented shutdown");
         std::cout << "[PASS] UDP first-packet buffering, endpoint isolation, opening capacity, idle and shutdown\n";
     }
     catch (const std::exception &error)

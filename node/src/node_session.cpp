@@ -5,11 +5,31 @@
 
 using Clock = std::chrono::steady_clock;
 
+namespace
+{
+// Report the first cleanup error only after the session has joined its data task.
+void try_cleanup(std::exception_ptr &error, auto &&action) noexcept
+{
+    try
+    {
+        action();
+    }
+    catch (...)
+    {
+        if (!error)
+            error = std::current_exception();
+    }
+}
+} // namespace
+
 NodeSession::NodeSession(RelayNode &node, RelayRequest &params, SRVTrafficPtr traffic)
     : node_(node), protocol_(params.protocol), service_(std::move(params.service)), request_id_(params.request_id),
       deadline_(Clock::now() + (protocol_ == RelayProtocol::Udp ? node.config_.datagram.setup_timeout
                                                                 : node.config_.tcp.setup_timeout)),
-      traffic_(std::move(traffic))
+      traffic_(std::move(traffic)),
+      transfer_(node.control_executor_, protocol_ == RelayProtocol::Udp
+                                            ? static_cast<RelayTransport &>(node.datagram_mgr_)
+                                            : node.tcp_pipeline_)
 {
 }
 
@@ -52,25 +72,16 @@ asio::cancellation_slot NodeSession::cancellation_slot() noexcept
     return cancellation_.slot();
 }
 
-void NodeSession::start_transfer(RelayTransport::Setup setup)
-{
-    stage_ = "bind";
-    RelayTransport &transport =
-        protocol_ == RelayProtocol::Udp ? static_cast<RelayTransport &>(*node_.datagram_mgr_) : *node_.tcp_pipeline_;
-    transfer_ = std::make_shared<SessionTransfer>(node_.control_executor_, transport, std::move(setup));
-    transfer_->start();
-}
-
 void NodeSession::authorize_attach(const RelayAttach &request, const AttachInfo &expected)
 {
-    if (Clock::now() >= deadline_ || protocol_ == RelayProtocol::Udp || !request.connection_id ||
+    if (close_reason_ || Clock::now() >= deadline_ || protocol_ == RelayProtocol::Udp || !request.connection_id ||
         request.ticket != expected.ticket)
     {
         return;
     }
     try
     {
-        transfer_->attach(request);
+        transfer_.attach(request);
     }
     catch (const std::exception &error)
     {
@@ -105,24 +116,25 @@ void NodeSession::mark_ready()
 
 void NodeSession::finish(std::exception_ptr failure)
 {
-    if (!close_reason_ && failure)
+    if (!close_reason_)
     {
-        if (progress_ != Progress::Ready && Clock::now() >= deadline_)
+        // Reject late attachments even if formatting the reason or logging throws.
+        auto &reason = close_reason_.emplace();
+        if (!failure)
         {
-            close_reason_ = multi() ? "relay establishment timed out" : "relay setup timed out";
+            reason = relay_stream_complete;
         }
         else
         {
-            close_reason_ = exception_description(failure);
+            if (progress_ != Progress::Ready && Clock::now() >= deadline_)
+                reason = multi() ? "relay establishment timed out" : "relay setup timed out";
+            else
+                reason = exception_description(failure);
+            node_.journal_.record(NodeJournal::Level::Error, "relay.failed",
+                                  {stage_, " · ", service_, "/", relay_protocol_name(protocol_)});
+            PROXY_ERROR_PRINT("Relay failed %s service=%s stage=%s reason=%s", relay_protocol_name(protocol_).data(),
+                              service_.c_str(), stage_.c_str(), reason.c_str());
         }
-        node_.journal_.record(NodeJournal::Level::Error, "relay.failed",
-                              {stage_, " · ", service_, "/", relay_protocol_name(protocol_)});
-        PROXY_ERROR_PRINT("Relay failed %s service=%s stage=%s reason=%s", relay_protocol_name(protocol_).data(),
-                          service_.c_str(), stage_.c_str(), close_reason_->c_str());
-    }
-    if (!close_reason_)
-    {
-        close_reason_ = relay_stream_complete;
     }
     if (progress_ == Progress::Ready)
     {
@@ -138,8 +150,9 @@ asio::awaitable<void> SingleSession::run()
     {
         if (!close_reason_)
         {
-            start_transfer({deadline_, std::move(traffic_), std::string(consumer_.peer())});
-            endpoint_ = std::get<AttachPair>(co_await transfer_->installed());
+            stage_ = "bind";
+            transfer_.start({deadline_, std::move(traffic_), std::string(consumer_.peer())});
+            endpoint_ = std::get<AttachPair>(co_await transfer_.installed());
             node_.bind_endpoint(*this);
         }
         if (!close_reason_)
@@ -151,8 +164,8 @@ asio::awaitable<void> SingleSession::run()
             offer["protocol"] = relay_protocol_name(protocol_);
             send_agent(producer_, CtrlMessage(CtrlCommand::RelayOffer, std::move(offer)));
             stage_ = "prepare";
-            udp_limits_ = co_await transfer_->prepared();
-            co_await transfer_->activate();
+            udp_limits_ = co_await transfer_.prepared();
+            co_await transfer_.activate();
         }
         if (!close_reason_)
         {
@@ -162,7 +175,7 @@ asio::awaitable<void> SingleSession::run()
             }
             ready_agents();
             mark_ready();
-            co_await transfer_->transfer();
+            co_await transfer_.transfer();
         }
     }
     catch (...)
@@ -170,12 +183,12 @@ asio::awaitable<void> SingleSession::run()
         failure = std::current_exception();
     }
     co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
-    finish(failure);
-    if (transfer_)
-    {
-        co_await transfer_->stop();
-    }
-    close_agents();
+    std::exception_ptr cleanup_error;
+    try_cleanup(cleanup_error, [&] { finish(failure); });
+    co_await transfer_.stop();
+    try_cleanup(cleanup_error, [&] { close_agents(); });
+    if (cleanup_error)
+        std::rethrow_exception(cleanup_error);
 }
 
 void SingleSession::control_disconnected(const AgentPeer &session)
@@ -190,7 +203,7 @@ void SingleSession::invalidate(std::uint64_t, std::string reason)
 {
     for (const auto *route : {&consumer_, &producer_})
     {
-        if (!route->node.empty() && (!reason.empty() || !node_.topology_->members().contains(route->node)))
+        if (!route->node.empty() && (!reason.empty() || !node_.topology_.members().contains(route->node)))
         {
             cancel("control", reason.empty() ? "Agent primary disconnected" : std::move(reason));
             return;
@@ -219,7 +232,7 @@ void SingleSession::handle_cancel(CtrlCommand command, const AgentPeer &session,
 void SingleSession::handle_attach(const AgentPeer &session, const RelayAttach &request)
 {
     const bool producer = request.role == RelayAttach::Producer;
-    if (!close_reason_ && (producer ? producer_ : consumer_) == session)
+    if ((producer ? producer_ : consumer_) == session)
     {
         authorize_attach(request, producer ? endpoint_.producer : endpoint_.consumer);
     }
@@ -294,7 +307,7 @@ asio::awaitable<void> MultiSession::run()
                 const auto submitted_epoch = epoch_;
                 const auto flow = co_await asio::co_spawn(
                     node_.control_executor_,
-                    node_.nodelink_mgr_->open_flow(path_, protocol_ == RelayProtocol::Udp ? RelayProtocol::Udp
+                    node_.nodelink_mgr_.open_flow(path_, protocol_ == RelayProtocol::Udp ? RelayProtocol::Udp
                                                                                           : RelayProtocol::Tcp),
                     asio::cancel_at(deadline_, asio::use_awaitable));
                 if (!flow)
@@ -311,7 +324,7 @@ asio::awaitable<void> MultiSession::run()
                 }
                 epoch_ = flow.epoch;
                 flow_id_ = flow.id;
-                if (close_reason_ || epoch_ != submitted_epoch || epoch_ != node_.topology_->epoch())
+                if (close_reason_ || epoch_ != submitted_epoch || epoch_ != node_.topology_.epoch())
                 {
                     throw std::runtime_error("route epoch changed or request cancelled");
                 }
@@ -334,37 +347,40 @@ asio::awaitable<void> MultiSession::run()
         failure = std::current_exception();
     }
     co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
-    finish(failure);
-    close_agents();
+    std::exception_ptr cleanup_error;
+    try_cleanup(cleanup_error, [&] { finish(failure); });
+    try_cleanup(cleanup_error, [&] { close_agents(); });
     // The Consumer can reuse its request ID as soon as it receives the terminal reply.
     // The endpoint, Flow and capacity remain owned until their tasks finish draining.
     node_.release_request(*this);
     if (progress_ >= Progress::PeerOpened && !from_peer_)
     {
-        send_peer(CtrlCommand::RelayPeerClose, njson{{"stage", stage_}, {"reason", *close_reason_}});
+        try_cleanup(cleanup_error, [&] {
+            send_peer(CtrlCommand::RelayPeerClose, njson{{"stage", stage_}, {"reason", *close_reason_}});
+        });
     }
-    if (transfer_)
-    {
-        co_await transfer_->stop();
-    }
+    co_await transfer_.stop();
     if (ingress_ && flow_id_)
     {
         try
         {
-            co_await node_.nodelink_mgr_->close_flow(epoch_, flow_id_);
+            co_await node_.nodelink_mgr_.close_flow(epoch_, flow_id_);
         }
         catch (const std::exception &error)
         {
             PROXY_DEBUG_PRINT("Relay Flow cleanup reason=%s", error.what());
         }
     }
+    if (cleanup_error)
+        std::rethrow_exception(cleanup_error);
 }
 
 asio::awaitable<void> MultiSession::establish_and_transfer()
 {
-    start_transfer({deadline_, std::move(traffic_), std::move(accessor_), &node_.nodelink_mgr_->protocol(),
+    stage_ = "bind";
+    transfer_.start({deadline_, std::move(traffic_), std::move(accessor_), node_.nodelink_mgr_.protocol(),
                     epoch_, flow_id_, ingress_ ? RelayAttach::Consumer : RelayAttach::Producer});
-    endpoint_ = std::get<AttachInfo>(co_await transfer_->installed());
+    endpoint_ = std::get<AttachInfo>(co_await transfer_.installed());
     node_.bind_endpoint(*this);
     if (close_reason_)
     {
@@ -373,7 +389,7 @@ asio::awaitable<void> MultiSession::establish_and_transfer()
     progress_ = Progress::AgentNotified;
     notify_agents();
     stage_ = "prepare";
-    const auto access = co_await transfer_->prepared();
+    const auto access = co_await transfer_.prepared();
     udp_limits_ = ingress_ ? udp_limits_.intersect(access) : access;
     if (close_reason_)
     {
@@ -398,7 +414,7 @@ asio::awaitable<void> MultiSession::establish_and_transfer()
             co_return;
         }
     }
-    co_await transfer_->activate();
+    co_await transfer_.activate();
     if (close_reason_)
     {
         co_return;
@@ -416,7 +432,7 @@ asio::awaitable<void> MultiSession::establish_and_transfer()
     }
     ready_agents();
     mark_ready();
-    co_await transfer_->transfer();
+    co_await transfer_.transfer();
     send_peer(CtrlCommand::RelayPeerFinished, njson::object());
     changed_.expires_after(node_.config_.channel.disconnect_timeout);
     while (!peer_finished_ && !close_reason_)
@@ -431,7 +447,7 @@ asio::awaitable<void> MultiSession::establish_and_transfer()
 
 asio::awaitable<void> MultiSession::watch_flow()
 {
-    const auto reason = co_await node_.nodelink_mgr_->wait_flow_closed(epoch_, flow_id_);
+    const auto reason = co_await node_.nodelink_mgr_.wait_flow_closed(epoch_, flow_id_);
     if (!close_reason_)
     {
         stage_ = "flow";
@@ -450,7 +466,7 @@ void MultiSession::control_disconnected(const AgentPeer &session)
 void MultiSession::invalidate(std::uint64_t epoch, std::string reason)
 {
     if (!reason.empty() || epoch_ != epoch ||
-        (!agent_.node.empty() && !node_.topology_->members().contains(agent_.node)))
+        (!agent_.node.empty() && !node_.topology_.members().contains(agent_.node)))
     {
         cancel("control", reason.empty() ? "flow epoch changed" : std::move(reason));
     }
@@ -475,7 +491,7 @@ void MultiSession::handle_cancel(CtrlCommand command, const AgentPeer &session, 
 
 void MultiSession::handle_attach(const AgentPeer &session, const RelayAttach &request)
 {
-    if (!close_reason_ && agent_ == session && request.role == (ingress_ ? RelayAttach::Consumer : RelayAttach::Producer))
+    if (agent_ == session && request.role == (ingress_ ? RelayAttach::Consumer : RelayAttach::Producer))
     {
         authorize_attach(request, endpoint_);
     }
@@ -574,31 +590,32 @@ void MultiSession::send_peer(CtrlCommand command, njson params) const
 {
     params["epoch"] = epoch_;
     params["flow_id"] = flow_id_;
-    if (node_.cluster_mgr_->send(peer_, CtrlMessage(command, std::move(params))) != ClusterMgr::SendResult::Submitted &&
+    if (node_.cluster_mgr_.send(peer_, CtrlMessage(command, std::move(params))) != ClusterMgr::SendResult::Submitted &&
         command != CtrlCommand::RelayPeerClose)
     {
         throw std::runtime_error("peer control submission failed");
     }
 }
 
-SessionTransfer::SessionTransfer(asio::any_io_executor control, RelayTransport &transport,
-                                 RelayTransport::Setup setup)
-    : executor_(transport.executor()), transport_(transport), setup_(std::move(setup)), events_(std::move(control), 5),
-      authorizations_(executor_, 2), proceed_(executor_, 1)
+SessionTransfer::SessionTransfer(asio::any_io_executor control, RelayTransport &transport)
+    : transport_(transport), events_(std::move(control), 5),
+      authorizations_(transport.executor(), 2), proceed_(transport.executor(), 1)
 {
 }
 
-void SessionTransfer::start()
+void SessionTransfer::start(RelayTransport::Setup setup)
 {
-    assert(state_ == State::Created);
-    asio::co_spawn(executor_, run(),
+    assert(!running_);
+    deadline_ = setup.deadline;
+    // Binding the control executor also makes co_spawn dispatch cancellation to the data executor.
+    auto completed = [this](std::exception_ptr error) {
+        running_ = false;
+        events_.try_send(error, Event{Event::Stopped});
+    };
+    asio::co_spawn(transport_.executor(), run(std::move(setup)),
                    asio::bind_executor(events_.get_executor(),
-                                       asio::bind_cancellation_slot(
-                                           cancellation_.slot(), [self = shared_from_this()](std::exception_ptr error) {
-                                               self->state_ = State::Stopped;
-                                               self->events_.try_send(error, Event{Event::Stopped});
-                                           })));
-    state_ = State::Running;
+                                       asio::bind_cancellation_slot(cancellation_.slot(), std::move(completed))));
+    running_ = true;
 }
 
 asio::awaitable<AttachResult> SessionTransfer::installed()
@@ -623,7 +640,7 @@ asio::awaitable<void> SessionTransfer::transfer()
 
 void SessionTransfer::attach(const RelayAttach &request)
 {
-    if (state_ != State::Running)
+    if (!running_)
     {
         return;
     }
@@ -651,7 +668,7 @@ asio::awaitable<SessionTransfer::Event> SessionTransfer::wait(Event::Type expect
     Event event;
     if (expected != Event::Finished)
     {
-        event = co_await events_.async_receive(asio::cancel_at(setup_.deadline, asio::use_awaitable));
+        event = co_await events_.async_receive(asio::cancel_at(deadline_, asio::use_awaitable));
     }
     else
     {
@@ -663,16 +680,12 @@ asio::awaitable<SessionTransfer::Event> SessionTransfer::wait(Event::Type expect
 
 asio::awaitable<void> SessionTransfer::stop()
 {
-    if (state_ == State::Created)
+    if (!running_)
     {
         co_return;
     }
-    if (state_ == State::Running)
-    {
-        state_ = State::Stopping;
-        asio::post(executor_, [self = shared_from_this()] { self->cancellation_.emit(asio::cancellation_type::all); });
-    }
-    while (state_ != State::Stopped)
+    cancellation_.emit(asio::cancellation_type::all);
+    while (running_)
     {
         co_await events_.async_receive(use_nothrow_awaitable);
     }
@@ -685,19 +698,19 @@ void SessionTransfer::publish(Event event)
     (void)sent;
 }
 
-asio::awaitable<void> SessionTransfer::run()
+asio::awaitable<void> SessionTransfer::run(RelayTransport::Setup setup)
 {
     std::uint64_t uuid = 0;
     std::exception_ptr failure;
     try
     {
-        if (Clock::now() >= setup_.deadline)
+        if (Clock::now() >= setup.deadline)
         {
             throw asio::system_error(asio::error::operation_aborted);
         }
-        if (setup_.flow_protocol)
+        if (setup.flow_protocol)
         {
-            const auto endpoint = transport_.install_remote_pair(setup_.role);
+            const auto endpoint = transport_.install_remote_pair(setup.role);
             uuid = endpoint.uuid;
             publish({Event::Installed, endpoint});
         }
@@ -710,11 +723,11 @@ asio::awaitable<void> SessionTransfer::run()
         UdpLimits limits;
         {
             ScopeGuard close_authorizations([this] { authorizations_.close(); });
-            limits = co_await transport_.prepare_pair(uuid, authorizations_, setup_);
+            limits = co_await transport_.prepare_pair(uuid, authorizations_, setup);
         }
         publish({.type = Event::Prepared, .limits = limits});
         co_await proceed_.async_receive(asio::use_awaitable);
-        if (Clock::now() >= setup_.deadline)
+        if (Clock::now() >= setup.deadline)
         {
             throw asio::system_error(asio::error::operation_aborted);
         }
@@ -731,7 +744,6 @@ asio::awaitable<void> SessionTransfer::run()
     {
         failure = std::current_exception();
     }
-    co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
     proceed_.close();
     if (uuid)
     {

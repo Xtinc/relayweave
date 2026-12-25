@@ -1,5 +1,6 @@
 #ifndef RELAYWEAVE_LNK_CHANNEL_H
 #define RELAYWEAVE_LNK_CHANNEL_H
+#include "node_journal.h"
 #include "fair_queue.h"
 #include "tls_channel.h"
 #include <algorithm>
@@ -179,7 +180,8 @@ class LnkChannel
 {
   public:
     LnkChannel(FlowProtocol &protocol, asio::any_io_executor executor, std::string node_id, std::string tcp_address,
-               std::uint16_t tcp_port, std::string udp_address, std::uint16_t udp_port);
+               std::uint16_t tcp_port, std::string udp_address, std::uint16_t udp_port,
+               NodeJournal &journal);
     void start();
     void rollback() noexcept;
     void prepare(LinkSpec spec);
@@ -211,6 +213,7 @@ class LnkChannel
 
     void process(NodeLink &link, const LnkFrameHeader &header, PooledBuffer payload);
     asio::awaitable<void> accept_loop();
+    void record_failure(asio::ip::address_v4 source, std::string_view reason);
     asio::awaitable<void> accept(std::unique_ptr<tcp::socket> socket, asio::ip::address_v4 source);
     asio::awaitable<void> prepare_udp(std::shared_ptr<NodeLink> link);
     asio::awaitable<void> establish(std::shared_ptr<NodeLink> link);
@@ -226,6 +229,7 @@ class LnkChannel
     std::string node_id_;
     tcp::acceptor acceptor_;
     PeerBlacklist blacklist_{"nodelink-tcp"};
+    NodeJournal &journal_;
     udp::socket udp_socket_;
     std::string tcp_address_;
     std::string udp_address_;

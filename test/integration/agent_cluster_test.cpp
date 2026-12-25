@@ -1,4 +1,5 @@
 #include "node_address_fixture.h"
+#include "tls_test_config.h"
 #include "test_data.h"
 #include "node_test_config.h"
 #include "relay_agent.h"
@@ -7,6 +8,7 @@
 #include <array>
 #include <asio/experimental/awaitable_operators.hpp>
 #include <chrono>
+#include <deque>
 #include <filesystem>
 #include <future>
 #include <iostream>
@@ -53,16 +55,6 @@ std::uint16_t unused_port(asio::io_context &io, std::set<std::uint16_t> &used)
     }
 }
 
-TLSChannelConfig channel_config()
-{
-    TLSChannelConfig config;
-    config.handshake_timeout = 1s;
-    config.disconnect_timeout = 200ms;
-    config.heartbeat_interval = 100ms;
-    config.heartbeat_timeout = 2s;
-    return config;
-}
-
 NodeConfig server_config(std::string node_id, ClusterConfig::Role role, std::uint16_t cluster_port,
                            std::uint16_t control_port, std::uint16_t transfer_port)
 {
@@ -77,7 +69,7 @@ NodeConfig server_config(std::string node_id, ClusterConfig::Role role, std::uin
     config.tcp.port = transfer_port;
     config.datagram.address = "127.0.0.1";
     config.datagram.port = 0;
-    config.channel = channel_config();
+    config.channel = test_tls::cluster;
     return config;
 }
 
@@ -90,7 +82,7 @@ AgentConfig client_config(std::uint16_t control_port)
     config.reconnect_initial_delay = 50ms;
     config.reconnect_max_delay = 200ms;
     config.relay_open_timeout = 2s;
-    config.channel = channel_config();
+    config.channel = test_tls::cluster;
     return config;
 }
 
@@ -155,7 +147,7 @@ asio::awaitable<std::shared_ptr<TLSChannel>> open_control(asio::ssl::context &co
 {
     tcp::socket socket(co_await asio::this_coro::executor);
     co_await socket.async_connect({asio::ip::address_v4::loopback(), port}, asio::use_awaitable);
-    auto channel = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::C, channel_config());
+    auto channel = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::C, test_tls::cluster);
     co_await channel->start("127.0.0.1");
     channel->send(CtrlMessage{"server.identify", njson::object()});
     require((co_await channel->async_receive(1s)).command == "server.identified",
@@ -232,8 +224,8 @@ asio::awaitable<void> verify_cluster_status(asio::ssl::context &context, std::ui
                 master_reports.at("slave").at("services").size() == 1 &&
                 master_reports.at("slave").at("services").at(0).at("service") == "service-b",
             "Cluster status did not include the registered service traffic");
-    co_await master->async_disconnect();
-    co_await slave->async_disconnect();
+    master->disconnect();
+    slave->disconnect();
 }
 
 asio::awaitable<njson> query_topology(const std::shared_ptr<TLSChannel> &channel, std::uint64_t request_id)
@@ -260,7 +252,7 @@ asio::awaitable<void> verify_topology(asio::ssl::context &context, std::uint16_t
         auto channel = co_await open_control(context, port);
         const auto snapshot = co_await query_topology(channel, 81);
         require(snapshot.at("nodes").size() == 2, "Topology snapshot did not contain both Nodes");
-        co_await channel->async_disconnect();
+        channel->disconnect();
     }
 }
 
@@ -270,7 +262,7 @@ asio::awaitable<void> discovery_peer(tcp::acceptor &acceptor, asio::ssl::context
     using namespace asio::experimental::awaitable_operators;
     auto upstream = co_await open_control(client_context, service_port);
     auto socket = co_await acceptor.async_accept(asio::use_awaitable);
-    auto channel = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::S, channel_config());
+    auto channel = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::S, test_tls::cluster);
     co_await channel->start({});
     std::uint64_t previous_request = 0;
     auto location = [&](std::uint64_t request, bool available) {
@@ -324,8 +316,8 @@ asio::awaitable<void> discovery_peer(tcp::acceptor &acceptor, asio::ssl::context
     catch (const std::exception &)
     {
     }
-    co_await upstream->async_disconnect();
-    co_await channel->async_disconnect();
+    upstream->disconnect();
+    channel->disconnect();
 }
 
 asio::awaitable<void> verify_discovery(asio::ssl::context &context, std::uint16_t entry_port)
@@ -336,7 +328,7 @@ asio::awaitable<void> verify_discovery(asio::ssl::context &context, std::uint16_
     {
         tcp::socket socket(executor);
         co_await socket.async_connect({asio::ip::address_v4::loopback(), entry_port}, asio::use_awaitable);
-        session = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::C, channel_config());
+        session = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::C, test_tls::cluster);
         co_await session->start("127.0.0.1");
     }
     // Request IDs are local to each client: identical IDs must not mix sessions.
@@ -358,7 +350,7 @@ asio::awaitable<void> verify_discovery(asio::ssl::context &context, std::uint16_
         require(!params.contains("port"), "Service location retained an unused control port");
         require(!params.contains("source") && !params.contains("session_id") &&
                     !params.contains("requester_node"), "Internal routing fields leaked to client");
-        co_await sessions[index]->async_disconnect();
+        sessions[index]->disconnect();
     }
 }
 } // namespace
@@ -396,14 +388,15 @@ int main()
         asio::co_spawn(transfer_io, echo_loop(echo_a), asio::detached);
         asio::co_spawn(transfer_io, echo_loop(echo_b), asio::detached);
 
-        auto master = std::make_shared<RelayNode>(
+        std::deque<RelayNode> nodes;
+        auto &master = nodes.emplace_back(
             control_io, transfer_io, udp_io, cluster_data.io, server_context,
             server_config("master", ClusterConfig::Role::Master, cluster_port, control_a, transfer_a));
-        auto slave = std::make_shared<RelayNode>(
+        auto &slave = nodes.emplace_back(
             control_io, transfer_io, udp_io, cluster_data.io, server_context,
             server_config("slave", ClusterConfig::Role::Slave, cluster_port, control_b, transfer_b));
-        master->start();
-        slave->start();
+        master.start();
+        slave.start();
 
         auto producer_a_config = client_config(control_a);
         producer_a_config.services.push_back(
@@ -417,68 +410,52 @@ int main()
         consumer_config.forwards.push_back(
             AgentForwardConfig{"service-b", "127.0.0.1", forward_b, RelayProtocol::Tcp});
 
-        auto producer_a = std::make_shared<RelayAgent>(control_io, transfer_io, client_context,
-                                                      std::move(producer_a_config));
-        auto producer_b = std::make_shared<RelayAgent>(control_io, transfer_io, client_context,
-                                                      std::move(producer_b_config));
-        auto consumer =
-            std::make_shared<RelayAgent>(control_io, transfer_io, client_context, std::move(consumer_config));
-        std::shared_ptr<RelayAgent> recovery_client;
-        producer_a->start();
-        producer_b->start();
-        consumer->start();
+        std::deque<RelayAgent> agents;
+        auto add_agent = [&](AgentConfig config) -> RelayAgent & {
+            return agents.emplace_back(control_io, transfer_io, client_context, std::move(config));
+        };
+        add_agent(std::move(producer_a_config)).start();
+        auto &producer_b = add_agent(std::move(producer_b_config));
+        producer_b.start();
+        add_agent(std::move(consumer_config)).start();
 
         std::thread control_thread([&] { control_io.run(); });
         std::thread transfer_thread([&] { transfer_io.run(); });
         std::thread udp_thread([&] { udp_io.run(); });
         auto cleanup = [&]() noexcept {
-            const auto stop_agent = [&](auto &agent) noexcept {
-                if (!agent)
-                    return;
+            for (auto it = agents.rbegin(); it != agents.rend(); ++it)
+            {
                 try
                 {
-                    agent->stop();
+                    it->stop();
                 }
                 catch (...)
                 {
                 }
-            };
-            const auto stop_node = [](auto &node) noexcept {
-                if (!node)
-                    return;
+            }
+            for (auto it = nodes.rbegin(); it != nodes.rend(); ++it)
+            {
                 try
                 {
-                    node->stop();
+                    it->stop();
                 }
                 catch (...)
                 {
                 }
-            };
-
-            stop_agent(recovery_client);
-            stop_agent(consumer);
-            stop_agent(producer_b);
-            stop_agent(producer_a);
-            stop_node(slave);
-            stop_node(master);
+            }
             asio::post(transfer_io, [&] {
                 asio::error_code ignored;
                 echo_a.close(ignored);
                 echo_b.close(ignored);
             });
 
-            recovery_client.reset();
-            consumer.reset();
-            producer_b.reset();
-            producer_a.reset();
-            slave.reset();
-            master.reset();
-            control_work.reset();
             transfer_work.reset();
             udp_work.reset();
-            if (control_thread.joinable()) control_thread.join();
             if (transfer_thread.joinable()) transfer_thread.join();
             if (udp_thread.joinable()) udp_thread.join();
+            cluster_data.join();
+            control_work.reset();
+            if (control_thread.joinable()) control_thread.join();
         };
         ScopeGuard cleanup_guard([&cleanup]() noexcept { cleanup(); });
 
@@ -542,30 +519,27 @@ int main()
         };
 
         // Recover through ordinary service discovery while the primary is online.
-        slave->stop();
-        slave = std::make_shared<RelayNode>(
+        slave.stop();
+        nodes.emplace_back(
             control_io, transfer_io, udp_io, cluster_data.io, server_context,
-            server_config("slave", ClusterConfig::Role::Slave, cluster_port, control_b, transfer_b));
-        slave->start();
+            server_config("slave", ClusterConfig::Role::Slave, cluster_port, control_b, transfer_b)).start();
         wait_for_service(forward_b, "Slave recovery");
         wait_for_cluster("Slave cluster recovery");
 
-        master->stop();
-        master = std::make_shared<RelayNode>(
+        master.stop();
+        nodes.emplace_back(
             control_io, transfer_io, udp_io, cluster_data.io, server_context,
-            server_config("master", ClusterConfig::Role::Master, cluster_port, control_a, transfer_a));
-        master->start();
+            server_config("master", ClusterConfig::Role::Master, cluster_port, control_a, transfer_a)).start();
         wait_for_service(forward_a, "Entry recovery");
         wait_for_cluster("Cluster recovery");
 
         // Move B to the entry node while its old server stays connected.
-        producer_b->stop();
+        producer_b.stop();
         auto migrated_config = client_config(control_a);
         migrated_config.services.push_back(
             AgentServiceConfig{"service-b", "127.0.0.1", target_b, RelayProtocol::Tcp});
-        producer_b = std::make_shared<RelayAgent>(control_io, transfer_io, client_context,
-                                                std::move(migrated_config));
-        asio::post(control_io, [producer_b] { producer_b->start(); });
+        auto &replacement = add_agent(std::move(migrated_config));
+        asio::post(control_io, asio::use_future([&replacement] { replacement.start(); })).get();
         // Synchronize with producer shutdown and registration before testing the old route.
         std::this_thread::sleep_for(500ms);
         wait_for_service(forward_b, "Service migration");
@@ -579,13 +553,11 @@ int main()
         auto recovery_config = client_config(discovery_acceptor.local_endpoint().port());
         recovery_config.forwards.push_back(
             AgentForwardConfig{"service-b", "127.0.0.1", recovery_forward, RelayProtocol::Tcp});
-        recovery_client = std::make_shared<RelayAgent>(control_io, transfer_io, client_context,
-                                                       std::move(recovery_config));
-        asio::post(control_io, [recovery_client] { recovery_client->start(); });
+        auto &recovery_client = add_agent(std::move(recovery_config));
+        asio::post(control_io, asio::use_future([&recovery_client] { recovery_client.start(); })).get();
         wait_for_service(recovery_forward, "Unavailable Node and stale discovery response");
-        recovery_client->stop();
+        recovery_client.stop();
         discovery_task.get();
-        recovery_client.reset();
 
         cleanup();
         cleanup_guard.dismiss();
