@@ -8,12 +8,12 @@
 | 目录 | 内容 | CTest 标签 |
 |---|---|---|
 | `common/` | 双索引容器、LRU、缓冲池、AsyncEvent、令牌桶、流量计数 | `common`、`unit` |
-| `protocol/` | 控制/二进制编解码、节点事件日志、mTLS、FlowProtocol/NodeLink、Stream/Datagram 端点、TCP/TLS/UDP 复制 | `protocol`，按用例区分 `unit` / `integration` |
+| `protocol/` | 控制/二进制编解码、节点事件日志、mTLS、FlowProtocol/NodeLink、Stream/Datagram 端点、TCP/TLS/UDP/DTLS 复制 | `protocol`，按用例区分 `unit` / `integration` |
 | `route/` | 链路质量、路径算法、DNS 探测生命周期、真实 ICMP | `routing`，真实 ICMP 另标 `icmp` |
 | `agent/` | Agent/Session/Forwarder 生命周期、唯一主控制连接、路由组装和缓存 | `agent`，路由相关另标 `routing` |
 | `node/` | 配置/统计、服务注册与会话注销、启动停止、集群控制、共享 NodeLink、Flow、UDP session 路由、拓扑 | `node`，集群相关另标 `cluster` |
 | `proxy/` | HTTP、CONNECT、SOCKS5 TCP/UDP、报文边界与关联隔离、配置默认值和容量上限、408/504 超时、停止与监听回滚。Linux 非共享库构建另测 DNS 合并、独立超时和双栈回退 | `proxy`、`integration` |
-| `integration/` | 单/多节点 TCP/TLS/UDP、恢复、迁移及 Proxy 完整链路 | `end_to_end`、`integration` |
+| `integration/` | 单/多节点 TCP/TLS/UDP/DTLS、恢复、迁移及 Proxy 完整链路 | `end_to_end`、`integration` |
 | `deployment/` | Deb 维护脚本与依赖、CPack ZIP 布局、签发与加密备份、证书安装及回滚 | `deployment`、`integration` |
 | `tools/` | ICMP/TLS 手动诊断、真实 Dashboard 服务 smoke | 手动运行，不注册 CTest |
 | `support/` | 公共夹具和资源定位 | 不单独运行 |
@@ -83,11 +83,11 @@ cmake --build build --target test_icmp test_probe_integration test_udp_relay_int
 test/integration/path_mtu_linux.sh build
 ```
 
-脚本仅修改临时网络命名空间。先将回环 MTU 降到 1300，断言 ICMP 探测值并运行单跳和多跳中继，覆盖新旧协议与双向最大数据报。然后恢复到 1500、关闭分段与聚合卸载，静默丢弃超过 1300 字节的 ICMP、TCP 和指定中继地址的 UDP 包。再次运行中继测试，检查 ICMP 超限计数大于零，TCP 和中继 UDP 超限计数均为零。
+脚本仅修改临时网络命名空间。先将回环 MTU 降到 1300，断言 ICMP 探测值并运行单跳和多跳中继，覆盖 UDP、DTLS 与双向最大数据报。然后恢复到 1500、关闭分段与聚合卸载，静默丢弃超过 1300 字节的 ICMP、TCP 和指定中继地址的 UDP 包。再次运行中继测试，检查 ICMP 超限计数大于零，TCP 和中继 UDP 超限计数均为零。
 
 大包超时期间，脚本检查连续 4 次小包质量采样均能成功，并确认 PMTU 为 1300。随后在约 100 ms RTT、超过 1100 字节的 ICMP 静默丢包条件下，连续发起 100 次即时查询及三次带时限查询。短时限调用者应在探测完成前返回 576，另外两个等待整批探测结束后获得 1100。计数器应只观察到一次 40 字节请求和一次 1500 字节请求。
 
-最后丢弃全部 ICMP，验证首次连接和立即重连均采用 576 字节，检查 TCP 两端的 MSS 和普通 Echo 超时耗时。另验证短时限探测独立超时、沉默目标不影响后续发送、关闭时取消的探测不计丢包。重新启动测试进程，验证冷缓存和 576 字节保守上限下的 TLS 控制连接及 UDP 中继，并确认普通 Echo 无应答时不再发送尺寸探测包。
+最后丢弃全部 ICMP，验证首次连接和立即重连均采用 576 字节，检查 TCP 两端的 MSS 和普通 Echo 超时耗时。另验证短时限探测独立超时、沉默目标不影响后续发送、关闭时取消的探测不计丢包。重新启动测试进程，验证冷缓存和 576 字节保守上限下的 TLS 控制连接及 UDP/DTLS 中继，并确认普通 Echo 无应答时不再发送尺寸探测包。
 
 ### 异构多跳与建连时的固定分片大小
 
@@ -131,13 +131,15 @@ python3 test/integration/path_mtu_chain.py build
 - 单节点集成（`relay_integration`）：前半段直接验证控制连接，后半段构造 Agent 做端到端转发。TCP 精确计数在同一有限期限内查询，客户端收包不作为发送完成计费的同步屏障。
 - Agent UDP（`forwarder`、`udp_relay_integration`、`relay_paths`）：单次首包与空首包缓存、建立期间后续包丢弃；同 IP 不同端口、不同 IP、多个监听器与多跳的独立会话及延迟回包；建立并发上限、建立超时、双向 idle、服务变更和停止排空。
 - `udp_relay` 验证双向分片大小固定、首包为业务分片及单字节末片。通过回环套接字检查乱序与重复、超长和无效分片、空包和单片直通、序号回绕、长时间只发小包后恢复分片、两个大报文交错分片按收齐顺序交付、第三个大报文淘汰最旧重组，以及连续缺片后立即交付 131 片的最大报文。
+- `dtls_relay` 使用真实回环 UDP 与双向 RPK。丢弃首个 ClientHello 和服务确认，检查早到业务包不改变重试和超时，跨片发送不重置截止时间。Linux 还用本地数据报套接字填满发送队列，验证握手、服务请求重试、首次确认受阻时的超时和主动取消，以及转发后迟到确认与分片发送的缓冲隔离。数据阶段覆盖密文篡改、重放、记录逆序、缺片后继续交付、最低 MTU 下 132 片重组和超限拒绝。
+- `dtls_relay_integration` 与 `udp_relay_integration` 复用同一组单节点场景，覆盖 16,376 和 16,377 字节记录边界、最大报文、空包、多客户端和空闲回收。`relay_paths` 覆盖多跳和路径回退。运行 `ctest --test-dir build -R 'dtls|udp_relay|tls_rpk|relay_paths' --output-on-failure` 可复测。基准 `benchmark_udp_relay` 同时输出 UDP、DTLS 往返和饱和负载结果，DTLS 握手与服务确认另计。
 - UDP 复制：零长度、4097 字节及最大合法载荷双向保持原样；短头、错误 session、超限包丢弃后仍能处理后续包；两侧 I/O 失败都能排空。`udp_session_routing` 在有界期限内查询精确计数，不将客户端收包当作发送完成统计的屏障；成功和断言失败都先排空 Node 再退出执行器线程，保留原始错误；活动会话的空取消原因不会被后续非空取消或清理错误覆盖。
 - Flow 流控（`lnk_flow_control`）：按本地 TCP 准入、数量上限、UDP 丢包、信用批次、真实 wire 和三跳恢复归类。
   空、1 字节及 257 字节 DATA 按实际长度分配，在三跳双向连续发送超过初始窗口，验证信用扣还、本地占额释放、DATA/FIN 顺序与排空。
   `pooled_buffer` 验证移动、自移动、空载荷和原尺寸析构归还；`lnk_flow_receive` 验证小载荷计费、交付指针不变及池的独立生命周期。
   批次检查直接驱动真实端点的 `poll(now)`，覆盖初始授信、20 ms 精确期限、跨 Flow/方向共享、阈值/耗尽即时刷新、待发合并与关闭，不依赖 sleep。
   满 DATA 窗口仍能排入唯一 FIN；数量场景覆盖 TCP、UDP、混合各 1000 Flow、第 1001 个拒绝和退休身份到期后复用；固定并发重复建立、传输和关闭时记录 RSS 趋势。三跳停读保持有界，恢复保持 DATA/FIN 顺序，健康流继续推进。
-- 业务任务准入（`node_relay_capacity`）：暂停数据执行域时，按 TCP/TLS/UDP 各自的 `max_relays` 限制建立中及关闭未排空任务，排空后恢复名额。模拟 Agent 通知失败后暂停 TCP 执行域，验证有效凭据的迟到 attach 不会提交授权，重复取消后会话仍能排空。
+- 业务任务准入（`node_relay_capacity`）：暂停数据执行域时，按 TCP/TLS 和 UDP/DTLS 两组的 `max_relays` 限制建立中及关闭未排空任务，排空后恢复名额。模拟 Agent 通知失败后暂停 TCP 执行域，验证有效凭据的迟到 attach 不会提交授权，重复取消后会话仍能排空。
   通过 unique_ptr<NodeSession> 覆盖 SingleSession、MultiSession ingress/egress 在任务启动前取消时仅运行控制执行器即可结束、非空/空首因保留与暂存计费释放，以及端点安装前的重复请求、参数冲突、peer 身份匹配、关闭中消息消费，以及控制断线、epoch 和集群失败的实例取消范围。
   业务入口校验 cancel/reject 的编号、原因及 peer.close 的诊断字段。取消只允许请求号或 UUID 之一，拒绝只允许 UUID。覆盖身份和角色隔离、无效编号、首次原因保留，以及旧任务排空时不误删已复用的请求号。
   `relay_paths` 启动时将节点 `b` 的 TCP 转发上限设为 1。第一条请求占满额度后，验证新请求被拒绝，已有请求仍重发完整且一致的端点与票据，冲突仍返回原校验错误。
@@ -157,11 +159,11 @@ python3 test/integration/path_mtu_chain.py build
 - 多节点 UDP：65467 字节载荷在共享 Link 和多跳路径中双向完整转发；65468 字节在接入时丢弃；最大长度的非法帧不会妨碍后续合法帧；各处队列满立即丢包，不创建 stream 状态或消费确认。
 - 单节点 TLS 和多节点 TCP/TLS：请求半关闭后，服务方仍能完整返回超过两个最大 DATA 载荷的连续字节流，并正常传递反向 EOF。
 - 流式控制绑定：真实 AgentPeer、角色和票据授权，明文数据 socket 只下发连接编号；错角色控制会话不能占用另一角色，重复请求幂等，非法编号不关闭健康控制会话。关闭未绑定 socket 或 Node 停止后回收接入容量。
-- RPK 认证（`tls_rpk`）：共享原客户端密钥的双向握手、TLS 1.3 临时密钥交换、正反向错钥与客户端缺钥拒绝、禁止 X.509 回退；控制 mTLS 另由原测试覆盖。
+- RPK 认证（`tls_rpk`）：共享原客户端密钥的双向握手、TLS 1.3 与 DTLS 1.2 临时密钥交换、正反向错钥与客户端缺钥拒绝、禁止 X.509 回退；控制 mTLS 另由原测试覆盖。
 - TLS 1.3 双向 RPK：DATA/FIN 业务半关闭、反向排空；未收到业务 FIN 的异常截断及非法长度必须失败并排空对向。
 - 限速与计数：快路径不能重复扣费，失败试扣不能吃掉令牌，预留债务必须累积，空包与无限速不等待；并发计数/采样不丢字节，计数溢出饱和。
 - 控制与生命周期：并发/重复停止、取消后排空、超时、旧 request/epoch、断线恢复、服务迁移及对象释放继续保留独立回归。
-- Relay 数量准入同时验证入口/出口共用多跳额度、关闭未排空仍占用额度、排空后恢复，以及多跳数量上限不限制单跳准入；TCP/TLS 共用流式额度，UDP 独立计数。
+- Relay 数量准入同时验证入口/出口共用多跳额度、关闭未排空仍占用额度、排空后恢复，以及多跳数量上限不限制单跳准入；TCP/TLS 共用流式额度，UDP/DTLS 共用数据报额度。
 - 保留旧配置拒绝用例：`node_config_legacy.json` 验证旧字段不能绕过当前配置校验。生成的配置放在临时目录，先验证有效基线能通过，再逐项检查非法字段。
 - UDP 集成测试删除旧 `PROXY_UDP_9000_PPS` 分支，容量测量由独立 Node 基准承担；复制层回归从业务集成用例移入协议组。
 - 路径缓存测试删除与业务行为无关的日志等级/措辞断言；编解码测试不再混入限速和计数测试。

@@ -28,7 +28,38 @@ enum class RelayProtocol
     Tcp,
     Tls,
     Udp,
+    Dtls,
 };
+
+/**
+ * @brief Classify services carried by UDP.
+ * @param protocol Registered service protocol.
+ * @return True for plain and encrypted datagrams.
+ */
+constexpr bool is_datagram(RelayProtocol protocol) noexcept
+{
+    return protocol == RelayProtocol::Udp || protocol == RelayProtocol::Dtls;
+}
+
+/**
+ * @brief Identify services requiring an Agent handshake.
+ * @param protocol Registered service protocol.
+ * @return True for TLS and DTLS.
+ */
+constexpr bool is_encrypted(RelayProtocol protocol) noexcept
+{
+    return protocol == RelayProtocol::Tls || protocol == RelayProtocol::Dtls;
+}
+
+/**
+ * @brief Select the NodeLink carrier without changing the service identity.
+ * @param protocol Registered service protocol.
+ * @return UDP for datagrams, TCP for streams.
+ */
+constexpr RelayProtocol relay_transport(RelayProtocol protocol) noexcept
+{
+    return is_datagram(protocol) ? RelayProtocol::Udp : RelayProtocol::Tcp;
+}
 
 std::string_view relay_protocol_name(RelayProtocol protocol) noexcept;
 RelayProtocol parse_relay_protocol(std::string_view value);

@@ -111,7 +111,7 @@ shows the measured range. Amber, red and gray dots mark warning, critical and
 unknown link health independently of that metric. Select a cell to open both link directions.
 Services lists all registrations and Events provides the searchable journal.
 The Node picker belongs to the queue chart; the header identifies the collection
-entry. The map shows established TCP/TLS/UDP businesses, independently of the
+entry. The map shows established TCP/TLS/UDP/DTLS businesses, independently of the
 Node selected for queue history. Agent route calculations,
 per-ingress candidate costs, and connection establishment are recorded in Agent logs. Topology collection still supplies
 current membership and queue values; the API retains link quality data. The score

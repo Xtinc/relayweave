@@ -694,10 +694,10 @@ void integration()
     agent_config.relay_open_timeout = 3s;
     tcp::acceptor target(client, {asio::ip::address_v4::loopback(), 0});
     udp::socket udp_target(client, {asio::ip::address_v4::loopback(), 0});
-    for (const auto protocol : {RelayProtocol::Tcp, RelayProtocol::Tls, RelayProtocol::Udp})
+    for (const auto protocol : {RelayProtocol::Tcp, RelayProtocol::Tls, RelayProtocol::Udp, RelayProtocol::Dtls})
     {
         agent_config.services.push_back({"auto-" + std::string(relay_protocol_name(protocol)), "127.0.0.1",
-            protocol == RelayProtocol::Udp ? udp_target.local_endpoint().port() : target.local_endpoint().port(), protocol});
+            is_datagram(protocol) ? udp_target.local_endpoint().port() : target.local_endpoint().port(), protocol});
     }
     agent_config.services.push_back({"auto-bad", "127.0.0.1", tcp_port(client), RelayProtocol::Tcp});
     RelayAgent agent(agent_control, agent_transfer, client_ssl, agent_config);
@@ -1224,13 +1224,13 @@ void integration()
             consumer_config.channel.disconnect_timeout = 100ms;
             std::vector<std::uint16_t> ports;
             std::vector<std::uint16_t> fallback_ports;
-            for (const auto protocol : {RelayProtocol::Tcp, RelayProtocol::Tls, RelayProtocol::Udp})
+            for (const auto protocol : {RelayProtocol::Tcp, RelayProtocol::Tls, RelayProtocol::Udp, RelayProtocol::Dtls})
             {
-                const auto port = protocol == RelayProtocol::Udp ? udp_port(client) : tcp_port(client);
+                const auto port = is_datagram(protocol) ? udp_port(client) : tcp_port(client);
                 ports.push_back(port);
                 consumer_config.forwards.push_back({"auto-" + std::string(relay_protocol_name(protocol)),
                     "127.0.0.1", port, protocol, {"a", "b", "master"}});
-                const auto fallback_port = protocol == RelayProtocol::Udp ? udp_port(client) : tcp_port(client);
+                const auto fallback_port = is_datagram(protocol) ? udp_port(client) : tcp_port(client);
                 fallback_ports.push_back(fallback_port);
                 consumer_config.forwards.push_back({"auto-" + std::string(relay_protocol_name(protocol)),
                     "127.0.0.1", fallback_port, protocol, {"missing", "master"}});
@@ -1267,12 +1267,12 @@ void integration()
             stop_agent();
             start_agent(consumer_config);
             std::size_t protocol_index = 0;
-            for (const auto protocol : {RelayProtocol::Tcp, RelayProtocol::Tls, RelayProtocol::Udp})
+            for (const auto protocol : {RelayProtocol::Tcp, RelayProtocol::Tls, RelayProtocol::Udp, RelayProtocol::Dtls})
             {
                 const ServiceKey service{"auto-" + std::string(relay_protocol_name(protocol)), protocol};
                 co_await asio::co_spawn(late_control, RelayAgentTestAccess::select_configured_path(
                     *late_agent, late_control, service, epoch, {"a", "b", "master"}), asio::use_awaitable);
-                if (protocol == RelayProtocol::Udp)
+                if (is_datagram(protocol))
                 {
                     udp::socket app(client, udp::v4());
                     app.connect({asio::ip::address_v4::loopback(), ports[protocol_index]});
@@ -1388,11 +1388,11 @@ void integration()
                 ++protocol_index;
             }
             protocol_index = 0;
-            for (const auto protocol : {RelayProtocol::Tcp, RelayProtocol::Tls, RelayProtocol::Udp})
+            for (const auto protocol : {RelayProtocol::Tcp, RelayProtocol::Tls, RelayProtocol::Udp, RelayProtocol::Dtls})
             {
                 const std::array<std::uint8_t, 3> bytes{4, 2, 1};
                 std::array<std::uint8_t, 3> data{};
-                if (protocol == RelayProtocol::Udp)
+                if (is_datagram(protocol))
                 {
                     udp::socket app(client, udp::v4());
                     app.connect({asio::ip::address_v4::loopback(), fallback_ports[protocol_index]});

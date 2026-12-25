@@ -1,6 +1,6 @@
 # RelayWeave 打包与安装
 
-端到端 TLS 编译需要支持 RPK 的 OpenSSL **3.2 或更高版本**，默认静态链接，程序运行时不依赖系统 libssl/libcrypto；可通过 `OPENSSL_USE_STATIC_LIBS=OFF` 改用动态库。此次数据接入协议要求所有 Node/Agent 统一升级，不兼容旧版。Node 删除独立 `tls` 数据配置，TCP/TLS 共用原 `tcp` 端口、容量和限速；升级前删除 Node 配置中的 `tls` 段。Agent 凭据不变，双方对应 service/forward 的 `protocol: "tls"` 即启用端到端加密。
+端到端 TLS/DTLS 编译需要支持 RPK 的 OpenSSL **3.2 或更高版本**，默认静态链接，程序运行时不依赖系统 libssl/libcrypto；可通过 `OPENSSL_USE_STATIC_LIBS=OFF` 改用动态库。此次数据接入协议要求所有 Node/Agent 统一升级，不兼容旧版。Node 删除独立 `tls` 数据配置，TCP/TLS 共用原 `tcp` 端口、容量和限速；升级前删除 Node 配置中的 `tls` 段。UDP/DTLS 共用原 `udp` 端口、容量和限速。Agent 凭据不变，将两端对应 service/forward 的 `protocol` 同时设为 `"tls"` 或 `"dtls"` 即可加密字节流或数据报。
 
 
 本文集中说明 RelayWeave 的 CMake/CPack Debian 与 [Windows ZIP](#windows-便携包) 打包、版本和架构命名、文件布局、systemd 服务生命周期、安装、升级、卸载和排错。系统原理见 [RelayWeave 设计](RelayWeave设计.md)，证书生成和信任关系见 [证书制作与部署](证书制作与部署.md)。
@@ -20,7 +20,7 @@ UDP 通配监听仍由系统选择回包源地址；使用同网段多个本地�
 
 | 包 | 程序 | 用途 |
 |---|---|---|
-| `relayweave-node` | `relayweave-node` | 集群节点、服务发现和 TCP/TLS/UDP 数据中继 |
+| `relayweave-node` | `relayweave-node` | 集群节点、服务发现和 TCP/TLS/UDP/DTLS 数据中继 |
 | `relayweave-agent` | `relayweave-agent` | 发布本地服务并建立本地 forward |
 | `relayweave-proxy` | `relayweave-proxy` | HTTP、HTTPS CONNECT 和 SOCKS5 应用层代理 |
 | `relayweave-dashboard` | `relayweave-dashboard` | 独立集群看板，经服务端 Agent 发布给客户端浏览器 |
@@ -86,7 +86,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel 2
 ```
 
-源码目录保持干净，不能包含已经在源码树内构建的 OpenSSL 配置。编译和安装产物位于 `build/_deps/openssl-3.5.9-static/`，不会覆盖系统 OpenSSL，也不需要 sudo 或在线下载；项目不处理源码压缩包。Unix 上 OpenSSL 的并行数默认是 `1`，可在配置时通过 `-DRELAYWEAVE_OPENSSL_BUILD_JOBS=2` 调整；它独立于外层 CMake 的并行数，Windows NMake 使用串行构建。vendor 构建关闭测试、命令行程序、动态模块和压缩支持，保留项目所需的 TLS/RPK 功能。
+源码目录保持干净，不能包含已经在源码树内构建的 OpenSSL 配置。编译和安装产物位于 `build/_deps/openssl-3.5.9-static/`，不会覆盖系统 OpenSSL，也不需要 sudo 或在线下载；项目不处理源码压缩包。Unix 上 OpenSSL 的并行数默认是 `1`，可在配置时通过 `-DRELAYWEAVE_OPENSSL_BUILD_JOBS=2` 调整；它独立于外层 CMake 的并行数，Windows NMake 使用串行构建。vendor 构建关闭测试、命令行程序、动态模块和压缩支持，保留项目所需的 TLS、DTLS 和 RPK 功能。
 
 Windows x64 默认静态构建时，在所用 Visual Studio 版本的 **Developer PowerShell / x64 Native Tools Command Prompt** 中运行，先将原生 Windows Perl 和 NASM 的目录加入当前终端的 `PATH`：
 

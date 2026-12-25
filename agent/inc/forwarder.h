@@ -124,6 +124,7 @@ class Forwarder
     RelayAgent &agent_;
     asio::any_io_executor executor_;
     asio::ssl::context business_context_{asio::ssl::context::tls};
+    std::optional<asio::ssl::context> dtls_context_;
     const AgentConfig &config_;
     asio::steady_timer udp_idle_timer_;
     std::unordered_map<std::string_view, const AgentServiceConfig *> services_;

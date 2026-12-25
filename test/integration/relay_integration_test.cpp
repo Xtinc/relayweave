@@ -467,6 +467,10 @@ asio::awaitable<void> verify_incomplete_relay_lifecycle(asio::ssl::context &prod
     const auto located = co_await receive_command(consumer, "service.located");
     require(params_of(located).at("service") == "other", "Conflict suppressed another service");
 
+    consumer->send(CtrlMessage{"relay.open", njson{{"request_id", 303U}, {"service", "other"}, {"protocol", "dtls"}}});
+    const auto mismatch = co_await receive_command(consumer, "relay.error");
+    require(params_of(mismatch).at("reason") == "service protocol mismatch", "DTLS silently fell back to UDP");
+
     co_await relay_status(consumer, 302, 2);
     replacement->disconnect();
     consumer->disconnect();

@@ -1,5 +1,5 @@
 #include "icmp.h"
-#include "udp_channel.h"
+#include "dtls_channel.h"
 #include "platform.h"
 #include "xfr_channel.h"
 #include "asio/experimental/parallel_group.hpp"
@@ -350,7 +350,7 @@ asio::awaitable<void> relay_tls(tcp::socket &left, TLSStream &right)
 }
 
 static asio::awaitable<void> send_udp_payloads(udp::socket &local_socket, udp::socket &transfer_socket,
-                                               UdpChannel &channel)
+                                               auto &channel)
 {
     std::array<std::uint8_t, DatagramHeader::maximum_user_payload + 1> payload;
     for (;;)
@@ -370,9 +370,8 @@ static asio::awaitable<void> send_udp_payloads(udp::socket &local_socket, udp::s
 }
 
 static asio::awaitable<void> receive_udp_payloads(udp::socket &transfer_socket, udp::socket &local_socket,
-                                                  UdpChannel &channel)
+                                                  auto &receiver)
 {
-    UdpChannel::Receiver receiver(channel);
     for (;;)
     {
         const auto payload = co_await receiver.receive(transfer_socket);
@@ -386,6 +385,14 @@ static asio::awaitable<void> receive_udp_payloads(udp::socket &transfer_socket, 
 
 asio::awaitable<void> relay_udp_connected(udp::socket &local_socket, udp::socket &transfer_socket,
                                           UdpChannel &channel)
+{
+    UdpChannel::Receiver receiver(channel);
+    co_await await_transfers(send_udp_payloads(local_socket, transfer_socket, channel),
+                             receive_udp_payloads(transfer_socket, local_socket, receiver));
+}
+
+asio::awaitable<void> relay_udp_connected(udp::socket &local_socket, udp::socket &transfer_socket,
+                                          DtlsChannel &channel)
 {
     return await_transfers(send_udp_payloads(local_socket, transfer_socket, channel),
                            receive_udp_payloads(transfer_socket, local_socket, channel));

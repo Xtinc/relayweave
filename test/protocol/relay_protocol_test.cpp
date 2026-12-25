@@ -545,6 +545,10 @@ void test_protocol_selection()
     require(relay_protocol_name(RelayProtocol::Tls) == "tls", "TLS protocol name was not serialized");
     require(config::message_protocol(njson{{"protocol", "udp"}}) == RelayProtocol::Udp,
             "UDP protocol was not parsed");
+    require(config::message_protocol(njson{{"protocol", "dtls"}}) == RelayProtocol::Dtls &&
+                relay_protocol_name(RelayProtocol::Dtls) == "dtls", "DTLS protocol round trip failed");
+    require(is_encrypted(RelayProtocol::Dtls) && relay_transport(RelayProtocol::Dtls) == RelayProtocol::Udp,
+            "DTLS changed its carrier or lost encryption");
     require_throws([]() { config::message_protocol(njson::object()); }, "Missing protocol was accepted");
     require_throws([]() { config::message_protocol(njson{{"protocol", "quic"}}); },
                    "Unknown protocol was accepted");

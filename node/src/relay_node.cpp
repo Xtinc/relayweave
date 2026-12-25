@@ -369,7 +369,7 @@ NodeSessionList::iterator RelayNode::track_relay(std::unique_ptr<NodeSession> re
         bind_flow(*multi);
     }
     // Commit capacity only after the initial identity has been indexed.
-    udp_count_ += session.protocol() == RelayProtocol::Udp;
+    udp_count_ += is_datagram(session.protocol());
     multi_count_ += multi != nullptr;
     rollback.dismiss();
     return position;
@@ -417,7 +417,7 @@ void RelayNode::remove_relay(NodeSessionList::iterator position) noexcept
         erase_owned(flows_, multi->flow_key(), session);
         --multi_count_;
     }
-    udp_count_ -= session.protocol() == RelayProtocol::Udp;
+    udp_count_ -= is_datagram(session.protocol());
     relay_sessions_.erase(position);
 }
 
@@ -427,7 +427,7 @@ void RelayNode::start_relay(std::unique_ptr<NodeSession> relay)
     {
         throw std::runtime_error("relay path capacity reached");
     }
-    const bool datagram = relay->protocol() == RelayProtocol::Udp;
+    const bool datagram = is_datagram(relay->protocol());
     const auto capacity = datagram ? config_.datagram.max_relays : config_.tcp.max_relays;
     const auto count = datagram ? udp_count_ : relay_sessions_.size() - udp_count_;
     if (count >= capacity)
@@ -584,8 +584,7 @@ void RelayNode::handle_relay_peer(CtrlCommand command, const CtrlMessage &messag
     try
     {
         const auto protocol = config::message_protocol(params);
-        if (!nodelink_mgr_.egress_ready(event.epoch, event.flow_id, event.source,
-                                         protocol == RelayProtocol::Udp ? RelayProtocol::Udp : RelayProtocol::Tcp))
+        if (!nodelink_mgr_.egress_ready(event.epoch, event.flow_id, event.source, relay_transport(protocol)))
         {
             throw std::runtime_error("flow unavailable or wrong endpoint");
         }

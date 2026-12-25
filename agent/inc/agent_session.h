@@ -3,7 +3,7 @@
 
 #include "agent_common.h"
 #include "agent_config.h"
-#include "udp_channel.h"
+#include "dtls_channel.h"
 #include "xfr_channel.h"
 #include <variant>
 
@@ -48,9 +48,16 @@ class AgentSession
         asio::ip::udp::socket transfer;
         std::optional<asio::ip::udp::socket> target;
         UdpChannel channel;
+        std::unique_ptr<DtlsChannel> dtls;
         asio::ip::udp::endpoint local_peer;
         std::optional<BytesBuf> first_packet;
         std::chrono::steady_clock::time_point last_activity;
+
+        /** @brief Submit one datagram using the association's selected transport. */
+        asio::awaitable<bool> send(std::span<const std::uint8_t> payload)
+        {
+            return dtls ? dtls->send(transfer, payload) : channel.send(transfer, payload);
+        }
     };
 
     /** @brief Node attachment retained on transfer_io for all transport types. */
@@ -76,6 +83,10 @@ class AgentSession
     asio::awaitable<void> attach();
     asio::awaitable<void> attach_stream(RelayAttach attachment, asio::any_io_executor probes);
     asio::awaitable<BytesBuf> attach_udp(RelayAttach attachment, asio::any_io_executor probes);
+    /** @brief Connect the UDP target after service verification for encrypted associations. */
+    asio::awaitable<void> connect_udp_target();
+    /** @brief Verify the DTLS peer and service before the Producer connects and confirms. */
+    asio::awaitable<void> establish_dtls();
     DatagramData *active_datagram();
     /** @brief Forwarder holds the session and payload until the listener's send completes. */
     asio::awaitable<void> send_local_datagram(std::span<const std::uint8_t> payload);

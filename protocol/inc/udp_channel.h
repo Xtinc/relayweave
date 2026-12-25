@@ -17,8 +17,16 @@ struct UdpLimits
     static constexpr std::size_t transit = access + LnkFrameHeader::length;
     static constexpr std::uint16_t smallest = PathMTU::minimum - transit;
     static constexpr std::uint16_t largest = PathMTU::maximum - access;
-    // Every fragment of one maximum routed datagram at the smallest budget.
-    static constexpr std::size_t routed_burst = (LnkFrameHeader::maximum_payload + smallest - 1) / smallest;
+    /** @brief DTLS 1.2 record limits, including the largest negotiated AEAD overhead (AES-GCM). */
+    static constexpr std::size_t dtls_plaintext = 1u << 14;
+    static constexpr std::size_t dtls_segment = dtls_plaintext - header;
+    static constexpr std::size_t dtls_sealed = dtls_plaintext + 13 + 8 + 16;
+
+    /** @brief Reserve one maximum routed datagram at the minimum MTU, rounding each record separately. */
+    static constexpr std::size_t udp_burst = (LnkFrameHeader::maximum_payload + smallest - 1) / smallest;
+    static constexpr std::size_t dtls_records = (LnkFrameHeader::maximum_payload + dtls_segment - 1) / dtls_segment;
+    static constexpr std::size_t dtls_burst = dtls_records * ((dtls_sealed + smallest - 1) / smallest);
+    static constexpr std::size_t routed_burst = std::max(udp_burst, dtls_burst);
 
     std::uint16_t forward = 0;
     std::uint16_t reverse = 0;
@@ -73,10 +81,53 @@ struct UdpLimits
     }
 };
 
+/** @brief Reassemble bounded datagrams on transfer_io, shared by UDP fragments and DTLS plaintext records. */
+class DatagramAssembly
+{
+  public:
+    /** @brief Encode a fragment header in network order.
+     * @param id Nonzero datagram sequence.
+     * @param offset Payload offset in bytes.
+     * @param total Original payload length in bytes.
+     * @return Header shared by both fragmentation layers. */
+    static std::array<std::uint8_t, UdpLimits::header> encode(std::uint32_t id, std::uint16_t offset,
+                                                             std::uint16_t total);
+
+    /** @brief Validate and merge one fragment into the two-slot window.
+     * @param frame Header and fragment bytes borrowed through delivery.
+     * @param budget Full fragment size in bytes, at least UdpLimits::smallest.
+     * @param limit Maximum user datagram size in bytes.
+     * @return Complete borrowed datagram until next accept, or empty optional for dropped/incomplete input. */
+    std::optional<asio::const_buffer> accept(std::span<const std::uint8_t> frame, std::size_t budget, std::size_t limit);
+
+  private:
+    friend class UdpChannel;
+    struct Assembly
+    {
+        using Buffer = std::array<std::uint8_t, DatagramHeader::maximum_wire_payload + 1>;
+        std::unique_ptr<Buffer> data;
+        std::uint32_t id = 0;
+        std::uint16_t total = 0;
+        std::uint16_t received = 0;
+        std::bitset<UdpLimits::routed_burst> fragments;
+
+        Buffer &buffer()
+        {
+            if (!data)
+                data = std::make_unique_for_overwrite<Buffer>();
+            return *data;
+        }
+    };
+    Assembly current_;
+    Assembly previous_;
+    std::array<std::uint32_t, 64> completed_{};
+};
+
 /** @brief Own one Agent association's fragmentation and bounded reassembly on transfer_io.
  * Both directions borrow the same connected relay socket until their operations drain. */
 class UdpChannel
 {
+    using Clock = std::chrono::steady_clock;
     using Socket = asio::ip::udp::socket;
     using Bytes = std::span<const std::uint8_t>;
 
@@ -87,10 +138,14 @@ class UdpChannel
     /** @brief Select both directional budgets from relay.ready and enable DF for negotiated sessions. */
     void activate(Socket &socket, const UdpLimits &limits, bool producer);
 
+    /** @brief Read the application datagram limit. @return Single-hop or routed limit in bytes. */
+    std::size_t limit() const noexcept { return limit_; }
+
     /** @brief Send a local datagram as one or more relay packets.
      * @param socket Connected relay socket. @param payload Borrowed until completion.
-     * @return True after sending all fragments, false for an oversized packet. */
-    asio::awaitable<bool> send(Socket &socket, Bytes payload);
+     * @param until Absolute cutoff shared by all fragments, or maximum for normal traffic.
+     * @return True after all fragments, false for oversize. Expiry throws timed_out. */
+    asio::awaitable<bool> send(Socket &socket, Bytes payload, Clock::time_point until = Clock::time_point::max());
 
     /** @brief Keep one receiver alive for the entire receive loop on transfer_io. */
     class Receiver
@@ -101,30 +156,18 @@ class UdpChannel
         /** @brief Borrow a complete datagram, including an empty one, until the next receive. */
         asio::awaitable<asio::const_buffer> receive(Socket &socket);
 
-      private:
-        std::optional<asio::const_buffer> accept(Bytes frame);
+        /** @brief Wait for one complete datagram or a DTLS timer, retaining partial fragments.
+         * @param socket Connected relay socket.
+         * @param until Absolute deadline or maximum time point to disable the timer.
+         * @return Borrowed datagram, or no value on timeout. Cancellation throws. */
+        asio::awaitable<std::optional<asio::const_buffer>> receive_until(Socket &socket,
+                                                                         std::chrono::steady_clock::time_point until);
 
+      private:
         const UdpChannel &channel_;
         // Receive one extra byte to distinguish oversized datagrams from a full buffer.
         std::array<std::uint8_t, DatagramHeader::length + UdpLimits::header + UdpLimits::largest + 1> packet_;
-        struct Assembly
-        {
-            using Buffer = std::array<std::uint8_t, DatagramHeader::maximum_wire_payload + 1>;
-            std::unique_ptr<Buffer> data;
-            std::uint32_t id = 0;
-            std::uint16_t total = 0;
-            std::uint16_t received = 0;
-            std::bitset<UdpLimits::routed_burst> fragments;
-
-            Buffer &buffer()
-            {
-                if (!data)
-                    data = std::make_unique_for_overwrite<Buffer>();
-                return *data;
-            }
-        };
-        Assembly current_, previous_;
-        std::array<std::uint32_t, 64> completed_{};
+        DatagramAssembly assembly_;
     };
 
   private:

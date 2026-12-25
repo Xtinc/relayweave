@@ -480,6 +480,32 @@ class ClusterPollingTest(unittest.TestCase):
                 client.stop()
                 client._history_store.close()
 
+    def test_dtls_service_and_flow_filter(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            client = self.make_client(directory)
+            sock = _Socket()
+            try:
+                client._set(connected=True)
+                client._poll_once(sock)
+                request_id = _request_id(sock.outgoing)
+                client._handle_message(sock, _topology(request_id))
+                head = _status(request_id, "node-a")
+                head.params["services"][0]["protocol"] = "dtls"
+                head.params["relays"] = [dict(mode="single", service="ssh", protocol="dtls", uuid=1,
+                                               consumer_peer="192.0.2.1:99", producer_peer="192.0.2.2:55")]
+                client._handle_message(sock, head)
+                client._handle_message(sock, _status(request_id, "node-b"))
+                with patch.object(dashboard_module, "_client", client):
+                    http = dashboard_module.app.test_client()
+                    self.assertIn(b'<option value="dtls">DTLS</option>', http.get("/").data)
+                    for protocol, expected in (("dtls", 1), ("udp", 0)):
+                        response = http.get("/api/snapshot?flow_protocol=" + protocol)
+                        self.assertEqual(response.status_code, 200)
+                        self.assertEqual(response.json["flow_map"]["visible_route_count"], expected)
+            finally:
+                client.stop()
+                client._history_store.close()
+
     def test_status_requires_relays_without_committing_metrics(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             client = self.make_client(directory)

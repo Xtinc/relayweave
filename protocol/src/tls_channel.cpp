@@ -411,7 +411,7 @@ static int verify_rpk(X509_STORE_CTX *store, void *argument)
     return valid ? 1 : 0;
 }
 
-void configure_tls_rpk(asio::ssl::context &context, asio::ssl::context &identity)
+static void configure_rpk(asio::ssl::context &context, asio::ssl::context &identity, int version)
 {
     auto *ctx = context.native_handle();
     auto *certificate = SSL_CTX_get0_certificate(identity.native_handle());
@@ -419,18 +419,40 @@ void configure_tls_rpk(asio::ssl::context &context, asio::ssl::context &identity
     const unsigned char types[] = {TLSEXT_cert_type_rpk};
     if (!certificate || !key || SSL_CTX_use_certificate(ctx, certificate) != 1 ||
         SSL_CTX_use_PrivateKey(ctx, key) != 1 || SSL_CTX_check_private_key(ctx) != 1 ||
-        SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION) != 1 ||
-        SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION) != 1 ||
+        SSL_CTX_set_min_proto_version(ctx, version) != 1 ||
+        SSL_CTX_set_max_proto_version(ctx, version) != 1 ||
         SSL_CTX_set1_client_cert_type(ctx, types, sizeof(types)) != 1 ||
-        SSL_CTX_set1_server_cert_type(ctx, types, sizeof(types)) != 1 ||
-        SSL_CTX_set_num_tickets(ctx, 0) != 1 || SSL_CTX_set_max_early_data(ctx, 0) != 1)
+        SSL_CTX_set1_server_cert_type(ctx, types, sizeof(types)) != 1)
     {
-        throw std::runtime_error("Cannot configure mutual TLS raw-public-key authentication");
+        throw std::runtime_error("Cannot configure mutual raw-public-key authentication");
     }
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
     SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET);
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
     SSL_CTX_set_cert_verify_callback(ctx, verify_rpk, ctx);
+}
+
+void configure_tls_rpk(asio::ssl::context &context, asio::ssl::context &identity)
+{
+    configure_rpk(context, identity, TLS1_3_VERSION);
+    auto *ctx = context.native_handle();
+    if (SSL_CTX_set_num_tickets(ctx, 0) != 1 || SSL_CTX_set_max_early_data(ctx, 0) != 1)
+    {
+        throw std::runtime_error("Cannot disable TLS 1.3 session tickets and early data");
+    }
+}
+
+asio::ssl::context make_dtls_context(asio::ssl::context &identity)
+{
+    asio::ssl::context context(SSL_CTX_new(DTLS_method()));
+    configure_rpk(context, identity, DTLS1_2_VERSION);
+    auto *ctx = context.native_handle();
+    if (SSL_CTX_set_cipher_list(ctx, "ECDHE+AESGCM:ECDHE+CHACHA20") != 1)
+    {
+        throw std::runtime_error("Cannot configure DTLS AEAD cipher suites");
+    }
+    SSL_CTX_set_options(ctx, SSL_OP_NO_QUERY_MTU | SSL_OP_NO_RENEGOTIATION);
+    return context;
 }
 
 PeerBlacklist::PeerBlacklist(std::string_view listener) : listener_(listener)

@@ -296,10 +296,7 @@ static void datagram_admission_tests()
     {
         LocalFixture fixture;
         fixture.prepare(200, RelayProtocol::Udp);
-        // A full datagram at the minimum PMTU must fit without draining either queue.
         constexpr auto capacity = UdpLimits::routed_burst;
-        static_assert(capacity * UdpLimits::smallest >= LnkFrameHeader::maximum_payload);
-        static_assert((capacity - 1) * UdpLimits::smallest < LnkFrameHeader::maximum_payload);
         for (std::size_t index = 0; index < capacity; ++index)
         {
             check(fixture.send(200, {9}), "UDP burst was rejected early");

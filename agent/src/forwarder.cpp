@@ -24,10 +24,17 @@ Forwarder::Forwarder(RelayAgent &agent, asio::any_io_executor executor, asio::ss
                      const AgentConfig &config)
     : agent_(agent), executor_(std::move(executor)), config_(config), udp_idle_timer_(executor_)
 {
-    if (std::ranges::any_of(config.services, [](const auto &s) { return s.protocol == RelayProtocol::Tls; }) ||
-        std::ranges::any_of(config.forwards, [](const auto &f) { return f.protocol == RelayProtocol::Tls; }))
+    const auto uses = [&](RelayProtocol protocol) {
+        const auto matches = [protocol](const auto &entry) { return entry.protocol == protocol; };
+        return std::ranges::any_of(config.services, matches) || std::ranges::any_of(config.forwards, matches);
+    };
+    if (uses(RelayProtocol::Tls))
     {
         configure_tls_rpk(business_context_, ssl_context);
+    }
+    if (uses(RelayProtocol::Dtls))
+    {
+        dtls_context_.emplace(make_dtls_context(ssl_context));
     }
     for (const auto &service : config.services)
     {
@@ -35,13 +42,13 @@ Forwarder::Forwarder(RelayAgent &agent, asio::any_io_executor executor, asio::ss
     }
 
     const auto datagram_count = std::count_if(config.forwards.begin(), config.forwards.end(), [](const auto &forward) {
-        return forward.protocol == RelayProtocol::Udp;
+        return is_datagram(forward.protocol);
     });
     stream_forwards_.reserve(config.forwards.size() - datagram_count);
     datagram_forwards_.reserve(datagram_count);
     for (const auto &forward : config.forwards)
     {
-        if (forward.protocol != RelayProtocol::Udp)
+        if (!is_datagram(forward.protocol))
         {
             stream_forwards_.emplace_back(executor_, forward);
         }
@@ -84,7 +91,8 @@ void Forwarder::start()
     for (DatagramForwardId id = 0; id < datagram_forwards_.size(); ++id)
     {
         const auto &forward = datagram_forwards_[id];
-        PROXY_INFO_PRINT("Forward listening udp %s:%u -> service=%s", forward.config.listen_address.c_str(),
+        PROXY_INFO_PRINT("Forward listening %s %s:%u -> service=%s",
+                         relay_protocol_name(forward.config.protocol).data(), forward.config.listen_address.c_str(),
                          static_cast<unsigned int>(forward.config.listen_port), forward.config.service.c_str());
         spawn_task(receive_local_datagrams(id), "Local UDP receive loop");
     }
@@ -97,7 +105,7 @@ void Forwarder::start()
 void Forwarder::set_service(ServiceKey service, std::string node)
 {
     const auto existing = service_nodes_.find(service);
-    if (existing != service_nodes_.end() && existing->second != node && service.protocol == RelayProtocol::Udp)
+    if (existing != service_nodes_.end() && existing->second != node && is_datagram(service.protocol))
     {
         clear_service(service, "service location changed");
     }
@@ -110,7 +118,7 @@ void Forwarder::clear_service(const ServiceKey &service, std::string reason)
     for (const auto &[request, relay] : relays_)
     {
         if (!relay->producer() && relay->service == service &&
-            (!relay->ready() || service.protocol == RelayProtocol::Udp))
+            (!relay->ready() || is_datagram(service.protocol)))
         {
             relay->cancel(reason);
         }
@@ -212,7 +220,7 @@ asio::awaitable<void> Forwarder::accept_stream(StreamForward &forward)
 asio::awaitable<void> Forwarder::receive_local_datagrams(DatagramForwardId forward_id)
 {
     auto &forward = datagram_forwards_[forward_id];
-    const ServiceKey service{forward.config.service, RelayProtocol::Udp};
+    const ServiceKey service{forward.config.service, forward.config.protocol};
     std::array<std::uint8_t, DatagramHeader::maximum_user_payload + 1> payload;
     for (;;)
     {
@@ -227,7 +235,8 @@ asio::awaitable<void> Forwarder::receive_local_datagrams(DatagramForwardId forwa
         {
             if (error != asio::error::message_size)
             {
-                PROXY_ERROR_PRINT("Forward receive failed udp service=%s listen=%s:%u reason=%s",
+                PROXY_ERROR_PRINT("Forward receive failed %s service=%s listen=%s:%u reason=%s",
+                                  relay_protocol_name(service.protocol).data(),
                                   forward.config.service.c_str(), forward.config.listen_address.c_str(),
                                   static_cast<unsigned int>(forward.config.listen_port), error.message().c_str());
             }

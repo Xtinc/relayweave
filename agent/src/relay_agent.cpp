@@ -127,7 +127,7 @@ AgentConfig load_agent_config(const std::filesystem::path &path)
                     parsed.path.push_back(id);
                 }
             }
-            const auto endpoint_key = std::string(parsed.protocol == RelayProtocol::Udp ? "udp" : "stream") + ":" +
+            const auto endpoint_key = std::string(is_datagram(parsed.protocol) ? "udp" : "stream") + ":" +
                                       parsed.listen_address + ":" + std::to_string(parsed.listen_port);
             if (!listen_endpoints.insert(endpoint_key).second)
             {

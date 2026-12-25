@@ -1,5 +1,6 @@
 #include "relay_workload.h"
-#include "udp_channel.h"
+#include "dtls_channel.h"
+#include "test_data.h"
 #include <asio/experimental/parallel_group.hpp>
 
 namespace
@@ -39,13 +40,13 @@ struct Sockets
     }
 
     /** @brief Cancel and join both relay loops after traffic finishes. */
-    void run(asio::awaitable<void> traffic)
+    void run(asio::awaitable<void> traffic, bool encrypted, bench::Report *report = nullptr)
     {
-        auto task = [&]() -> asio::awaitable<void> {
+        auto transfer = [&](auto &source, auto &sink) -> asio::awaitable<void> {
             const auto [order, left_error, right_error, traffic_error] =
                 co_await asio::experimental::make_parallel_group(
-                    asio::co_spawn(io, relay_udp_connected(local, upstream, consumer), asio::deferred),
-                    asio::co_spawn(io, relay_udp_connected(remote, downstream, producer), asio::deferred),
+                    asio::co_spawn(io, relay_udp_connected(local, upstream, source), asio::deferred),
+                    asio::co_spawn(io, relay_udp_connected(remote, downstream, sink), asio::deferred),
                     asio::co_spawn(io, std::move(traffic), asio::deferred)
                 ).async_wait(asio::experimental::wait_for_one(), asio::use_awaitable);
             if (order[0] != 2)
@@ -62,11 +63,35 @@ struct Sockets
                 std::rethrow_exception(traffic_error);
             }
         };
-        relay_bench::run(io, task());
+        if (!encrypted)
+        {
+            relay_bench::run(io, transfer(consumer, producer));
+            return;
+        }
+        asio::ssl::context identity(asio::ssl::context::tls);
+        const auto dir = test_data::directory();
+        identity.use_certificate_chain_file((dir / "tls_channel_test_client.pem").string());
+        identity.use_private_key_file((dir / "tls_channel_test_client.key").string(), asio::ssl::context::pem);
+        auto context = make_dtls_context(identity);
+        DtlsChannel client(context, consumer, false, "echo");
+        DtlsChannel server(context, producer, true, "echo");
+        const auto deadline = bench::Clock::now() + 5s;
+        auto accept = [&]() -> asio::awaitable<void> {
+            co_await server.handshake(downstream, deadline);
+            co_await server.confirm(downstream);
+        };
+        bench::Timer setup;
+        relay_bench::run(io, client.handshake(upstream, deadline) && accept());
+        setup.stop();
+        if (report)
+        {
+            report->add("handshake/dtls12_rpk", 1, 0, setup, 1, {{"includes_service_confirmation", true}});
+        }
+        relay_bench::run(io, transfer(client, server));
     }
 };
 
-void roundtrip(bench::Report &report, std::size_t size)
+void roundtrip(bench::Report &report, std::size_t size, bool encrypted)
 {
     Sockets sockets;
     auto traffic = [&]() -> asio::awaitable<void> {
@@ -91,14 +116,15 @@ void roundtrip(bench::Report &report, std::size_t size)
         timer.stop();
         bench::Json details{{"packet_bytes", size}, {"in_flight", 1}, {"fragment_budget", UdpLimits::largest}};
         add_latency(details, latency);
-        report.add("relay/udp/framed/roundtrip/" + std::to_string(size), report.iterations,
+        const std::string name = encrypted ? "relay/dtls/framed/roundtrip/" : "relay/udp/framed/roundtrip/";
+        report.add(name + std::to_string(size), report.iterations,
                    report.iterations * size * 2, timer, report.iterations, std::move(details));
     };
-    sockets.run(traffic());
+    sockets.run(traffic(), encrypted, size == 1400 ? &report : nullptr);
 }
 
 /** @brief End timing at the later of the last injection and last delivery, excluding idle drain time. */
-void saturation(bench::Report &report)
+void saturation(bench::Report &report, bool encrypted)
 {
     Sockets sockets;
     /** @brief Track unique deliveries for one direction until the drain window closes. */
@@ -180,7 +206,8 @@ void saturation(bench::Report &report)
         const auto received = directions[0].received + directions[1].received;
         require(directions[0].received > 0 && directions[1].received > 0, "UDP relay made no progress");
         const auto offered = report.iterations * 2;
-        report.add("relay/udp/framed/saturation", received, received * 1400, timer, received,
+        report.add(encrypted ? "relay/dtls/framed/saturation" : "relay/udp/framed/saturation",
+                   received, received * 1400, timer, received,
                    {{"packet_bytes", 1400}, {"directions", 2}, {"offered_packets", offered},
                     {"fragment_budget", UdpLimits::largest}, {"received_packets", received},
                     {"lost_packets", offered - received}, {"loss_pct", (offered - received) * 100.0 / offered},
@@ -189,7 +216,7 @@ void saturation(bench::Report &report)
                     {"injection_seconds", injection_seconds}, {"offered_pps", offered / injection_seconds},
                     {"drain_ms", 200}, {"measurement_end", "last_injection_or_delivery"}});
     };
-    sockets.run(traffic());
+    sockets.run(traffic(), encrypted);
 }
 } // namespace
 
@@ -200,9 +227,12 @@ int main(int argc, char **argv)
         bench::Report report(argc, argv, 65536);
         for (unsigned i = 0; i < report.repeats; ++i)
         {
-            roundtrip(report, 1400);
-            roundtrip(report, 4096);
-            saturation(report);
+            for (const bool encrypted : {false, true})
+            {
+                roundtrip(report, 1400, encrypted);
+                roundtrip(report, 4096, encrypted);
+                saturation(report, encrypted);
+            }
         }
         report.save();
     }

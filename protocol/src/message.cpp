@@ -7,35 +7,29 @@
 #include <string_view>
 #include <utility>
 
+static constexpr std::pair<RelayProtocol, std::string_view> relay_protocols[] = {
+    {RelayProtocol::Tcp, "tcp"},
+    {RelayProtocol::Tls, "tls"},
+    {RelayProtocol::Udp, "udp"},
+    {RelayProtocol::Dtls, "dtls"},
+};
+
 std::string_view relay_protocol_name(RelayProtocol protocol) noexcept
 {
-    switch (protocol)
-    {
-    case RelayProtocol::Tcp:
-        return "tcp";
-    case RelayProtocol::Tls:
-        return "tls";
-    case RelayProtocol::Udp:
-        return "udp";
-    }
-    return "unknown";
+    const auto entry =
+        std::ranges::find_if(relay_protocols, [protocol](const auto &item) { return item.first == protocol; });
+    return entry == std::end(relay_protocols) ? "unknown" : entry->second;
 }
 
 RelayProtocol parse_relay_protocol(std::string_view value)
 {
-    if (value == "tcp")
+    const auto entry =
+        std::ranges::find_if(relay_protocols, [value](const auto &item) { return item.second == value; });
+    if (entry == std::end(relay_protocols))
     {
-        return RelayProtocol::Tcp;
+        throw std::invalid_argument("protocol must be tcp, tls, udp, or dtls");
     }
-    if (value == "udp")
-    {
-        return RelayProtocol::Udp;
-    }
-    if (value == "tls")
-    {
-        return RelayProtocol::Tls;
-    }
-    throw std::invalid_argument("protocol must be tcp, tls, or udp");
+    return entry->first;
 }
 
 static constexpr std::pair<CtrlCommand, std::string_view> ctrl_commands[] = {
@@ -258,9 +252,9 @@ RelayProtocol required_protocol(const njson &parent, std::string_view location)
     {
         return parse_relay_protocol(required_string(parent, "protocol", location));
     }
-    catch (const std::invalid_argument &)
+    catch (const std::invalid_argument &error)
     {
-        throw std::runtime_error(std::string(location) + ".protocol must be tcp, tls, or udp");
+        throw std::runtime_error(std::string(location) + "." + error.what());
     }
 }
 

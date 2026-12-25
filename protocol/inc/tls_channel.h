@@ -130,6 +130,14 @@ void configure_tls_server(TLSStream &stream);
  */
 void configure_tls_rpk(asio::ssl::context &context, asio::ssl::context &identity);
 
+/**
+ * @brief Create a DTLS 1.2 context with the same mutual RPK policy as business TLS.
+ * @param identity Client identity whose certificate and key are retained by reference.
+ * @return Context owned by the Forwarder until its last datagram session drains.
+ * @throws std::runtime_error If the identity or cipher configuration is unusable.
+ */
+asio::ssl::context make_dtls_context(asio::ssl::context &identity);
+
 template <typename Stream>
 asio::awaitable<CtrlMessage> read_ctrl_frame(Stream &stream, std::chrono::steady_clock::time_point deadline)
 {

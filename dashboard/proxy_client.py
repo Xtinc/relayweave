@@ -21,7 +21,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 
 from history_store import HistoryStore
-from flow_map import FlowCollection, validate_relays
+from flow_map import RELAY_PROTOCOLS, FlowCollection, validate_relays
 from proxy_protocol import (
     CtrlMessage,
     HEADER_LENGTH,
@@ -76,7 +76,7 @@ class ServiceTraffic:
     """
 
     service: str
-    protocol: str  # "tcp", "tls", or "udp"
+    protocol: str
     rx_bytes: int
     tx_bytes: int
     rx_bytes_per_second: int
@@ -638,7 +638,7 @@ class ProxyControlClient:
             protocol = entry.get("protocol")
             if not isinstance(name, str) or not name:
                 raise ValueError("server.status.reported service name must be a non-empty string")
-            if protocol not in {"tcp", "tls", "udp"}:
+            if protocol not in RELAY_PROTOCOLS:
                 raise ValueError("server.status.reported service protocol is invalid")
             if name in by_service:
                 raise ValueError("server.status.reported repeats a service")

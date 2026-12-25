@@ -38,14 +38,15 @@ Consumer 可在每条 `forwards` 中配置完整 `path`；拓扑与探测判定�
 RelayAgent 按值持有 AgentControl、NodeConnection、AgentRouting 和 Forwarder，以及一份只读的 `AgentConfig`（定义在 `agent/inc/agent_config.h`）。监听器和 Producer 会话借用其中的转发与服务配置。
 AgentControl 负责服务注册、发现和入口选择，NodeConnection 管理主控连接与重连，AgentRouting 维护探测和目的 Node 路径缓存。
 Agent 服务发现只保存目的 Node 位置，选路后的逻辑入口控制信令继续由唯一主控连接代转，不提供主控离线定位。
-Forwarder 拥有长期本地监听和业务容器，AgentSession 统一一次 TCP/TLS/UDP 接入与复制；UDP 按监听器与完整客户端源端点按需建立独立会话，建立期间只缓存首包并丢弃后续包；服务离线时只保留本地 forward。
-UDP Consumer 按双向业务空闲超时回收关联（默认 60 秒），所有监听器共用 UDP 建立并发上限（代码固定为 100 个）；受限的新客户端报文直接丢弃。
-单跳和多跳 TCP/TLS 均保留双向半关闭，UDP 单节点用户载荷上限为 65499 字节、多节点为 65467 字节；服务限速和统计保留在端点，
+Forwarder 拥有长期本地监听和业务容器，AgentSession 统一一次 TCP/TLS/UDP/DTLS 接入与复制。UDP 和 DTLS 按监听器与完整客户端源端点按需建立独立会话，建立期间只缓存首包并丢弃后续包；服务离线时只保留本地 forward。
+UDP 和 DTLS 的 Consumer 按双向业务空闲超时回收关联（默认 60 秒），所有监听器共用 UDP 建立并发上限（代码固定为 100 个）；受限的新客户端报文直接丢弃。
+单跳和多跳 TCP/TLS 均保留双向半关闭，UDP 和 DTLS 单节点用户载荷上限为 65499 字节、多节点为 65467 字节；服务限速和统计保留在端点，
 共享通道、路径事务、数据热路径和生命周期统一见 [RelayWeave 设计](docs/RelayWeave设计.md)。
-TLS 业务由两端 Agent 使用 TLS 1.3 双向 RPK 认证与加密，复用已有共享客户端凭据；Node 只转发密文。
-TCP/TLS 共用 Node 的 `tcp` 数据端口、容量及限速，接入授权经现有控制 mTLS 完成；不再配置独立 `tls` 数据入口。
+两端 Agent 分别用 TLS 1.3 和 DTLS 1.2 为字节流和数据报提供双向裸公钥认证（RPK）与加密，复用已有共享客户端凭据。Node 只转发加密业务。
+TCP/TLS 共用 Node 的 `tcp` 入口，UDP/DTLS 共用 `udp` 入口及相应容量、限速。
+启用 DTLS 时，双方分别将 `services[].protocol` 和 `forwards[].protocol` 设为 `"dtls"`，服务名保持一致。本地应用与目标仍使用普通 UDP。业务包保留边界，允许丢包、乱序，丢失后不重传。
 编译需要支持 RPK 的 OpenSSL 3.2+。默认 `OPENSSL_USE_STATIC_LIBS=ON`，直接从 `vendor/openssl-<版本>/` 中已有的源码构建静态库，通过 Perl Configure/Make 编译，产物保存在构建目录；关闭 zlib/zstd/Brotli 压缩支持，无需安装或链接这些压缩库。设置 `-DOPENSSL_USE_STATIC_LIBS=OFF` 时，直接使用系统 OpenSSL 动态库，不构建 vendor 源码；系统版本低于 3.2 时配置失败。详见[构建环境](docs/RelayWeave打包与安装.md#2-构建环境)。Node/Agent 须统一升级。
-多节点 TCP/TLS 使用逐跳双向信用窗口，拥塞时等待；UDP 满队列丢包而不关闭健康 Flow。
+多节点 TCP/TLS 使用逐跳双向信用窗口，拥塞时等待；UDP/DTLS 满队列丢包而不关闭健康 Flow。
 固定窗口、预算和流控算法见 [逐跳信用流控机制](docs/RelayWeave设计.md#54-逐跳信用流控机制-hop-by-hop-credit-flow-control)；
 TCP 共享发送队列按流标签交错插入，算法、接口与实现见 [近似公平队列调度算法](docs/RelayWeave设计.md#55-近似公平队列调度算法-fairqueue)。
 部署见 [打包与安装](docs/RelayWeave打包与安装.md)、[证书制作与部署](docs/证书制作与部署.md)

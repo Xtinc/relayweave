@@ -426,6 +426,14 @@ int main()
             write_settings();
             rejects([&] { load_agent_config(temporary); }, "Malformed configured path was accepted");
         }
+        settings["forwards"][1].erase("path");
+        settings["forwards"][1]["protocol"] = "dtls";
+        settings["forwards"][1]["listen_port"] = 10022;
+        write_settings();
+        require(load_agent_config(temporary).forwards[1].protocol == RelayProtocol::Dtls, "DTLS listener rejected");
+        settings["forwards"][0]["protocol"] = "udp";
+        write_settings();
+        rejects([&] { load_agent_config(temporary); }, "UDP and DTLS listeners shared a port");
         settings.erase("forwards");
         settings["relay"] = {{"udp_idle_timeout_ms", 250}};
         write_settings();

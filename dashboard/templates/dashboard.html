@@ -122,7 +122,12 @@
           <div class="flow-status" id="flow-status" role="status"><span class="state-pill pending">Waiting</span></div>
           <div class="flow-options">
             <select class="svc-select" id="flow-service" aria-label="Flow service filter"><option value="">All services</option></select>
-            <select class="svc-select" id="flow-protocol" aria-label="Flow protocol filter"><option value="">All protocols</option><option value="tcp">TCP</option><option value="tls">TLS</option><option value="udp">UDP</option></select>
+            <select class="svc-select" id="flow-protocol" aria-label="Flow protocol filter">
+              <option value="">All protocols</option>
+              {% for protocol in relay_protocols %}
+              <option value="{{ protocol }}">{{ protocol|upper }}</option>
+              {% endfor %}
+            </select>
           </div>
         </div>
         <div class="flow-viewport" id="flow-viewport" aria-label="Current Flow map"><div class="flow-empty">Waiting for reports</div></div>

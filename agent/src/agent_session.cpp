@@ -30,8 +30,8 @@ AgentSession::AgentSession(Forwarder &owner, std::uint64_t request, ServiceKey s
                            Clock::time_point deadline)
     : owner(owner), request(request), service(std::move(service)), destination(std::move(destination)),
       deadline(deadline),
-      data(this->service.protocol == RelayProtocol::Udp ? Data(std::in_place_type<DatagramData>, owner.executor())
-                                                        : Data(std::in_place_type<StreamData>, owner.executor())),
+      data(is_datagram(this->service.protocol) ? Data(std::in_place_type<DatagramData>, owner.executor())
+                                               : Data(std::in_place_type<StreamData>, owner.executor())),
       changed(owner.executor(), deadline)
 {
 }
@@ -127,7 +127,7 @@ void AgentSession::handle(CtrlCommand command, const njson &p)
     {
         auto cause = config::optional_string(p, "reason", "relay closed");
         const bool completed = command == CtrlCommand::RelayClosed && tunnel_ready() &&
-                               service.protocol != RelayProtocol::Udp && cause == relay_stream_complete;
+                               !is_datagram(service.protocol) && cause == relay_stream_complete;
         if (p.contains("stage"))
         {
             cause = config::optional_string(p, "stage", "control") + ": " + cause;
@@ -212,6 +212,12 @@ asio::awaitable<void> AgentSession::run(std::vector<std::string> configured_path
             co_await establish_tls();
             throw_if_cancelled();
         }
+        else if (service.protocol == RelayProtocol::Dtls)
+        {
+            stage = "end-to-end DTLS";
+            co_await establish_dtls();
+            throw_if_cancelled();
+        }
         if (Clock::now() >= deadline)
         {
             throw std::runtime_error("relay establishment timed out");
@@ -221,17 +227,9 @@ asio::awaitable<void> AgentSession::run(std::vector<std::string> configured_path
                          producer() ? "producer" : "consumer", service.service.c_str(),
                          static_cast<unsigned long long>(endpoint->uuid));
         stage = "transfer";
-        if (service.protocol == RelayProtocol::Udp)
+        if (is_datagram(service.protocol))
         {
-            if (producer())
-            {
-                auto &sockets = std::get<DatagramData>(data);
-                co_await relay_udp_connected(*sockets.target, sockets.transfer, sockets.channel);
-            }
-            else
-            {
-                co_await relay_datagrams();
-            }
+            co_await relay_datagrams();
         }
         else
         {
@@ -291,7 +289,7 @@ asio::awaitable<void> AgentSession::attach()
     RelayAttach attachment{producer() ? RelayAttach::Producer : RelayAttach::Consumer,
                            endpoint->uuid, endpoint->ticket, {}};
     BytesBuf frame;
-    if (service.protocol == RelayProtocol::Udp)
+    if (is_datagram(service.protocol))
     {
         frame = co_await attach_udp(attachment, std::move(probes));
     }
@@ -307,7 +305,7 @@ asio::awaitable<void> AgentSession::attach()
             throw std::runtime_error("relay.ready timed out");
         }
         auto wakeup = deadline;
-        if (service.protocol == RelayProtocol::Udp)
+        if (is_datagram(service.protocol))
         {
             auto &sockets = std::get<DatagramData>(data);
             const auto sent = co_await sockets.transfer.async_send(asio::buffer(frame),
@@ -352,20 +350,26 @@ asio::awaitable<void> AgentSession::attach_stream(RelayAttach attachment, asio::
     }
 }
 
+asio::awaitable<void> AgentSession::connect_udp_target()
+{
+    auto &sockets = std::get<DatagramData>(data);
+    auto endpoints = co_await sockets.resolver.async_resolve(
+        target->target_host, std::to_string(target->target_port),
+        asio::cancel_after(remaining(owner.config_.connect_timeout), asio::use_awaitable));
+    throw_if_cancelled();
+    const auto address = endpoints.begin()->endpoint();
+    sockets.target.emplace(owner.executor());
+    sockets.target->open(address.protocol());
+    sockets.target->connect(address);
+}
+
 asio::awaitable<BytesBuf> AgentSession::attach_udp(RelayAttach attachment, asio::any_io_executor probes)
 {
     const auto timeout = owner.config_.connect_timeout;
     auto &sockets = std::get<DatagramData>(data);
-    if (target)
+    if (target && service.protocol == RelayProtocol::Udp)
     {
-        auto endpoints = co_await sockets.resolver.async_resolve(
-            target->target_host, std::to_string(target->target_port),
-            asio::cancel_after(remaining(timeout), asio::use_awaitable));
-        throw_if_cancelled();
-        const auto address = endpoints.begin()->endpoint();
-        sockets.target.emplace(owner.executor());
-        sockets.target->open(address.protocol());
-        sockets.target->connect(address);
+        co_await connect_udp_target();
     }
     auto endpoints = co_await sockets.resolver.async_resolve(
         endpoint->address, std::to_string(endpoint->port),
@@ -414,6 +418,19 @@ asio::awaitable<void> AgentSession::connect_target()
         co_await sockets.resolver.async_resolve(target->target_host, std::to_string(target->target_port),
                                                 asio::cancel_after(remaining(timeout), asio::use_awaitable));
     co_await asio::async_connect(sockets.local, endpoints, asio::cancel_after(remaining(timeout), asio::use_awaitable));
+}
+
+asio::awaitable<void> AgentSession::establish_dtls()
+{
+    auto &sockets = std::get<DatagramData>(data);
+    sockets.dtls = std::make_unique<DtlsChannel>(*owner.dtls_context_, sockets.channel, producer(), service.service);
+    const auto until = Clock::now() + owner.config_.channel.handshake_timeout;
+    co_await sockets.dtls->handshake(sockets.transfer, deadline, until);
+    if (producer())
+    {
+        co_await connect_udp_target();
+        co_await sockets.dtls->confirm(sockets.transfer);
+    }
 }
 
 asio::awaitable<void> AgentSession::establish_tls()
@@ -486,7 +503,7 @@ asio::awaitable<void> AgentSession::send_local_datagram(std::span<const std::uin
     }
     try
     {
-        if (co_await sockets->channel.send(sockets->transfer, payload))
+        if (co_await sockets->send(payload))
         {
             sockets->last_activity = Clock::now();
         }
@@ -508,23 +525,40 @@ void AgentSession::expire_datagram(Clock::time_point cutoff)
 asio::awaitable<void> AgentSession::relay_datagrams()
 {
     auto &sockets = std::get<DatagramData>(data);
-    co_await sockets.channel.send(sockets.transfer, *sockets.first_packet);
+    if (producer())
+    {
+        co_await (sockets.dtls ? relay_udp_connected(*sockets.target, sockets.transfer, *sockets.dtls)
+                               : relay_udp_connected(*sockets.target, sockets.transfer, sockets.channel));
+        co_return;
+    }
+
+    co_await sockets.send(*sockets.first_packet);
     sockets.first_packet.reset();
     sockets.last_activity = Clock::now();
 
-    UdpChannel::Receiver receiver(sockets.channel);
-    while (reason.empty())
+    auto forward_replies = [&](auto &receiver) -> asio::awaitable<void> {
+        while (reason.empty())
+        {
+            const auto payload = co_await receiver.receive(sockets.transfer);
+            if (!reason.empty())
+            {
+                co_return;
+            }
+            sockets.last_activity = Clock::now();
+            const auto sent = co_await owner.send_local_reply(*forward, payload, sockets.local_peer);
+            if (sent != payload.size())
+            {
+                throw std::runtime_error("truncated local datagram");
+            }
+        }
+    };
+    if (sockets.dtls)
     {
-        const auto payload = co_await receiver.receive(sockets.transfer);
-        if (!reason.empty())
-        {
-            co_return;
-        }
-        sockets.last_activity = Clock::now();
-        const auto sent = co_await owner.send_local_reply(*forward, payload, sockets.local_peer);
-        if (sent != payload.size())
-        {
-            throw std::runtime_error("truncated local datagram");
-        }
+        co_await forward_replies(*sockets.dtls);
+    }
+    else
+    {
+        UdpChannel::Receiver receiver(sockets.channel);
+        co_await forward_replies(receiver);
     }
 }

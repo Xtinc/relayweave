@@ -119,13 +119,14 @@ asio::awaitable<void> udp_echo(udp::socket &socket)
     }
 }
 
-void wait_service(asio::io_context &control, asio::io_context &transfer, RelayAgent &agent, std::string name)
+void wait_service(asio::io_context &control, asio::io_context &transfer, RelayAgent &agent, std::string name,
+                  RelayProtocol protocol)
 {
     for (int attempt = 0; attempt < 800; ++attempt)
     {
-        const bool available = asio::co_spawn(control, [&agent, name]() -> asio::awaitable<bool> {
+        const bool available = asio::co_spawn(control, [&agent, name, protocol]() -> asio::awaitable<bool> {
             const auto &locations = test_access::AgentControl_service_locations_(test_access::RelayAgent_control_(agent));
-            const auto location = locations.find(ServiceKey{name, RelayProtocol::Udp});
+            const auto location = locations.find(ServiceKey{name, protocol});
             co_return location != locations.end() && !location->second.node.empty();
         }, asio::use_future).get();
         if (available)
@@ -183,10 +184,11 @@ void expect_drop(udp::socket &socket, const BytesBuf &payload)
 
 } // namespace
 
-int main()
+int main(int argc, char **argv)
 {
     try
     {
+        const auto protocol = argc == 2 ? parse_relay_protocol(argv[1]) : RelayProtocol::Udp;
         const auto files = certificates();
 
         asio::ssl::context server_context(asio::ssl::context::tls_server);
@@ -257,12 +259,12 @@ int main()
         consumer_settings.network_label = "lo:host-a";
         consumer_settings.udp_idle_timeout = 500ms;
         consumer_settings.forwards.push_back(
-            AgentForwardConfig{"udp-echo", "127.0.0.1", forward_port, RelayProtocol::Udp});
+            AgentForwardConfig{"udp-echo", "127.0.0.1", forward_port, protocol});
         consumer_settings.forwards.push_back(
-            AgentForwardConfig{"udp-echo", "127.0.0.1", second_forward_port, RelayProtocol::Udp});
+            AgentForwardConfig{"udp-echo", "127.0.0.1", second_forward_port, protocol});
         const auto self_forward_port = unused_udp_port(port_io);
-        consumer_settings.services.push_back({"udp-self", "127.0.0.1", target_port, RelayProtocol::Udp});
-        consumer_settings.forwards.push_back({"udp-self", "127.0.0.1", self_forward_port, RelayProtocol::Udp});
+        consumer_settings.services.push_back({"udp-self", "127.0.0.1", target_port, protocol});
+        consumer_settings.forwards.push_back({"udp-self", "127.0.0.1", self_forward_port, protocol});
         RelayAgent consumer(consumer_control_io, consumer_transfer_io, consumer_context,
                                                     std::move(consumer_settings));
         auto consumer_control_work = asio::make_work_guard(consumer_control_io);
@@ -274,7 +276,7 @@ int main()
         auto producer_settings = client_config(control_port);
         producer_settings.network_label = "lo:host-a";
         producer_settings.services.push_back(
-            AgentServiceConfig{"udp-echo", "127.0.0.1", target_port, RelayProtocol::Udp});
+            AgentServiceConfig{"udp-echo", "127.0.0.1", target_port, protocol});
         RelayAgent producer(producer_control_io, producer_transfer_io, producer_context,
                                                     std::move(producer_settings));
         std::this_thread::sleep_for(200ms);
@@ -296,11 +298,23 @@ int main()
         self_probe.connect(udp::endpoint(asio::ip::address_v4::loopback(), self_forward_port));
         self_probe.non_blocking(true);
 
-        wait_service(consumer_control_io, consumer_transfer_io, consumer, "udp-echo");
-        wait_service(consumer_control_io, consumer_transfer_io, consumer, "udp-self");
+        wait_service(consumer_control_io, consumer_transfer_io, consumer, "udp-echo", protocol);
+        wait_service(consumer_control_io, consumer_transfer_io, consumer, "udp-self", protocol);
         const BytesBuf maximum_payload(DatagramHeader::maximum_user_payload, 0x5a);
         expect_round_trip(probe, maximum_payload);
         expect_round_trip(self_probe, maximum_payload);
+        if (protocol == RelayProtocol::Dtls)
+        {
+            for (const std::size_t size : {1, 1280, 1400, 1500, 4096, 16376, 16377, 32768, 65467, 65499})
+            {
+                BytesBuf data(size);
+                for (std::size_t i = 0; i < size; ++i)
+                {
+                    data[i] = static_cast<std::uint8_t>(i * 17 + i / 16376);
+                }
+                expect_round_trip(probe, data);
+            }
+        }
         asio::co_spawn(consumer_transfer_io, test_agent::check_network(consumer, relay_address), asio::use_future).get();
         asio::co_spawn(producer_transfer_io, test_agent::check_network(producer, relay_address), asio::use_future).get();
 
@@ -379,7 +393,7 @@ int main()
         auto replacement_settings = client_config(control_port);
         replacement_settings.network_label = "lo:host-a";
         replacement_settings.services.push_back(
-            AgentServiceConfig{"udp-echo", "127.0.0.1", target_port, RelayProtocol::Udp});
+            AgentServiceConfig{"udp-echo", "127.0.0.1", target_port, protocol});
         RelayAgent replacement(replacement_control_io, replacement_transfer_io,
                                                        replacement_context, std::move(replacement_settings));
         auto replacement_control_work = asio::make_work_guard(replacement_control_io);
@@ -399,7 +413,7 @@ int main()
             std::this_thread::sleep_for(10ms);
         }
         require(registered, "Replacement UDP Producer did not register");
-        wait_service(consumer_control_io, consumer_transfer_io, consumer, "udp-echo");
+        wait_service(consumer_control_io, consumer_transfer_io, consumer, "udp-echo", protocol);
         expect_round_trip(probe, payload);
         expect_round_trip(second_probe, payload);
 
@@ -425,7 +439,7 @@ int main()
         server_control_thread.join();
         echo_thread.join();
 
-        std::cout << "[PASS] Native UDP one-shot setup, multiple client endpoints, forwarding and control lifecycle\n";
+        std::cout << "[PASS] " << relay_protocol_name(protocol) << " one-shot setup, client endpoints and lifecycle\n";
         return 0;
     }
     catch (const std::exception &exception)
