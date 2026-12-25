@@ -16,12 +16,12 @@ using njson = nlohmann::json;
 using BytesBuf = std::vector<uint8_t>;
 
 // Wire reasons interpreted by both Agent and Node. Keep their spelling stable across versions.
-namespace relay_reason
-{
-inline constexpr char service_unavailable[] = "service unavailable";
-inline constexpr char protocol_mismatch[] = "service protocol mismatch";
-inline constexpr char stream_complete[] = "stream complete";
-}
+inline constexpr char relay_service_unavailable[] = "service unavailable";
+inline constexpr char relay_protocol_mismatch[] = "service protocol mismatch";
+inline constexpr char relay_stream_complete[] = "stream complete";
+
+// A single registration batch fits the largest supported Node registry.
+inline constexpr std::size_t max_registration_services = 256;
 
 enum class RelayProtocol
 {
@@ -112,9 +112,8 @@ enum class CtrlCommand : std::uint32_t
 
     Service = 0x07000000u,
     ServiceRegister,
-    ServiceOk,
-    ServiceError,
-    ServiceLookup,
+    ServiceResult,
+    ServiceLookup = 0x07000004u,
     ServiceLocated,
     ServiceList,
     ServiceListed,

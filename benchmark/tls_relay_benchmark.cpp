@@ -19,20 +19,26 @@ void tls_relay(bench::Report &report)
     TLS server(io, context);
     tcp::socket app(io);
     tcp::socket local(io);
+    tcp::socket target(io);
+    tcp::socket remote(io);
     connect(client.next_layer(), server.next_layer());
     connect(app, local);
+    connect(target, remote);
     auto task = [&]() -> asio::awaitable<void> {
         bench::Timer handshake;
         co_await (client.async_handshake(asio::ssl::stream_base::client, asio::use_awaitable) &&
                   server.async_handshake(asio::ssl::stream_base::server, asio::use_awaitable));
+        handshake.stop();
         report.add("handshake/tls13_rpk", 1, 0, handshake, 1,
                    {{"tls_version", SSL_get_version(client.native_handle())},
                     {"cipher", SSL_get_cipher_name(client.native_handle())}});
         constexpr std::size_t size = 32768;
         bench::Timer timer;
-        co_await (relay_tls(local, server) && business(app, report.iterations, size, 0) &&
-                  business(client, report.iterations, size, 1));
-        report.add("relay/access_tcp_tls13_rpk", report.iterations * 2, report.iterations * size * 2,
+        co_await (relay_tls(local, client) && relay_tls(remote, server) &&
+                  business(app, report.iterations, size, 0) && business(target, report.iterations, size, 1));
+        timer.stop();
+        co_await (client.async_shutdown(asio::use_awaitable) && server.async_shutdown(asio::use_awaitable));
+        report.add("relay/two_agents_tls13_rpk", report.iterations * 2, report.iterations * size * 2,
                    timer, report.iterations * size * 2,
                    {{"chunk_bytes", size}, {"directions", 2}, {"includes_setup", false},
                     {"includes_integrity_check", true}});

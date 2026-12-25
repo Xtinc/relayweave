@@ -1,3 +1,5 @@
+#include "service_registration.h"
+#include "tls_test_config.h"
 #include "test_data.h"
 #include "node_test_config.h"
 #include "relay_node.h"
@@ -72,23 +74,13 @@ std::uint16_t unused_udp_port(asio::io_context &io)
     return socket.local_endpoint().port();
 }
 
-TLSChannelConfig channel_config()
-{
-    TLSChannelConfig config;
-    config.handshake_timeout = 2s;
-    config.disconnect_timeout = 2s;
-    config.heartbeat_interval = 100ms;
-    config.heartbeat_timeout = 2s;
-    return config;
-}
-
 asio::awaitable<std::shared_ptr<TLSChannel>> connect_control(asio::ssl::context &context, std::uint16_t port)
 {
     const auto executor = co_await asio::this_coro::executor;
     tcp::socket socket(executor);
     co_await socket.async_connect(tcp::endpoint(asio::ip::address_v4::loopback(), port),
                                   asio::cancel_after(1s, asio::use_awaitable));
-    auto channel = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::C, channel_config());
+    auto channel = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::C, test_tls::fast);
     co_await channel->start("127.0.0.1");
     co_return channel;
 }
@@ -176,9 +168,7 @@ asio::awaitable<void> verify_routing(asio::ssl::context &producer_context, asio:
 {
     auto producer = co_await connect_control(producer_context, control_port);
     auto consumer = co_await connect_control(consumer_context, control_port);
-    producer->send(CtrlMessage{
-        "service.register", njson{{"request_id", 2U}, {"service", "tcp-session"}, {"protocol", "tcp"}}});
-    co_await receive_command(producer, "service.ok");
+    co_await test_service::register_one(*producer, 2, "tcp-session", "tcp");
 
     consumer->send(CtrlMessage{
         "relay.open", njson{{"request_id", 10U}, {"service", "tcp-session"}, {"protocol", "tcp"}}});
@@ -186,9 +176,7 @@ asio::awaitable<void> verify_routing(asio::ssl::context &producer_context, asio:
     co_await receive_command(producer, "relay.offer");
     const auto tcp_uuid = params_of(tcp_opened).at("uuid").get<std::uint64_t>();
 
-    producer->send(CtrlMessage{
-        "service.register", njson{{"request_id", 1U}, {"service", "udp-session"}, {"protocol", "udp"}}});
-    co_await receive_command(producer, "service.ok");
+    co_await test_service::register_one(*producer, 1, "udp-session", "udp");
 
     consumer->send(CtrlMessage{
         "relay.open", njson{{"request_id", 20U}, {"service", "udp-session"}, {"protocol", "udp"}}});
@@ -359,7 +347,7 @@ asio::awaitable<void> verify_routing(asio::ssl::context &producer_context, asio:
     require(sampled_stats->at("tx_bytes_per_second").get<std::uint64_t>() > 0,
             "UDP TX bandwidth EMA was not sampled");
 
-    co_await producer->async_disconnect();
+    producer->disconnect();
     const auto closed = co_await receive_command(consumer, "relay.closed");
     require(params_of(closed).at("uuid") == udp_uuid && !params_of(closed).contains("request_id"),
             "UDP close notification did not identify only the endpoint");
@@ -377,9 +365,7 @@ asio::awaitable<void> verify_routing(asio::ssl::context &producer_context, asio:
             "Offline UDP consumed relay capacity");
 
     auto late_producer = co_await connect_control(producer_context, control_port);
-    late_producer->send(CtrlMessage{
-        "service.register", njson{{"request_id", 43U}, {"service", "udp-recovery"}, {"protocol", "udp"}}});
-    co_await receive_command(late_producer, "service.ok");
+    co_await test_service::register_one(*late_producer, 43, "udp-recovery", "udp");
     co_await require_no_control_message(late_producer, "Registration revived an offline UDP request");
 
     // The new request gets a real attach budget; a half-attached pair must expire.
@@ -435,13 +421,13 @@ asio::awaitable<void> verify_routing(asio::ssl::context &producer_context, asio:
     const auto aborting_offer = co_await receive_command(late_producer, "relay.offer");
     const auto aborting_uuid = params_of(aborting_opened).at("uuid").get<std::uint64_t>();
     require(params_of(aborting_offer).at("uuid") == aborting_uuid, "UDP offer used the wrong Relay UUID");
-    co_await aborting_consumer->async_disconnect();
+    aborting_consumer->disconnect();
     const auto abandoned = co_await receive_command(late_producer, "relay.closed");
     require(params_of(abandoned).at("uuid") == aborting_uuid,
             "UDP Producer was not released when the Consumer disconnected before ready");
 
-    co_await late_producer->async_disconnect();
-    co_await consumer->async_disconnect();
+    late_producer->disconnect();
+    consumer->disconnect();
 }
 } // namespace
 
@@ -476,11 +462,12 @@ int main()
         config.datagram.max_relays = 1;
         config.tcp.setup_timeout = 3s;
         config.datagram.setup_timeout = 1s;
-        config.channel = channel_config();
-        auto server = std::make_shared<RelayNode>(control_io, transfer_tcp_io, transfer_udp_io, cluster_data.io, server_context,
-                                                  std::move(config));
-        server->start();
+        config.channel = test_tls::fast;
+        RelayNode server(control_io, transfer_tcp_io, transfer_udp_io, cluster_data.io, server_context,
+                         std::move(config));
+        server.start();
 
+        auto control_work = asio::make_work_guard(control_io);
         std::thread control_thread([&control_io]() { control_io.run(); });
         std::thread transfer_tcp_thread([&transfer_tcp_io]() { transfer_tcp_io.run(); });
         std::thread transfer_udp_thread([&transfer_udp_io]() { transfer_udp_io.run(); });
@@ -498,10 +485,12 @@ int main()
         }
         // Keep all executors running until the Node has drained, even when a
         // test assertion fails. Stopping contexts first strands owning handlers.
-        server->stop();
-        control_thread.join();
+        server.stop();
         transfer_tcp_thread.join();
         transfer_udp_thread.join();
+        cluster_data.join();
+        control_work.reset();
+        control_thread.join();
         if (failure)
         {
             std::rethrow_exception(failure);

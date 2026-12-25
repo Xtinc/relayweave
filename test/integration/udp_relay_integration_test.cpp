@@ -1,4 +1,6 @@
 #include "node_address_fixture.h"
+#include "tls_test_config.h"
+#include "platform.h"
 #include "test_data.h"
 #include "agent_network_check.h"
 #include "node_test_config.h"
@@ -82,16 +84,6 @@ std::uint16_t unused_udp_port(asio::io_context &io)
     return socket.local_endpoint().port();
 }
 
-TLSChannelConfig channel_config()
-{
-    TLSChannelConfig config;
-    config.handshake_timeout = 2s;
-    config.disconnect_timeout = 2s;
-    config.heartbeat_interval = 100ms;
-    config.heartbeat_timeout = 2s;
-    return config;
-}
-
 AgentConfig client_config(std::uint16_t control_port)
 {
     AgentConfig config;
@@ -102,7 +94,7 @@ AgentConfig client_config(std::uint16_t control_port)
     config.reconnect_max_delay = 200ms;
     // Establishment and UDP business idle have independent deadlines.
     config.relay_open_timeout = 1s;
-    config.channel = channel_config();
+    config.channel = test_tls::fast;
     return config;
 }
 
@@ -236,7 +228,7 @@ int main()
         settings.control.port = control_port;
         settings.tcp.address = "127.0.0.1";
         settings.tcp.port = tcp_data_port;
-#if defined(__linux__)
+#if RELAYWEAVE_PLATFORM_LINUX
         settings.datagram.address = "127.0.0.3";
 #else
         settings.datagram.address = "127.0.0.1";
@@ -248,14 +240,15 @@ int main()
         settings.datagram.max_relays = 8;
         settings.tcp.setup_timeout = 1s;
         settings.datagram.setup_timeout = 1s;
-        settings.channel = channel_config();
+        settings.channel = test_tls::fast;
         settings.datagram.traffic.rx_bytes_per_second = 100000000;
         settings.datagram.traffic.rx_burst_bytes = DatagramHeader::maximum_user_payload;
         settings.datagram.traffic.tx_bytes_per_second = 100000000;
         settings.datagram.traffic.tx_burst_bytes = DatagramHeader::maximum_user_payload;
-        auto server = std::make_shared<RelayNode>(server_control_io, server_transfer_tcp_io,
-                                                  server_transfer_udp_io, cluster_data.io, server_context, std::move(settings));
-        server->start();
+        RelayNode server(server_control_io, server_transfer_tcp_io,
+                         server_transfer_udp_io, cluster_data.io, server_context, std::move(settings));
+        server.start();
+        auto control_work = asio::make_work_guard(server_control_io);
         std::thread server_control_thread([&server_control_io]() { server_control_io.run(); });
         std::thread server_transfer_tcp_thread([&server_transfer_tcp_io]() { server_transfer_tcp_io.run(); });
         std::thread server_transfer_udp_thread([&server_transfer_udp_io]() { server_transfer_udp_io.run(); });
@@ -270,9 +263,11 @@ int main()
         const auto self_forward_port = unused_udp_port(port_io);
         consumer_settings.services.push_back({"udp-self", "127.0.0.1", target_port, RelayProtocol::Udp});
         consumer_settings.forwards.push_back({"udp-self", "127.0.0.1", self_forward_port, RelayProtocol::Udp});
-        auto consumer = std::make_shared<RelayAgent>(consumer_control_io, consumer_transfer_io, consumer_context,
+        RelayAgent consumer(consumer_control_io, consumer_transfer_io, consumer_context,
                                                     std::move(consumer_settings));
-        consumer->start();
+        auto consumer_control_work = asio::make_work_guard(consumer_control_io);
+        auto consumer_transfer_work = asio::make_work_guard(consumer_transfer_io);
+        consumer.start();
         std::thread consumer_control_thread([&consumer_control_io]() { consumer_control_io.run(); });
         std::thread consumer_transfer_thread([&consumer_transfer_io]() { consumer_transfer_io.run(); });
 
@@ -280,10 +275,12 @@ int main()
         producer_settings.network_label = "lo:host-a";
         producer_settings.services.push_back(
             AgentServiceConfig{"udp-echo", "127.0.0.1", target_port, RelayProtocol::Udp});
-        auto producer = std::make_shared<RelayAgent>(producer_control_io, producer_transfer_io, producer_context,
+        RelayAgent producer(producer_control_io, producer_transfer_io, producer_context,
                                                     std::move(producer_settings));
         std::this_thread::sleep_for(200ms);
-        producer->start();
+        auto producer_control_work = asio::make_work_guard(producer_control_io);
+        auto producer_transfer_work = asio::make_work_guard(producer_transfer_io);
+        producer.start();
         std::thread producer_control_thread([&producer_control_io]() { producer_control_io.run(); });
         std::thread producer_transfer_thread([&producer_transfer_io]() { producer_transfer_io.run(); });
 
@@ -299,13 +296,13 @@ int main()
         self_probe.connect(udp::endpoint(asio::ip::address_v4::loopback(), self_forward_port));
         self_probe.non_blocking(true);
 
-        wait_service(consumer_control_io, consumer_transfer_io, *consumer, "udp-echo");
-        wait_service(consumer_control_io, consumer_transfer_io, *consumer, "udp-self");
+        wait_service(consumer_control_io, consumer_transfer_io, consumer, "udp-echo");
+        wait_service(consumer_control_io, consumer_transfer_io, consumer, "udp-self");
         const BytesBuf maximum_payload(DatagramHeader::maximum_user_payload, 0x5a);
         expect_round_trip(probe, maximum_payload);
         expect_round_trip(self_probe, maximum_payload);
-        asio::co_spawn(consumer_transfer_io, test_agent::check_network(*consumer, relay_address), asio::use_future).get();
-        asio::co_spawn(producer_transfer_io, test_agent::check_network(*producer, relay_address), asio::use_future).get();
+        asio::co_spawn(consumer_transfer_io, test_agent::check_network(consumer, relay_address), asio::use_future).get();
+        asio::co_spawn(producer_transfer_io, test_agent::check_network(producer, relay_address), asio::use_future).get();
 
         const BytesBuf oversized_payload(DatagramHeader::maximum_user_payload + 1, 0x6b);
         expect_drop(probe, oversized_payload);
@@ -334,13 +331,13 @@ int main()
         {
             std::this_thread::sleep_for(10ms);
             const auto node_empty = asio::co_spawn(server_control_io, [&]() -> asio::awaitable<bool> {
-                co_return test_access::RelayNode_relay_sessions_(*server).empty();
+                co_return test_access::RelayNode_relay_sessions_(server).empty();
             }, asio::use_future).get();
             const auto consumer_empty = asio::co_spawn(consumer_transfer_io, [&]() -> asio::awaitable<bool> {
-                co_return test_access::Forwarder_relays_(*test_access::RelayAgent_forwarder_(*consumer)).empty();
+                co_return test_access::Forwarder_relays_(test_access::RelayAgent_forwarder_(consumer)).empty();
             }, asio::use_future).get();
             const auto producer_empty = asio::co_spawn(producer_transfer_io, [&]() -> asio::awaitable<bool> {
-                co_return test_access::Forwarder_relays_(*test_access::RelayAgent_forwarder_(*producer)).empty();
+                co_return test_access::Forwarder_relays_(test_access::RelayAgent_forwarder_(producer)).empty();
             }, asio::use_future).get();
             if (node_empty && consumer_empty && producer_empty)
             {
@@ -368,9 +365,11 @@ int main()
         const auto attach_shaped_payload = WireMessage::pack(RelayAttach::to_msg({RelayAttach::Producer, 7, 9}));
         expect_round_trip(probe, attach_shaped_payload);
 
-        producer->stop();
-        producer_control_thread.join();
+        producer.stop();
+        producer_transfer_work.reset();
         producer_transfer_thread.join();
+        producer_control_work.reset();
+        producer_control_thread.join();
         std::this_thread::sleep_for(300ms);
 
         asio::io_context replacement_control_io(1);
@@ -381,9 +380,11 @@ int main()
         replacement_settings.network_label = "lo:host-a";
         replacement_settings.services.push_back(
             AgentServiceConfig{"udp-echo", "127.0.0.1", target_port, RelayProtocol::Udp});
-        auto replacement = std::make_shared<RelayAgent>(replacement_control_io, replacement_transfer_io,
+        RelayAgent replacement(replacement_control_io, replacement_transfer_io,
                                                        replacement_context, std::move(replacement_settings));
-        replacement->start();
+        auto replacement_control_work = asio::make_work_guard(replacement_control_io);
+        auto replacement_transfer_work = asio::make_work_guard(replacement_transfer_io);
+        replacement.start();
         std::thread replacement_control_thread([&replacement_control_io]() { replacement_control_io.run(); });
         std::thread replacement_transfer_thread([&replacement_transfer_io]() { replacement_transfer_io.run(); });
         // A cached service location is not a registration acknowledgement from the replacement Producer.
@@ -391,31 +392,37 @@ int main()
         for (int attempt = 0; attempt < 200; ++attempt)
         {
             registered = asio::co_spawn(server_control_io, [&]() -> asio::awaitable<bool> {
-                co_return test_access::RelayNode_registry_(*server).find_service("udp-echo").has_value();
+                co_return test_access::RelayNode_registry_(server).find_service("udp-echo").has_value();
             }, asio::use_future).get();
             if (registered)
                 break;
             std::this_thread::sleep_for(10ms);
         }
         require(registered, "Replacement UDP Producer did not register");
-        wait_service(consumer_control_io, consumer_transfer_io, *consumer, "udp-echo");
+        wait_service(consumer_control_io, consumer_transfer_io, consumer, "udp-echo");
         expect_round_trip(probe, payload);
         expect_round_trip(second_probe, payload);
 
-        replacement->stop();
-        consumer->stop();
-        server->stop();
+        replacement.stop();
+        consumer.stop();
+        server.stop();
         asio::post(echo_io, [&echo_socket]() {
             asio::error_code ignored;
             echo_socket.close(ignored);
         });
-        replacement_control_thread.join();
+        replacement_transfer_work.reset();
         replacement_transfer_thread.join();
-        consumer_control_thread.join();
+        replacement_control_work.reset();
+        replacement_control_thread.join();
+        consumer_transfer_work.reset();
         consumer_transfer_thread.join();
-        server_control_thread.join();
+        consumer_control_work.reset();
+        consumer_control_thread.join();
         server_transfer_tcp_thread.join();
         server_transfer_udp_thread.join();
+        cluster_data.join();
+        control_work.reset();
+        server_control_thread.join();
         echo_thread.join();
 
         std::cout << "[PASS] Native UDP one-shot setup, multiple client endpoints, forwarding and control lifecycle\n";

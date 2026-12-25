@@ -1,7 +1,8 @@
 #ifndef RELAYWEAVE_AGENT_SESSION_H
 #define RELAYWEAVE_AGENT_SESSION_H
 
-#include "relay_agent.h"
+#include "agent_common.h"
+#include "agent_config.h"
 #include "udp_channel.h"
 #include "xfr_channel.h"
 #include <variant>
@@ -20,7 +21,7 @@ class AgentSession
      * @return Completes after transfer tasks and sockets drain. Forwarder removes the session on completion.
      * @pre The caller retains the session until the task completes.
      */
-    asio::awaitable<void> run(std::vector<std::string> configured_path = {});
+    asio::awaitable<void> run(std::vector<std::string> configured_path);
     // Returns true when this call supplies the first cancellation cause.
     bool cancel(std::string cause);
 
@@ -63,7 +64,7 @@ class AgentSession
 
     bool producer() const
     {
-        return target.has_value();
+        return target != nullptr;
     }
 
     /** @brief Validate the attachment and prepare UDP framing before publishing the endpoint. */
@@ -71,7 +72,15 @@ class AgentSession
     void handle(CtrlCommand command, const njson &params);
     void fail(std::string cause);
     void close_io();
+    void throw_if_cancelled() const;
     asio::awaitable<void> attach();
+    asio::awaitable<void> attach_stream(RelayAttach attachment, asio::any_io_executor probes);
+    asio::awaitable<BytesBuf> attach_udp(RelayAttach attachment, asio::any_io_executor probes);
+    DatagramData *active_datagram();
+    /** @brief Forwarder holds the session and payload until the listener's send completes. */
+    asio::awaitable<void> send_local_datagram(std::span<const std::uint8_t> payload);
+    void expire_datagram(std::chrono::steady_clock::time_point cutoff);
+    asio::awaitable<void> relay_datagrams();
     /** @brief Authenticate the peer and confirm the service before touching the TLS Producer target. */
     asio::awaitable<void> establish_tls();
     /** @brief Complete TLS shutdown and carrier EOF on transfer_io within one disconnect deadline. */
@@ -92,7 +101,7 @@ class AgentSession
     RelaySelection selection;
     std::optional<RelayEndpoint> endpoint;
     std::optional<std::size_t> forward;
-    std::optional<AgentServiceConfig> target;
+    const AgentServiceConfig *target = nullptr; // Producers borrow the immutable service from AgentConfig.
     using Data = std::variant<StreamData, DatagramData>;
     Data data;
     asio::steady_timer changed;

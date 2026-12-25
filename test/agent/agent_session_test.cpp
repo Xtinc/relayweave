@@ -1,13 +1,15 @@
 #include "node_address_fixture.h"
+#include "tls_test_config.h"
 #include "test_data.h"
 #include "agent_session.h"
-#include "forwarder.h"
+#include "relay_agent.h"
 #include <array>
 #include <future>
 #include <iostream>
 #include <string_view>
 
 #include "member_access.h"
+TEST_MEMBER(RelayAgent, forwarder_)
 TEST_MEMBER(AgentSession, target)
 TEST_MEMBER(AgentSession, selection)
 TEST_MEMBER(AgentSession, endpoint)
@@ -15,19 +17,18 @@ TEST_MEMBER(AgentSession, data)
 TEST_MEMBER(AgentSession, phase)
 TEST_MEMBER(AgentSession, node_closed)
 TEST_MEMBER(AgentSession, reason)
-TEST_MEMBER(AgentSession, deadline)
 TEST_MEMBER(AgentSession, handle)
 
 namespace
 {
 struct AgentSessionTestAccess
 {
-    static std::shared_ptr<AgentSession> producer(Forwarder &owner, std::uint16_t target_port,
+    static std::shared_ptr<AgentSession> producer(Forwarder &owner, const AgentServiceConfig &service,
                                                  std::uint16_t entry_port)
     {
         auto session = std::make_shared<AgentSession>(owner, 7, ServiceKey{"drain-test", RelayProtocol::Tcp},
                                                      std::string{}, std::chrono::steady_clock::now() + std::chrono::seconds(2));
-        test_access::AgentSession_target(*session) = AgentServiceConfig{"drain-test", "127.0.0.1", target_port};
+        test_access::AgentSession_target(*session) = &service;
         test_access::AgentSession_handle(*session, CtrlCommand::RelayOpened,
             njson{{"network_ports", test_node_address("127.0.0.1").to_params().at("network_ports")}, {"uuid", std::uint64_t{1}}, {"ticket", std::uint64_t{2}},
                   {"flow_id", std::uint64_t{3}}, {"data_port", entry_port}});
@@ -154,13 +155,15 @@ enum class End
     Normal,
     LateNodeClose,
     SlowGreeting,
+    ControlClosed,
     Reset,
     Cancel,
     CancelEmpty,
 };
 
 asio::awaitable<void> exchange(AgentSession &session, tcp::acceptor &target, tcp::acceptor &entry, End end,
-                               const bool &session_finished, const std::shared_ptr<TLSChannel> &control)
+                               const bool &session_finished, const std::shared_ptr<TLSChannel> &control,
+                               std::shared_ptr<TLSChannel> &channel)
 {
     auto application = co_await target.async_accept(asio::cancel_after(1s, asio::use_awaitable));
     auto node = co_await entry.async_accept(asio::cancel_after(1s, asio::use_awaitable));
@@ -177,6 +180,26 @@ asio::awaitable<void> exchange(AgentSession &session, tcp::acceptor &target, tcp
         attachment.uuid != 1 || attachment.ticket != 2)
     {
         throw std::runtime_error("Agent control attachment changed");
+    }
+    if (end == End::ControlClosed)
+    {
+        // Withhold relay.ready while the old primary is drained and released.
+        channel->disconnect();
+        control->disconnect();
+        channel.reset();
+        const auto &retired = test_access::AgentSession_selection(session).server.channel;
+        const auto deadline = std::chrono::steady_clock::now() + 1s;
+        asio::steady_timer timer(co_await asio::this_coro::executor);
+        while (!retired.expired() && !session_finished && std::chrono::steady_clock::now() < deadline)
+        {
+            timer.expires_after(1ms);
+            co_await timer.async_wait(asio::use_awaitable);
+        }
+        if (session_finished || !retired.expired())
+            throw std::runtime_error("Pending attachment retained the closed primary channel");
+        session.cancel("test stop");
+        AgentSessionTestAccess::closed(session);
+        co_return;
     }
     AgentSessionTestAccess::ready(session);
 
@@ -243,21 +266,22 @@ asio::awaitable<void> exchange(AgentSession &session, tcp::acceptor &target, tcp
 asio::awaitable<void> exercise(asio::io_context &control, asio::io_context &transfer,
                                asio::ssl::context &ssl, End end)
 {
-    auto agent = std::make_shared<RelayAgent>(control, transfer, ssl, AgentConfig{});
     AgentConfig config;
     config.channel.handshake_timeout = 1s;
     config.connect_timeout = 1s;
     config.relay_open_timeout = 2s;
-    auto owner = std::make_unique<Forwarder>(*agent, transfer.get_executor(), ssl, config);
-    owner->start();
+    RelayAgent agent(control, transfer, ssl, config);
+    auto &owner = test_access::RelayAgent_forwarder_(agent);
+    owner.start();
     if (end == End::Normal)
     {
-        AgentSessionTestAccess::validate_close_messages(*owner);
-        AgentSessionTestAccess::validate_endpoint(*owner);
+        AgentSessionTestAccess::validate_close_messages(owner);
+        AgentSessionTestAccess::validate_endpoint(owner);
     }
     tcp::acceptor target(transfer, {asio::ip::address_v4::loopback(), 0});
     tcp::acceptor entry(transfer, {asio::ip::address_v4::loopback(), 0});
-    auto session = AgentSessionTestAccess::producer(*owner, target.local_endpoint().port(), entry.local_endpoint().port());
+    const AgentServiceConfig service{"drain-test", "127.0.0.1", target.local_endpoint().port()};
+    auto session = AgentSessionTestAccess::producer(owner, service, entry.local_endpoint().port());
     asio::ssl::context server_ssl(asio::ssl::context::tls);
     const auto files = test_data::directory();
     server_ssl.use_certificate_chain_file((files / "tls_channel_test_server.pem").string());
@@ -267,26 +291,28 @@ asio::awaitable<void> exercise(asio::io_context &control, asio::io_context &tran
     tcp::socket control_socket(transfer);
     co_await control_socket.async_connect(control_listener.local_endpoint(), asio::use_awaitable);
     auto peer = std::make_shared<TLSChannel>(co_await control_listener.async_accept(asio::use_awaitable),
-                                           server_ssl, TLSChannelRole::S);
-    auto channel = std::make_shared<TLSChannel>(std::move(control_socket), ssl, TLSChannelRole::C);
+                                           server_ssl, TLSChannelRole::S, test_tls::defaults);
+    auto channel = std::make_shared<TLSChannel>(std::move(control_socket), ssl, TLSChannelRole::C, test_tls::defaults);
     co_await await_transfers(peer->start({}), channel->start("localhost"));
     test_access::AgentSession_selection(*session).server = ServerRoute{channel, "test-node"};
     bool session_finished = false;
     const auto run_session = [&]() -> asio::awaitable<void> {
-        co_await session->run();
+        co_await session->run({});
         session_finished = true;
     };
-    co_await await_transfers(run_session(), exchange(*session, target, entry, end, session_finished, peer));
+    co_await await_transfers(run_session(), exchange(*session, target, entry, end, session_finished, peer, channel));
     if (end != End::Normal && end != End::LateNodeClose && end != End::SlowGreeting)
     {
         session->cancel("late cancellation");
     }
-    const auto expected_reason = end == End::Cancel ? "test stop" : (end == End::CancelEmpty ? "relay cancelled" : "");
+    const auto expected_reason = end == End::Cancel || end == End::ControlClosed
+                                     ? "test stop"
+                                     : (end == End::CancelEmpty ? "relay cancelled" : "");
     AgentSessionTestAccess::verify(*session, expected_reason, end == End::Reset);
-    owner->stop();
-    co_await owner->close();
-    co_await channel->async_disconnect();
-    co_await peer->async_disconnect();
+    owner.stop();
+    if (channel)
+        channel->disconnect();
+    peer->disconnect();
 }
 
 } // namespace
@@ -300,7 +326,8 @@ int main()
         ssl.use_certificate_chain_file((files / "tls_channel_test_client.pem").string());
         ssl.use_private_key_file((files / "tls_channel_test_client.key").string(), asio::ssl::context::pem);
         ssl.load_verify_file((files / "tls_channel_test_ca.pem").string());
-        for (const auto end : {End::Normal, End::LateNodeClose, End::SlowGreeting, End::Reset, End::Cancel, End::CancelEmpty})
+        for (const auto end : {End::Normal, End::LateNodeClose, End::SlowGreeting, End::ControlClosed,
+                               End::Reset, End::Cancel, End::CancelEmpty})
         {
             asio::io_context control(1);
             asio::io_context transfer(1);

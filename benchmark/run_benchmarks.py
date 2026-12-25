@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the five data-path benchmarks and preserve measurements, logs and host information."""
+"""Run business and channel benchmarks and preserve measurements, logs and host information."""
 import argparse
 import csv
 from datetime import datetime, timezone
@@ -18,15 +18,19 @@ except ImportError:
     resource = None
 
 
+CASES = ("business", "tcp_relay", "tls_relay", "udp_relay", "flow", "congestion")
+
+
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build-dir", type=Path, default=Path("build-flow-perf"))
     parser.add_argument("--output", type=Path, help="Default: <build-dir>/benchmark/results/<UTC timestamp>")
-    parser.add_argument("--cases", nargs="+", choices=("tcp_relay", "tls_relay", "udp_relay", "flow", "congestion"),
-                        default=["tcp_relay", "tls_relay", "udp_relay", "flow", "congestion"])
+    parser.add_argument("--cases", nargs="+", choices=CASES, default=CASES)
     parser.add_argument("--quick", action="store_true", help="One repeat, smaller payload counts and short Flow/congestion runs")
     parser.add_argument("--timeout-seconds", type=int, default=120, help="Maximum runtime of each executable")
     args = parser.parse_args()
+    if len(set(args.cases)) != len(args.cases):
+        parser.error("duplicate cases would overwrite measurements")
     if not 1 <= args.timeout_seconds <= 600:
         parser.error("timeout must be in [1, 600]")
     args.build_dir = args.build_dir.resolve()
@@ -36,6 +40,65 @@ def arguments():
 
 def usage():
     return resource.getrusage(resource.RUSAGE_CHILDREN) if resource else None
+
+
+def check_business(grouped, iterations):
+    # Count application payload only. Setup probes, EOF and UDP fragments are separate.
+    expected = {f"business/{protocol}/first_reply": (1, 128) for protocol in ("tcp", "tls", "udp")}
+    for protocol in ("tcp", "tls"):
+        expected[f"business/{protocol}/duplex"] = (2 * iterations, 2 * iterations * 32768)
+        expected[f"business/{protocol}/application_eof"] = (1, 0)
+    for size in (1400, 4096):
+        expected[f"business/udp/roundtrip/{size}"] = (iterations, 2 * iterations * size)
+    if grouped.keys() != expected.keys():
+        raise ValueError("unexpected or missing business stages")
+    for name, samples in grouped.items():
+        for sample in samples:
+            if (sample["operations"], sample["payload_bytes"]) != expected[name]:
+                raise ValueError(f"incorrect operation or payload count for {name}")
+
+
+def check_flow(directory):
+    summary = json.loads((directory / "summary.json").read_text())
+    if summary["status"] != "passed" or not summary["pool_resources_released_after_cleanup"]:
+        raise ValueError("flow benchmark or cleanup failed")
+    with (directory / "timeline.csv").open() as stream:
+        timeline = list(csv.DictReader(stream))
+    with (directory / "flows.csv").open() as stream:
+        flows = list(csv.DictReader(stream))
+    for phase in range(len(summary["rates_mbps"])):
+        samples = [row for row in timeline if int(row["phase"]) == phase]
+        pairs = [row for row in flows if int(row["phase"]) == phase]
+        if not samples or len(pairs) != summary["flows"] * summary["directions"]:
+            raise ValueError(f"incomplete flow samples for phase {phase}")
+        if sum(int(r["received_bytes"]) for r in samples) != sum(int(r["received_bytes"]) for r in pairs):
+            raise ValueError(f"timeline and per-flow byte totals differ for phase {phase}")
+
+
+def relay_rows(path, case, repeats):
+    data = json.loads(path.read_text())
+    if not data["passed"] or data["target"] != case or data["repeats"] != repeats or not data["samples"]:
+        raise ValueError("incomplete benchmark result")
+    grouped = {}
+    for sample in data["samples"]:
+        grouped.setdefault(sample["case"], []).append(sample)
+    if case == "business":
+        check_business(grouped, data["iterations"])
+    rows = []
+    for name, samples in grouped.items():
+        if len(samples) != repeats:
+            raise ValueError(f"incomplete repeats for {name}")
+        row = {"target": case, "case": name, "repeats": len(samples),
+               "median_ns_per_operation": statistics.median(s["ns_per_operation"] for s in samples),
+               "median_operations_per_second": statistics.median(s["operations_per_second"] for s in samples),
+               "median_payload_mbps": statistics.median(s["payload_mbps"] for s in samples),
+               "median_cpu_seconds": statistics.median(s["cpu_seconds"] for s in samples),
+               "min_seconds": min(s["seconds"] for s in samples), "max_seconds": max(s["seconds"] for s in samples)}
+        for key in ("rtt_p50_us", "rtt_p95_us", "rtt_p99_us", "offered_pps", "loss_pct"):
+            row["median_" + key] = (statistics.median(s["details"][key] for s in samples)
+                                    if key in samples[0]["details"] else None)
+        rows.append(row)
+    return rows
 
 
 def main():
@@ -70,11 +133,11 @@ def main():
         executable = args.build_dir / "benchmark" / ("benchmark_" + target)
         command = [str(executable)]
         if target in ("flow", "congestion"):
+            phase_seconds = ("3" if args.quick else "8") if case == "slow-flow" else ("1" if args.quick else "5")
             command += ["--flows", "100", "--nodes", "3", "--warmup-seconds", "0" if args.quick else "2",
-                        "--phase-seconds", "1" if args.quick else "5", "--output", str(args.output / case)]
+                        "--phase-seconds", phase_seconds, "--output", str(args.output / case)]
             if case == "slow-flow":
-                command += ["--rates-mbps", "0", "--pause-flow-ms", "1000" if args.quick else "3000",
-                            "--phase-seconds", "3" if args.quick else "8"]
+                command += ["--rates-mbps", "0", "--pause-flow-ms", "1000" if args.quick else "3000"]
         else:
             command += ["--repeats", "1" if args.quick else "3", "--output", str(args.output / (case + ".json"))]
             if args.quick:
@@ -100,42 +163,66 @@ def main():
             run["cpu_seconds"] = after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
             # ru_maxrss is a high-water mark across children; label it as suite peak, not per-case RSS.
             run["suite_peak_rss_mib"] = after.ru_maxrss / (1024 * 1024 if sys.platform == "darwin" else 1024)
-        failed |= run["returncode"] != 0
+        if run["returncode"] == 0:
+            try:
+                if target in ("flow", "congestion"):
+                    check_flow(args.output / case)
+                else:
+                    rows.extend(relay_rows(args.output / (case + ".json"), case, 1 if args.quick else 3))
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                run["error"] = f"invalid measurement: {error}"
+                print(f"{case}: {run['error']}", file=sys.stderr)
+        run["passed"] = run["returncode"] == 0 and "error" not in run
+        failed |= not run["passed"]
         environment["runs"].append(run)
-        measurement = args.output / (case + ".json")
-        if run["returncode"] == 0 and measurement.exists():
-            data = json.loads(measurement.read_text())
-            grouped = {}
-            for sample in data["samples"]:
-                grouped.setdefault(sample["case"], []).append(sample)
-            for name, samples in grouped.items():
-                rows.append({"target": case, "case": name, "repeats": len(samples),
-                             "median_ns_per_operation": statistics.median(s["ns_per_operation"] for s in samples),
-                             "median_operations_per_second": statistics.median(s["operations_per_second"] for s in samples),
-                             "median_payload_mbps": statistics.median(s["payload_mbps"] for s in samples),
-                             "median_cpu_seconds": statistics.median(s["cpu_seconds"] for s in samples),
-                             "min_seconds": min(s["seconds"] for s in samples), "max_seconds": max(s["seconds"] for s in samples)})
         (args.output / "environment.json").write_text(json.dumps(environment, indent=2, ensure_ascii=False) + "\n")
     if rows:
         with (args.output / "relays.csv").open("w", newline="") as output:
             writer = csv.DictWriter(output, fieldnames=list(rows[0]))
             writer.writeheader()
             writer.writerows(rows)
-    lines = ["# 关键通道性能记录", "", f"开始时间（UTC）：{environment['started_utc']}",
+    lines = ["# 业务流程与通道性能记录", "", f"开始时间（UTC）：{environment['started_utc']}",
              f"运行环境：{environment['platform']}，{environment['machine']}",
-             f"模式：{'短时验证，单次采样' if args.quick else 'Relay 重复三次，Flow 单次连续采样'}", "",
+             f"模式：{'短时验证，单次采样' if args.quick else '业务与 Relay 重复三次，Flow 单次连续采样'}", "",
              "| 用例 | 状态 | 总耗时 s | 进程 CPU s | 累计子进程峰值 RSS MiB |", "|---|---|---:|---:|---:|"]
     for run in environment["runs"]:
-        lines.append(f"| {run['case']} | {'通过' if run['returncode'] == 0 else '失败'} | {run['seconds']:.3f} | "
+        lines.append(f"| {run['case']} | {'通过' if run['passed'] else '失败'} | {run['seconds']:.3f} | "
                      f"{run.get('cpu_seconds', 0):.3f} | {run.get('suite_peak_rss_mib', 0):.2f} |")
-    lines += ["", "RSS 为当前套件已退出子进程的累计峰值；原始命令、日志、构建与主机信息见 environment.json。",
-              "指标包含用例内的数据校验开销；吞吐为业务载荷，TCP/TLS 与 UDP 饱和测量均合计两个方向。", "",
-              "| Relay 用例 | 次数 | 中位耗时 ns/操作 | 中位操作/秒 | 中位载荷 Mbps |", "|---|---:|---:|---:|---:|"]
-    for row in rows:
-        lines.append(f"| {row['case']} | {row['repeats']} | {row['median_ns_per_operation']:.1f} | "
-                     f"{row['median_operations_per_second']:.0f} | {row['median_payload_mbps']:.2f} |")
-    lines += ["", "逐次原始值及 UDP RTT 分位数、发包率、转发量与丢包率见各 Relay JSON，汇总见 relays.csv。",
-              "通过表示执行与数据/状态校验成功，实测性能不使用跨机器统一通过阈值。"]
+    lines += ["", "RSS 为本轮已退出子进程的累计峰值。命令、错误和环境见 environment.json。"]
+    business = [row for row in rows if row["target"] == "business"]
+    if business:
+        lines += ["", "## 真实单节点业务", "",
+                  "首次往返从本地连接或首包开始，包含建流和 64 字节请求及应答。控制面注册与发现已完成。",
+                  "双向吞吐仅含稳定传输。应用 EOF 从双方半关闭开始计时，另行检查会话排空。", "",
+                  "| 协议 | 首次往返 ms | 双向吞吐 Mbps | 应用 EOF ms |", "|---|---:|---:|---:|"]
+        by_name = {row["case"]: row for row in business}
+        for protocol in ("tcp", "tls", "udp"):
+            prefix = f"business/{protocol}/"
+            first = by_name[prefix + "first_reply"]["median_ns_per_operation"] / 1e6
+            duplex = by_name.get(prefix + "duplex")
+            close = by_name.get(prefix + "application_eof")
+            rate = f"{duplex['median_payload_mbps']:.2f}" if duplex else "—"
+            eof = f"{close['median_ns_per_operation'] / 1e6:.3f}" if close else "—"
+            lines.append(f"| {protocol.upper()} | {first:.3f} | {rate} | {eof} |")
+    latency = [row for row in rows if row["median_rtt_p50_us"] is not None]
+    if latency:
+        lines += ["", "## UDP 单在途往返", "", "各列为每轮分位数的中位数。", "",
+                  "| 用例 | p50 μs | p95 μs | p99 μs |", "|---|---:|---:|---:|"]
+        for row in latency:
+            lines.append(f"| {row['case']} | {row['median_rtt_p50_us']:.1f} | "
+                         f"{row['median_rtt_p95_us']:.1f} | {row['median_rtt_p99_us']:.1f} |")
+    channels = [row for row in rows if row["target"] != "business"]
+    if channels:
+        lines += ["", "## 通道微基准", "",
+                  "| 用例 | 次数 | 中位耗时 ns/操作 | 中位操作/秒 | 中位载荷 Mbps | 丢包率 |",
+                  "|---|---:|---:|---:|---:|---:|"]
+        for row in channels:
+            loss = row["median_loss_pct"]
+            loss_text = f"{loss:.3f}%" if loss is not None else "—"
+            lines.append(f"| {row['case']} | {row['repeats']} | {row['median_ns_per_operation']:.1f} | "
+                         f"{row['median_operations_per_second']:.0f} | {row['median_payload_mbps']:.2f} | {loss_text} |")
+    if rows:
+        lines += ["", "业务和通道原始记录见各自的 JSON，汇总见 relays.csv。吞吐只计入成功交付的业务载荷，包含数据校验耗时。"]
     if any((args.output / case / "summary.json").exists() for case in ("flow", "congestion", "slow-flow")):
         flow_report = Path(__file__).with_name("flow_report.py")
         result = subprocess.run([sys.executable, str(flow_report), str(args.output)], cwd=source)

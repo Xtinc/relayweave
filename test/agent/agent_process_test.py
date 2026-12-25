@@ -3,6 +3,7 @@
 import contextlib
 import json
 from pathlib import Path
+import shutil
 import signal
 import socket
 import subprocess
@@ -17,9 +18,14 @@ def reserve(stack):
     return sock.getsockname()[1]
 
 
-def run(binary, data, directory, stop_signal=None):
+def run(binary, data, directory, stop_signal=None, producer_only=False):
     with contextlib.ExitStack() as reservations:
         server_port, forward_port, occupied_port = [reserve(reservations) for _ in range(3)]
+    if stop_signal == signal.SIGTERM and not producer_only:
+        (directory / "certs").mkdir()
+        for name in ("tls_channel_test_ca.pem", "tls_channel_test_client.pem", "tls_channel_test_client.key"):
+            shutil.copyfile(data / name, directory / "certs" / name)
+        data = Path("certs")
     config = {
         "server": {"host": "127.0.0.1", "port": server_port, "connect_timeout_ms": 200},
         "certificate": {
@@ -30,8 +36,16 @@ def run(binary, data, directory, stop_signal=None):
         "forwards": [{"service": "echo", "listen_address": "127.0.0.1",
                       "listen_port": forward_port, "protocol": "tcp"}],
     }
-    with socket.socket() as occupied:
-        if stop_signal is None:
+    with contextlib.ExitStack() as sockets:
+        occupied = sockets.enter_context(socket.socket())
+        if producer_only:
+            del config["forwards"]
+            config["services"] = [{"name": "echo", "target_host": "127.0.0.1",
+                                   "target_port": forward_port, "protocol": "tcp"}]
+            occupied.bind(("127.0.0.1", server_port))
+            occupied.listen()
+            occupied.settimeout(5)
+        elif stop_signal is None:
             occupied.bind(("127.0.0.1", occupied_port))
             occupied.listen()
             config["forwards"].append({"service": "blocked", "listen_address": "127.0.0.1",
@@ -41,7 +55,13 @@ def run(binary, data, directory, stop_signal=None):
         process = subprocess.Popen([binary, str(path)], stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, text=True)
         try:
-            if stop_signal is not None:
+            if producer_only:
+                # Leave the TLS handshake pending with no local listeners to keep transfer_io alive.
+                peer = sockets.enter_context(occupied.accept()[0])
+                peer.settimeout(5)
+                if not peer.recv(1):
+                    raise RuntimeError("Agent closed before starting its handshake")
+            elif stop_signal is not None:
                 deadline = time.monotonic() + 5
                 while True:
                     try:
@@ -51,6 +71,7 @@ def run(binary, data, directory, stop_signal=None):
                         if process.poll() is not None or time.monotonic() >= deadline:
                             raise RuntimeError("Agent did not open its local listener")
                         time.sleep(0.01)
+            if stop_signal is not None:
                 process.send_signal(stop_signal)
             output, _ = process.communicate(timeout=5)
             expected = 0 if stop_signal is not None else 1
@@ -71,4 +92,5 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         for stop_signal in (signal.SIGTERM, signal.SIGINT, None):
             run(sys.argv[1], Path(sys.argv[2]).resolve(), Path(directory), stop_signal)
+        run(sys.argv[1], Path(sys.argv[2]).resolve(), Path(directory), signal.SIGTERM, producer_only=True)
     print("[PASS] Agent blocking signal shutdown, listener release and failed-start worker cleanup")

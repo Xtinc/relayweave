@@ -1,12 +1,14 @@
 #ifndef RELAYWEAVE_NODE_COMMON_H
 #define RELAYWEAVE_NODE_COMMON_H
 
-#include "udp_limits.h"
+#include "node_config.h"
+#include "udp_channel.h"
 #include "async_event.h"
 #include "tls_channel.h"
 #include "xfr_channel.h"
 #include <asio/experimental/concurrent_channel.hpp>
 #include <chrono>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -63,15 +65,6 @@ struct PeerEvent
     UdpLimits limits;
 };
 
-/** @brief Set service byte rates and burst sizes; a zero rate disables that direction's limit. */
-struct TrafficLimitConfig
-{
-    std::size_t rx_bytes_per_second = 0;
-    std::size_t rx_burst_bytes = 0;
-    std::size_t tx_bytes_per_second = 0;
-    std::size_t tx_burst_bytes = 0;
-};
-
 /**
  * @brief Describe one Agent's data attachment without owning its runtime resources.
  * @details Managers return this value to control_io. session_id is nonzero for UDP and zero for streams.
@@ -99,8 +92,8 @@ struct AttachPair
     AttachInfo consumer;
 };
 
-/** @brief Installed relay credentials: absent, one multi-node role, or both local roles. */
-using AttachResult = std::variant<std::monostate, AttachInfo, AttachPair, UdpLimits>;
+/** @brief Installed relay credentials: one multi-node role, or both local roles. */
+using AttachResult = std::variant<AttachInfo, AttachPair>;
 
 /**
  * @brief Share service byte counters, sampled rates, and active accessor counts.
@@ -178,32 +171,40 @@ class RelayTransport
   public:
     using Authorizations = asio::experimental::concurrent_channel<void(asio::error_code, RelayAttach)>;
 
+    /**
+     * @brief Carry one-time initialization and borrowed Flow identity into the data task.
+     * @details deadline is an absolute steady-clock setup deadline; traffic and accessor move into
+     * the pair during preparation. An empty flow_protocol selects a local pair. Otherwise the borrowed
+     * protocol must outlive the task, epoch/flow_id identify an installed Flow, and role is Consumer or Producer.
+     */
+    struct Setup
+    {
+        std::chrono::steady_clock::time_point deadline;
+        SRVTrafficPtr traffic;
+        std::string accessor;
+        std::optional<std::reference_wrapper<FlowProtocol>> flow_protocol;
+        std::uint64_t epoch = 0;
+        std::uint64_t flow_id = 0;
+        int role = RelayAttach::Consumer;
+    };
+
     virtual ~RelayTransport() = default;
     virtual asio::any_io_executor executor() const = 0;
 
     virtual AttachPair install_local_pair() = 0;
     virtual AttachInfo install_remote_pair(int role) = 0;
 
-    /** @brief Await transport attachment and prepare accounting; streams consume control authorizations,
-     * while datagrams await the authenticated sources supplied by their shared listener. */
-    virtual asio::awaitable<void> prepare_local_pair(std::uint64_t uuid, Authorizations &authorizations,
-                                                     SRVTrafficPtr traffic, std::string accessor) = 0;
-    /** @brief Await attachment and bind the borrowed protocol's Flow; it must outlive this operation. */
-    virtual asio::awaitable<void> prepare_remote_pair(std::uint64_t uuid, Authorizations &authorizations,
-                                                      FlowProtocol &protocol, std::uint64_t epoch,
-                                                      std::uint64_t flow_id, SRVTrafficPtr traffic,
-                                                      std::string accessor) = 0;
-
-    /** @brief Snapshot the UDP capabilities of authenticated attachments on the transport executor.
-     * @param uuid Prepared relay identity. @return Directional payload limits or legacy mode. */
-    virtual UdpLimits udp_limits(std::uint64_t uuid) const { return {}; }
-
-    virtual void activate_local_pair(std::uint64_t uuid) = 0;
-    virtual void activate_remote_pair(std::uint64_t uuid) = 0;
-    virtual asio::awaitable<void> run_local_pair(std::uint64_t uuid) = 0;
-    virtual asio::awaitable<void> run_remote_pair(std::uint64_t uuid) = 0;
-    virtual void close_local_pair(std::uint64_t uuid) = 0;
-    virtual void close_remote_pair(std::uint64_t uuid) = 0;
+    /** @brief Retain the pair until attached, bind any remote Flow and consume setup.traffic and accessor.
+     * @return Negotiated directional limits for UDP or zeroes for streams.
+     * @details Only traffic and accessor may be moved. The controller still reads the original deadline.
+     */
+    virtual asio::awaitable<UdpLimits> prepare_pair(std::uint64_t uuid, Authorizations &authorizations, Setup &setup) = 0;
+    /** @brief Activate a prepared pair before submitting relay.ready. */
+    virtual void activate_pair(std::uint64_t uuid) = 0;
+    /** @brief Begin forwarding after relay.ready and retain the pair until its I/O has drained. */
+    virtual asio::awaitable<void> run_pair(std::uint64_t uuid) = 0;
+    /** @brief Unregister the pair and any bindings before closing it and releasing the ID. Idempotent. */
+    virtual void close_pair(std::uint64_t uuid) = 0;
 };
 
 /**
@@ -352,13 +353,5 @@ class RelayIdAllocator
     std::unordered_set<std::uint64_t> active_ids_;
     std::uint64_t next_uuid_ = 1;
 };
-
-/**
- * @brief Generate a nonzero cryptographic ID; throw if OpenSSL random generation fails.
- * @return Cryptographically generated nonzero 64-bit value; uniqueness is checked by the caller where
- * required.
- * @throws std::runtime_error If OpenSSL cannot produce random bytes.
- */
-std::uint64_t generate_random_id();
 
 #endif

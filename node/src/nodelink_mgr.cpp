@@ -1,5 +1,7 @@
 #include "nodelink_mgr.h"
+#include "icmp.h"
 #include "node_common.h"
+#include "random_id.h"
 #include <algorithm>
 #include <iterator>
 #include <limits>
@@ -92,40 +94,28 @@ njson NodeLinkMgr::FlowParams::to_params() const
     return p;
 }
 
-NodeLinkMgr::NodeLinkMgr(asio::any_io_executor control, asio::any_io_executor data, ClusterConfig config,
-                         std::string tcp_address, std::string udp_address, ClusterMgr &cluster, Topology &topology)
-    : control_(control), config_(std::move(config)), cluster_(cluster), topology_(topology),
-      protocol_(std::make_shared<FlowProtocol>(data, control, config_.node_id, std::move(tcp_address), config_.tcp_port,
-                                               std::move(udp_address), config_.udp_port)),
-      events_done_(control)
+NodeLinkMgr::NodeLinkMgr(asio::any_io_executor control, asio::any_io_executor data, const NodeConfig &config,
+                         ClusterMgr &cluster, Topology &topology, NodeJournal &journal)
+    : control_(control), config_(config.cluster), cluster_(cluster), topology_(topology),
+      protocol_(data, control, config_.node_id, config.tcp.address, config_.tcp_port, config.datagram.address,
+                config_.udp_port, journal)
 {
-    events_done_.expires_at(Clock::time_point::max());
 }
 
 void NodeLinkMgr::start()
 {
-    protocol_->links().start();
+    protocol_.links().start();
 }
 
 void NodeLinkMgr::activate()
 {
     running_ = true;
-    protocol_->activate();
-    asio::post(control_, [this] {
-        if (!running_)
+    protocol_.activate();
+    asio::co_spawn(control_, receive_events(), [](std::exception_ptr error) {
+        if (error)
         {
-            return;
+            PROXY_ERROR_PRINT("Node data notifications: %s", exception_description(error).c_str());
         }
-        events_running_ = true;
-        asio::co_spawn(control_, receive_events(), [this](std::exception_ptr error) {
-            if (error)
-            {
-                stop_ok_ = false;
-                PROXY_ERROR_PRINT("Node data notifications: %s", exception_description(error).c_str());
-            }
-            events_running_ = false;
-            events_done_.cancel();
-        });
     });
 }
 
@@ -154,10 +144,10 @@ asio::awaitable<void> NodeLinkMgr::receive_events()
     {
         for (;;)
         {
-            auto event = co_await protocol_->receive_event();
+            auto event = co_await protocol_.receive_event();
             if (!running_)
             {
-                continue;
+                co_return;
             }
             switch (event.command)
             {
@@ -171,6 +161,8 @@ asio::awaitable<void> NodeLinkMgr::receive_events()
                 {
                     continue;
                 }
+                if (event.command == CtrlCommand::LinkPrepared)
+                    endpoint->second.udp_peer = event.udp_peer;
                 auto params = endpoint->second.to_params(config_.node_id);
                 params["stage"] = std::move(event.stage);
                 params["reason"] = std::move(event.reason);
@@ -192,11 +184,16 @@ asio::awaitable<void> NodeLinkMgr::receive_events()
                 {
                     continue;
                 }
+                const bool terminal = event.command == CtrlCommand::FlowError || event.command == CtrlCommand::FlowClosed;
+                if (!terminal && endpoint->second.phase == LocalFlow::Phase::Closing)
+                {
+                    continue;
+                }
                 if (event.command == CtrlCommand::FlowCommitted)
                 {
-                    endpoint->second.committed = true;
+                    endpoint->second.phase = LocalFlow::Phase::Committed;
                 }
-                if (event.command == CtrlCommand::FlowError || event.command == CtrlCommand::FlowClosed)
+                if (terminal)
                 {
                     notify_flow_closed(id, event.reason);
                 }
@@ -208,7 +205,7 @@ asio::awaitable<void> NodeLinkMgr::receive_events()
                 params["stage"] = std::move(event.stage);
                 params["reason"] = std::move(event.reason);
                 cluster_.send(std::string(topology_.master_id()), CtrlMessage(event.command, std::move(params)));
-                if (event.command == CtrlCommand::FlowError || event.command == CtrlCommand::FlowClosed)
+                if (terminal)
                 {
                     local_flows_.erase(endpoint);
                 }
@@ -229,37 +226,23 @@ asio::awaitable<void> NodeLinkMgr::receive_events()
         PROXY_ERROR_PRINT("Node data notifications failed reason=%s", reason.c_str());
         control_failed(reason);
     }
-    co_await shutdown();
+    co_await stop();
 }
-asio::awaitable<void> NodeLinkMgr::shutdown()
+
+asio::awaitable<bool> NodeLinkMgr::stop()
 {
+    co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
     running_ = false;
     fail_waiters("node stopping");
-    while (!paths_.empty())
-    {
-        auto path = paths_.begin()->second;
-        close_path(path, "stop", "node stopping");
-        release_path(path, "node stopping");
-    }
+    abort_paths("stop", "node stopping");
     while (!shared_links_.empty())
     {
         finish_link(shared_links_.begin()->second, "stop", "node stopping");
     }
     local_flows_.clear();
     local_links_.clear();
-    const bool data_ok = co_await asio::co_spawn(protocol_->executor(), protocol_->stop(), asio::use_awaitable);
-    stop_ok_ = data_ok && stop_ok_;
-}
-
-asio::awaitable<bool> NodeLinkMgr::stop()
-{
-    co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
-    co_await shutdown();
-    while (events_running_)
-    {
-        co_await events_done_.async_wait(use_nothrow_awaitable);
-    }
-    co_return stop_ok_;
+    // Closing the protocol event channel wakes receive_events() on control_io.
+    co_return co_await asio::co_spawn(protocol_.executor(), protocol_.stop(), asio::use_awaitable);
 }
 
 NodeLinkMgr::SharedLink::SharedLink(asio::any_io_executor executor, LinkParams values)
@@ -340,7 +323,8 @@ bool NodeLinkMgr::send_both(const SharedLink &request, CtrlCommand command)
                ClusterMgr::SendResult::Submitted;
 }
 
-void NodeLinkMgr::finish_link(std::shared_ptr<SharedLink> request, std::string stage, std::string reason)
+void NodeLinkMgr::finish_link(std::shared_ptr<SharedLink> request, std::string stage, std::string reason,
+                              std::string_view closed_by)
 {
     if (request->completed && reason.empty())
     {
@@ -352,15 +336,23 @@ void NodeLinkMgr::finish_link(std::shared_ptr<SharedLink> request, std::string s
     request->timeout.cancel();
     if (!request->reason.empty())
     {
-        send_both(*request, CtrlCommand::LinkClose);
+        if (closed_by.empty())
+            send_both(*request, CtrlCommand::LinkClose);
+        else
+        {
+            const auto &p = request->params;
+            const auto &peer = closed_by == p.left ? p.right : p.left;
+            cluster_.send(peer, CtrlMessage(CtrlCommand::LinkClose, p.to_params()));
+        }
         auto found = shared_links_.find({request->params.left, request->params.right, request->params.transport});
         if (found != shared_links_.end() && found->second == request)
         {
             shared_links_.erase(found);
         }
     }
-    for (const auto &[id, path] : paths_)
+    for (auto it = paths_.begin(); it != paths_.end();)
     {
+        auto path = (it++)->second; // A Linking path can be released immediately.
         if (path->phase != PathPhase::Linking)
         {
             continue;
@@ -457,20 +449,20 @@ void NodeLinkMgr::handle_link_command(CtrlCommand type, const njson &p, std::uin
         {
             throw std::runtime_error("node link capacity exceeded");
         }
-        lnk::LinkSpec spec{id,
-                           epoch,
-                           transport,
-                           std::move(peer),
-                           peer_address,
-                           token,
-                           config_.tcp_port,
-                           config_.udp_port,
-                           config_.node_id == left};
+        LinkSpec spec{id,
+                      epoch,
+                      transport,
+                      std::move(peer),
+                      peer_address,
+                      token,
+                      config_.tcp_port,
+                      config_.udp_port,
+                      config_.node_id == left};
         local_links_.emplace(id, LinkParams{id, epoch, std::string(topology_.master_id()), std::move(left),
                                             std::move(right), transport, std::move(token), config_.tcp_port,
                                             config_.udp_port, left_member, right_member});
-        asio::post(protocol_->executor(),
-                   [data = protocol_, spec = std::move(spec)]() mutable { data->links().prepare(std::move(spec)); });
+        asio::post(protocol_.executor(),
+                   [&data = protocol_, spec = std::move(spec)]() mutable { data.links().prepare(std::move(spec)); });
     }
     else
     {
@@ -491,11 +483,11 @@ void NodeLinkMgr::handle_link_command(CtrlCommand type, const njson &p, std::uin
         }
         if (type == CtrlCommand::LinkConnect)
         {
-            asio::post(protocol_->executor(), [data = protocol_, id] { data->links().connect(id); });
+            asio::post(protocol_.executor(), [&data = protocol_, id] { data.links().connect(id); });
         }
         else
         {
-            asio::post(protocol_->executor(), [data = protocol_, id] { data->links().close(id); });
+            asio::post(protocol_.executor(), [&data = protocol_, id] { data.links().close(id); });
         }
     }
 }
@@ -518,7 +510,8 @@ void NodeLinkMgr::handle_link_reply(CtrlCommand type, const njson &p, std::uint6
     if (type == CtrlCommand::LinkError || type == CtrlCommand::LinkClosed)
     {
         auto reason = p.value("reason", "");
-        finish_link(request, p.value("stage", "remote"), reason.empty() ? "node link closed" : std::move(reason));
+        finish_link(request, p.value("stage", "remote"), reason.empty() ? "node link closed" : std::move(reason),
+                    source);
         return;
     }
     if (request->completed)
@@ -580,11 +573,12 @@ void NodeLinkMgr::members_changed()
             continue;
         }
         auto id = it->first;
-        asio::post(protocol_->executor(), [data = protocol_, id] { data->links().close(id); });
+        asio::post(protocol_.executor(), [&data = protocol_, id] { data.links().close(id); });
         it = local_links_.erase(it);
     }
-    for (const auto &[id, path] : paths_)
+    for (auto it = paths_.begin(); it != paths_.end();)
     {
+        auto path = (it++)->second;
         if (!valid_flow(path->params))
         {
             close_path(path, "membership", "flow path membership changed");
@@ -608,7 +602,8 @@ void NodeLinkMgr::members_changed()
         }
         const auto id = it->first;
         notify_flow_closed(id, "flow path membership changed");
-        asio::post(protocol_->executor(), [this, id] { protocol_->close_flow(id, "flow path membership changed"); });
+        asio::post(protocol_.executor(),
+                   [&data = protocol_, id] { data.close_flow(id, "flow path membership changed"); });
         it = local_flows_.erase(it);
     }
 }
@@ -667,7 +662,7 @@ asio::awaitable<FlowResult> NodeLinkMgr::open_flow(std::vector<std::string> path
     if (!topology_.is_master())
     {
         if (path.size() < 2 || path.front() != config_.node_id || transport == RelayProtocol::Tls ||
-            !topology_.epoch() || pending_opens_.size() >= lnk::max_flow_count)
+            !topology_.epoch() || pending_opens_.size() >= FlowProtocol::max_flow_count)
         {
             co_return FlowResult{0, 0, "open", "requires a current ingress and tcp/udp flow"};
         }
@@ -700,8 +695,7 @@ asio::awaitable<FlowResult> NodeLinkMgr::open_flow(std::vector<std::string> path
             co_return FlowResult{epoch, id, "open", "cluster control submission failed"};
         }
         submitted = true;
-        if (!co_await asio::co_spawn(control_, request.completed.wait(),
-                                     asio::cancel_after(remote_open_timeout, asio::use_awaitable)))
+        if (!co_await request.completed.wait(remote_open_timeout))
         {
             throw asio::system_error(asio::error::operation_aborted);
         }
@@ -756,7 +750,7 @@ std::shared_ptr<NodeLinkMgr::MasterPath> NodeLinkMgr::create_path(std::vector<st
         }
         addresses.push_back(member->second);
     }
-    if (!topology_.epoch() || paths_.size() >= lnk::max_flow_count)
+    if (!topology_.epoch() || paths_.size() >= FlowProtocol::max_flow_count)
     {
         throw std::runtime_error("membership unavailable or flow capacity exceeded");
     }
@@ -816,53 +810,89 @@ void NodeLinkMgr::prepare_path(const std::shared_ptr<MasterPath> &request)
     {
         return;
     }
-    request->phase = PathPhase::Preparing;
-    request->acknowledged = 0;
-    request->result.stage = "prepare";
     arm_path_timeout(request);
-    if (!send_all(*request, CtrlCommand::FlowPrepare))
+    send_setup(request, CtrlCommand::FlowPrepare);
+}
+
+void NodeLinkMgr::send_setup(const std::shared_ptr<MasterPath> &r, CtrlCommand command)
+{
+    const bool preparing = command == CtrlCommand::FlowPrepare;
+    r->phase = preparing ? PathPhase::Preparing : PathPhase::Committing;
+    r->acknowledged = 0;
+    r->result.stage = preparing ? "prepare" : "commit";
+    auto params = preparing ? r->params.to_params() : r->params.identity_params();
+    if (preparing)
     {
-        close_path(request, "control", "cluster control submission failed");
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(r->timeout.expiry() - Clock::now());
+        params["ttl_ms"] = std::uint64_t(std::clamp<std::int64_t>(remaining.count(), 1, max_flow_ttl_ms));
+    }
+    for (const auto &node : r->params.path)
+    {
+        if (cluster_.send(node, CtrlMessage(command, params)) != ClusterMgr::SendResult::Submitted)
+        {
+            close_path(r, "control", "cluster control submission failed");
+            return;
+        }
     }
 }
 
-void NodeLinkMgr::finish_open(const std::shared_ptr<MasterPath> &request)
+// A peer's diagnostic may fit its original message but overflow a different target's routing envelope.
+static void write_flow_status(njson &params, const FlowResult &result)
 {
-    request->opened.notify_all();
+    if (result.stage.size() + result.reason.size() > cluster_max_message_length - cluster_message_headroom)
+    {
+        params["stage"] = result.stage.size() > 64 ? "close" : result.stage;
+        params["reason"] = "flow diagnostic exceeds control message budget";
+        return;
+    }
+    params["stage"] = result.stage;
+    params["reason"] = result.reason;
+}
+
+bool NodeLinkMgr::finish_open(const std::shared_ptr<MasterPath> &request)
+{
     if (request->reply_to.empty())
     {
-        return;
+        request->opened.notify_all();
+        return true;
     }
     auto target = std::exchange(request->reply_to, {});
     const auto &result = request->result;
-    njson values{{"epoch", result.epoch}, {"flow_id", result.id},
-                 {"stage", result.stage}, {"reason", result.reason}};
+    njson values{{"epoch", result.epoch}, {"flow_id", result.id}};
+    write_flow_status(values, result);
     result.limits.write(values);
-    cluster_.send(std::move(target), CtrlMessage(CtrlCommand::FlowOpened, std::move(values)));
+    return cluster_.send(std::move(target), CtrlMessage(CtrlCommand::FlowOpened, std::move(values))) ==
+           ClusterMgr::SendResult::Submitted;
 }
 
-bool NodeLinkMgr::send_all(const MasterPath &r, CtrlCommand command)
+void NodeLinkMgr::send_close(const MasterPath &r)
 {
-    auto p = command == CtrlCommand::FlowPrepare ? r.params.to_params() : r.params.identity_params();
-    if (command == CtrlCommand::FlowPrepare)
+    auto params = r.params.identity_params();
+    write_flow_status(params, r.result);
+    for (std::size_t i = 0; i < r.params.path.size(); ++i)
     {
-        p["ttl_ms"] = std::uint64_t(std::clamp<std::int64_t>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(r.timeout.expiry() - Clock::now()).count(), 1,
-            max_flow_ttl_ms));
-    }
-    if (command == CtrlCommand::FlowClose)
-    {
-        p["stage"] = r.result.stage;
-        p["reason"] = r.result.reason;
-    }
-    for (const auto &node : r.params.path)
-    {
-        if (cluster_.send(node, CtrlMessage(command, p)) != ClusterMgr::SendResult::Submitted)
+        const auto &node = r.params.path[i];
+        // Only the retry can use the Close bitmap. Initial rollback must reach the entire path.
+        if (r.phase == PathPhase::Closing && ((r.acknowledged & (1u << i)) || !topology_.members().contains(node)))
         {
-            return false;
+            continue;
         }
+        cluster_.send(node, CtrlMessage(CtrlCommand::FlowClose, params));
     }
-    return true;
+}
+
+void NodeLinkMgr::notify_path_close(const std::shared_ptr<MasterPath> &r, std::string stage, std::string reason)
+{
+    r->result.stage = std::move(stage);
+    r->result.reason = std::move(reason);
+    if (r->phase != PathPhase::Linking)
+    {
+        send_close(*r);
+    }
+    if (r->phase < PathPhase::Active)
+    {
+        finish_open(r);
+    }
 }
 
 void NodeLinkMgr::close_path(std::shared_ptr<MasterPath> r, std::string stage, std::string reason)
@@ -871,27 +901,53 @@ void NodeLinkMgr::close_path(std::shared_ptr<MasterPath> r, std::string stage, s
     {
         return;
     }
+    notify_path_close(r, std::move(stage), std::move(reason));
+    if (r->phase == PathPhase::Linking)
+    {
+        release_path(r);
+        return;
+    }
     r->phase = PathPhase::Closing;
     r->acknowledged = 0;
-    r->result.stage = std::move(stage);
-    r->result.reason = std::move(reason);
-    r->timeout.expires_after(flow_close_timeout);
-    r->timeout.async_wait([this, r](asio::error_code error) {
-        if (!error && r->phase == PathPhase::Closing)
+    const auto deadline = Clock::now() + flow_close_timeout;
+    r->timeout.expires_at(deadline - flow_close_timeout / 2);
+    r->timeout.async_wait([this, r, deadline](asio::error_code error) {
+        if (error || r->phase != PathPhase::Closing)
         {
-            release_path(r, "flow close acknowledgements exceeded 10 seconds");
+            return;
         }
+        // A concurrent data failure can report Error instead of Closed. Once the endpoint is gone,
+        // another Close gets an idempotent acknowledgement within the original deadline.
+        if (Clock::now() < deadline)
+        {
+            send_close(*r);
+        }
+        r->timeout.expires_at(deadline);
+        r->timeout.async_wait([this, r](asio::error_code error) {
+            if (!error && r->phase == PathPhase::Closing)
+            {
+                release_path(r, "flow close acknowledgements exceeded 10 seconds");
+            }
+        });
     });
-    send_all(*r, CtrlCommand::FlowClose);
-    finish_open(r);
+}
+
+void NodeLinkMgr::abort_paths(const std::string &stage, const std::string &reason)
+{
+    // Shutdown and control failure cannot wait for acknowledgements.
+    while (!paths_.empty())
+    {
+        auto path = paths_.begin()->second;
+        if (path->phase != PathPhase::Closing)
+        {
+            notify_path_close(path, stage, reason);
+        }
+        release_path(path, reason);
+    }
 }
 
 void NodeLinkMgr::release_path(std::shared_ptr<MasterPath> r, std::string error)
 {
-    if (r->phase == PathPhase::Released)
-    {
-        return;
-    }
     r->phase = PathPhase::Released;
     r->close_error = std::move(error);
     r->timeout.cancel();
@@ -972,19 +1028,19 @@ void NodeLinkMgr::handle_flow_command(CtrlCommand type, const njson &p, std::uin
         }
         if (auto it = local_flows_.find(id); it != local_flows_.end())
         {
-            if (it->second.params != params)
+            if (it->second.params != params || it->second.phase == LocalFlow::Phase::Closing)
             {
                 reject("conflicting flow prepare");
                 return;
             }
         }
-        else if (local_flows_.size() >= lnk::max_flow_count)
+        else if (local_flows_.size() >= FlowProtocol::max_flow_count)
         {
             reject("flow endpoint capacity exceeded");
             return;
         }
         const auto index = std::size_t(node - path.begin());
-        lnk::FlowSpec spec{id, epoch, params.transport};
+        FlowSpec spec{id, epoch, params.transport};
         spec.prepare_timeout = std::chrono::milliseconds(ttl);
         if (index)
         {
@@ -999,15 +1055,20 @@ void NodeLinkMgr::handle_flow_command(CtrlCommand type, const njson &p, std::uin
         auto [local, inserted] = local_flows_.try_emplace(id, LocalFlow{std::move(params)});
         if (inserted && spec.transport == RelayProtocol::Udp)
         {
-            const auto outgoing = [&](const std::string &peer) {
-                return peer.empty() ? UdpLimits::largest : UdpLimits::budget(topology_.mtu(peer), true);
+            const auto outgoing = [&](std::uint64_t link) {
+                if (!link)
+                    return UdpLimits::largest;
+                const auto it = local_links_.find(link);
+                if (it == local_links_.end() || !it->second.udp_peer.is_v4())
+                    return UdpLimits::budget(0, true);
+                return UdpLimits::budget(ICMP::estimate_now(control_, it->second.udp_peer.to_v4()), true);
             };
-            local->second.limits = {outgoing(spec.next_peer), outgoing(spec.previous_peer)};
+            local->second.limits = {outgoing(spec.next), outgoing(spec.previous)};
         }
-        asio::post(protocol_->executor(), [data = protocol_, spec = std::move(spec)]() mutable {
+        asio::post(protocol_.executor(), [&data = protocol_, spec = std::move(spec)]() mutable {
             try
             {
-                data->prepare_flow(std::move(spec));
+                data.prepare_flow(std::move(spec));
             }
             catch (const std::exception &e)
             {
@@ -1031,20 +1092,21 @@ void NodeLinkMgr::handle_flow_command(CtrlCommand type, const njson &p, std::uin
             }
             return;
         }
-        const auto &authorized = it->second.params;
-        if (authorized.epoch != epoch || authorized.request_id != request_id)
+        auto &local = it->second;
+        if (local.params.epoch != epoch || local.params.request_id != request_id ||
+            local.phase == LocalFlow::Phase::Closing)
         {
             return;
         }
-        asio::post(protocol_->executor(), [this, id, type, reason = p.value("reason", "")] {
-            if (type == CtrlCommand::FlowCommit)
-            {
-                protocol_->commit_flow(id);
-            }
-            else
-            {
-                protocol_->close_flow(id, reason);
-            }
+        if (type == CtrlCommand::FlowCommit)
+        {
+            asio::post(protocol_.executor(), [&data = protocol_, id] { data.commit_flow(id); });
+            return;
+        }
+        auto reason = p.value("reason", "");
+        local.phase = LocalFlow::Phase::Closing;
+        asio::post(protocol_.executor(), [&data = protocol_, id, reason = std::move(reason)]() mutable {
+            data.close_flow(id, std::move(reason));
         });
     }
 }
@@ -1070,52 +1132,46 @@ void NodeLinkMgr::handle_flow_reply(CtrlCommand type, const njson &p, std::uint6
     }
     const auto bit = static_cast<std::uint8_t>(1u << std::distance(path.begin(), node));
     const auto all = static_cast<std::uint8_t>((1u << path.size()) - 1);
-    if (r->phase == PathPhase::Closing)
-    {
-        if (type == CtrlCommand::FlowClosed)
-        {
-            r->acknowledged |= bit;
-            if (r->acknowledged == all)
-            {
-                release_path(r);
-            }
-        }
-        return;
-    }
-    if (type == CtrlCommand::FlowError || type == CtrlCommand::FlowClosed)
+    if (r->phase != PathPhase::Closing && (type == CtrlCommand::FlowError || type == CtrlCommand::FlowClosed))
     {
         auto reason = p.value("reason", "remote error");
         close_path(r, p.value("stage", "remote"), reason.empty() ? "flow closed" : std::move(reason));
+        return;
     }
-    else if (r->phase == PathPhase::Preparing && type == CtrlCommand::FlowPrepared)
+    const bool expected = (r->phase == PathPhase::Preparing && type == CtrlCommand::FlowPrepared) ||
+                          (r->phase == PathPhase::Committing && type == CtrlCommand::FlowCommitted) ||
+                          (r->phase == PathPhase::Closing && type == CtrlCommand::FlowClosed);
+    if (!expected || (r->acknowledged & bit))
     {
-        if (r->params.transport == RelayProtocol::Udp && !(r->acknowledged & bit))
+        return;
+    }
+    if (type == CtrlCommand::FlowPrepared && r->params.transport == RelayProtocol::Udp)
+    {
+        const auto limits = UdpLimits::read(p);
+        r->result.limits = r->result.limits.intersect(limits.forward ? limits : UdpLimits::unknown_link());
+    }
+    r->acknowledged |= bit;
+    if (r->acknowledged != all)
+    {
+        return;
+    }
+    if (type == CtrlCommand::FlowPrepared)
+    {
+        send_setup(r, CtrlCommand::FlowCommit);
+    }
+    else if (type == CtrlCommand::FlowCommitted)
+    {
+        r->phase = PathPhase::Active;
+        r->result.stage = "ready";
+        r->timeout.cancel();
+        if (!finish_open(r))
         {
-            const auto limits = UdpLimits::read(p);
-            r->result.limits = r->result.limits.intersect(limits.forward ? limits : UdpLimits::unknown_link());
-        }
-        r->acknowledged |= bit;
-        if (r->acknowledged == all)
-        {
-            r->phase = PathPhase::Committing;
-            r->acknowledged = 0;
-            r->result.stage = "commit";
-            if (!send_all(*r, CtrlCommand::FlowCommit))
-            {
-                close_path(r, "control", "cluster control submission failed");
-            }
+            close_path(r, "control", "flow open result submission failed");
         }
     }
-    else if (r->phase == PathPhase::Committing && type == CtrlCommand::FlowCommitted)
+    else
     {
-        r->acknowledged |= bit;
-        if (r->acknowledged == all)
-        {
-            r->phase = PathPhase::Active;
-            r->result.stage = "ready";
-            r->timeout.cancel();
-            finish_open(r);
-        }
+        release_path(r);
     }
 }
 
@@ -1131,8 +1187,7 @@ asio::awaitable<void> NodeLinkMgr::close_flow(std::uint64_t epoch, std::uint64_t
             throw std::runtime_error("flow close request submission failed (cluster send status=" +
                                      std::to_string(static_cast<int>(submitted)) + ")");
         }
-        co_await asio::co_spawn(control_, wait_flow_closed(epoch, id),
-                                asio::cancel_after(flow_close_timeout, asio::use_awaitable));
+        co_await wait_flow_closed(epoch, id, flow_close_timeout);
         co_return;
     }
 
@@ -1153,7 +1208,8 @@ asio::awaitable<void> NodeLinkMgr::close_flow(std::uint64_t epoch, std::uint64_t
     }
 }
 
-asio::awaitable<std::string> NodeLinkMgr::wait_flow_closed(std::uint64_t epoch, std::uint64_t id)
+asio::awaitable<std::string> NodeLinkMgr::wait_flow_closed(std::uint64_t epoch, std::uint64_t id,
+                                                            Clock::duration timeout)
 {
     const auto endpoint = local_flows_.find(id);
     if (endpoint == local_flows_.end() || endpoint->second.params.epoch != epoch)
@@ -1166,7 +1222,7 @@ asio::awaitable<std::string> NodeLinkMgr::wait_flow_closed(std::uint64_t epoch, 
         watch = std::make_shared<CloseNotice>(control_);
         endpoint->second.closure = watch;
     }
-    if (!co_await watch->closed.wait())
+    if (!co_await watch->closed.wait(timeout))
     {
         throw asio::system_error(asio::error::operation_aborted);
     }
@@ -1179,12 +1235,7 @@ void NodeLinkMgr::control_failed(std::string reason)
     {
         return;
     }
-    while (!paths_.empty())
-    {
-        auto path = paths_.begin()->second;
-        close_path(path, "control", reason);
-        release_path(path, reason);
-    }
+    abort_paths("control", reason);
     for (auto it = shared_links_.begin(); it != shared_links_.end();)
     {
         auto request = (it++)->second;
@@ -1195,8 +1246,8 @@ void NodeLinkMgr::control_failed(std::string reason)
     }
     fail_waiters(reason);
     local_flows_.clear();
-    asio::post(protocol_->executor(),
-               [data = protocol_, reason = std::move(reason)] { data->invalidate_flows(reason); });
+    asio::post(protocol_.executor(),
+               [&data = protocol_, reason = std::move(reason)] { data.invalidate_flows(reason); });
 }
 
 void NodeLinkMgr::handle_flow_request(CtrlCommand command, CtrlMessage message)
@@ -1258,8 +1309,8 @@ bool NodeLinkMgr::egress_ready(std::uint64_t epoch, std::uint64_t id, const std:
     }
     const auto &endpoint = it->second;
     const auto &p = endpoint.params;
-    return p.epoch == epoch && endpoint.committed && p.path.back() == config_.node_id && p.path.front() == ingress &&
-           p.transport == transport;
+    return p.epoch == epoch && endpoint.phase == LocalFlow::Phase::Committed && p.path.back() == config_.node_id &&
+           p.path.front() == ingress && p.transport == transport;
 }
 
 void NodeLinkMgr::notify_flow_closed(std::uint64_t id, std::string reason)

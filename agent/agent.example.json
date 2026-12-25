@@ -8,9 +8,9 @@
     "connect_timeout_ms": 5000
   },
   "certificate": {
-    "ca_file": "/etc/relayweave/certs/server-ca.pem",
-    "certificate_chain": "/etc/relayweave/certs/shared-client.pem",
-    "private_key": "/etc/relayweave/certs/shared-client.key",
+    "ca_file": "certs/server-ca.pem",
+    "certificate_chain": "certs/shared-client.pem",
+    "private_key": "certs/shared-client.key",
     "server_name": ""
   },
   "services": [

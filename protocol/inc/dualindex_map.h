@@ -83,11 +83,6 @@ class DualIndexMap
         groups_.erase(group);
     }
 
-    void erase_secondary(const SecondaryKey &secondary)
-    {
-        erase_secondary(secondary, [](const PrimaryKey &, const Value &) noexcept {});
-    }
-
     /** @brief Visit primary keys and values in primary-key order without modifying either index. */
     template <class Function> void for_each(Function &&visit) const
     {
@@ -98,6 +93,12 @@ class DualIndexMap
     std::size_t size() const noexcept
     {
         return primary_.size();
+    }
+
+    std::size_t group_size(const SecondaryKey &secondary) const
+    {
+        const auto group = groups_.find(secondary);
+        return group == groups_.end() ? 0 : group->second.size();
     }
 
     void clear() noexcept

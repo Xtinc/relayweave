@@ -5,7 +5,7 @@
 #include "cluster_mgr.h"
 #include "flow_protocol.h"
 #include "topology.h"
-#include "udp_limits.h"
+#include "udp_channel.h"
 #include <map>
 #include <tuple>
 
@@ -43,14 +43,13 @@ class NodeLinkMgr
      * @brief Borrow cluster and topology state and construct the protocol for its data executor.
      * @param control Single-threaded control executor owning Link/Flow transaction state.
      * @param data Executor owning the protocol's NodeLink sockets, Flow state, and credit accounting.
-     * @param config Local cluster role, Node identity, and inter-Node listener ports.
-     * @param tcp_address Local bind address for the inter-Node TCP listener.
-     * @param udp_address Local bind address for the inter-Node UDP listener.
+     * @param config Node-owned settings. The manager borrows the cluster section for its lifetime.
      * @param cluster Node-owned cluster control manager borrowed for message routing.
      * @param topology Node-owned topology and current membership state borrowed on control_io.
+     * @param journal Node-owned journal on control_io.
      */
-    NodeLinkMgr(asio::any_io_executor control, asio::any_io_executor data, ClusterConfig config,
-                std::string tcp_address, std::string udp_address, ClusterMgr &cluster, Topology &topology);
+    NodeLinkMgr(asio::any_io_executor control, asio::any_io_executor data, const NodeConfig &config,
+                ClusterMgr &cluster, Topology &topology, NodeJournal &journal);
     /** @brief Open NodeLink listeners during serialized Node startup before publishing data tasks. */
     void start();
     /** @brief Activate protocol tasks and schedule the control-side notification receiver at startup. */
@@ -101,16 +100,17 @@ class NodeLinkMgr
      * @brief Observe local Flow invalidation on every Node, including the master; never initiates closure.
      * @param epoch Cluster membership epoch that authorizes this Flow.
      * @param id Flow ID to watch within the supplied epoch.
+     * @param timeout Bound only this wait. Zero waits indefinitely.
      * @return Local closure reason, or "flow closed" if no local Flow matches the epoch and ID.
      * @pre Called on control_io; cancelling this wait does not close a healthy Flow.
      * @details Does not wait for path release or join business I/O. NodeSession drains its transfer task
      * separately; close_flow() waits for path release on the master.
      */
-    asio::awaitable<std::string> wait_flow_closed(std::uint64_t epoch, std::uint64_t id);
+    asio::awaitable<std::string> wait_flow_closed(std::uint64_t epoch, std::uint64_t id,
+                                                   std::chrono::steady_clock::duration timeout = {});
     /**
-     * @brief Stop transactions and protocol work; every normal return guarantees all tasks drained.
-     * @return True after successful shutdown; false for handled errors. Every normal return guarantees
-     * protocol and manager tasks have drained.
+     * @brief Stop transactions and drain protocol data tasks. The event receiver exits on control_io.
+     * @return Whether the protocol shut down successfully.
      */
     asio::awaitable<bool> stop();
     /**
@@ -118,9 +118,9 @@ class NodeLinkMgr
      * @return Borrowed protocol service; its mutable data operations require protocol().executor(), not
      * control_io.
      */
-    FlowProtocol &protocol() const
+    FlowProtocol &protocol()
     {
-        return *protocol_;
+        return protocol_;
     }
 
   private:
@@ -142,6 +142,7 @@ class NodeLinkMgr
         // Freeze membership for selection and invalidation; selected addresses are derived from it.
         NodeAddress left_member;
         NodeAddress right_member;
+        asio::ip::address udp_peer{}; // Local endpoint only, never sent to the master.
     };
     /** @brief Retain validated path parameters without a JSON runtime mirror. */
     struct FlowParams
@@ -172,9 +173,15 @@ class NodeLinkMgr
     /** @brief Own this node's Flow authorization, including transit nodes; observers retain only closure. */
     struct LocalFlow
     {
+        enum class Phase
+        {
+            Preparing,
+            Committed,
+            Closing
+        };
         FlowParams params;
         UdpLimits limits;
-        bool committed = false;
+        Phase phase = Phase::Preparing;
         std::shared_ptr<CloseNotice> closure;
     };
     /** @brief Keep a reusable master Link record; bit 0 is left and bit 1 is right. */
@@ -196,7 +203,8 @@ class NodeLinkMgr
      */
     std::shared_ptr<SharedLink> start_link(std::string left, std::string right, RelayProtocol transport);
     bool send_both(const SharedLink &request, CtrlCommand command);
-    void finish_link(std::shared_ptr<SharedLink> request, std::string stage, std::string reason);
+    void finish_link(std::shared_ptr<SharedLink> request, std::string stage, std::string reason,
+                     std::string_view closed_by = {});
     using LinkKey = std::tuple<std::string, std::string, RelayProtocol>;
     enum class PathPhase
     {
@@ -249,15 +257,18 @@ class NodeLinkMgr
      * @pre The caller owns a Linking transaction; invalidation closes it before publishing Link results.
      */
     void prepare_path(const std::shared_ptr<MasterPath> &request);
-    /** @brief Publish the open result to local waiters and consume any remote reply target on control_io. */
-    void finish_open(const std::shared_ptr<MasterPath> &request);
+    /** @brief Wake local waiters and report whether any required remote result was submitted. */
+    bool finish_open(const std::shared_ptr<MasterPath> &request);
     /** @brief Reserve remote requests synchronously before a subsequent cancellation can arrive. */
     void handle_flow_request(CtrlCommand command, CtrlMessage message);
     void notify_flow_closed(std::uint64_t id, std::string reason);
     void fail_waiters(const std::string &reason);
     void arm_path_timeout(const std::shared_ptr<MasterPath> &request);
-    bool send_all(const MasterPath &request, CtrlCommand command);
+    void send_setup(const std::shared_ptr<MasterPath> &request, CtrlCommand command);
+    void send_close(const MasterPath &request);
+    void notify_path_close(const std::shared_ptr<MasterPath> &request, std::string stage, std::string reason);
     void close_path(std::shared_ptr<MasterPath> request, std::string stage, std::string reason);
+    void abort_paths(const std::string &stage, const std::string &reason);
     void release_path(std::shared_ptr<MasterPath> request, std::string error = {});
     bool valid_flow(const FlowParams &params) const;
     void handle_link(CtrlCommand command, CtrlMessage message);
@@ -275,13 +286,11 @@ class NodeLinkMgr
                            const std::string &source);
     /** @brief Receive data-domain events on control_io; notification loss terminates the data service. */
     asio::awaitable<void> receive_events();
-    /** @brief Stop requests and await data tasks on control_io before cluster control disconnects. */
-    asio::awaitable<void> shutdown();
     asio::any_io_executor control_;
-    ClusterConfig config_;
+    const ClusterConfig &config_;
     ClusterMgr &cluster_;
     Topology &topology_;
-    std::shared_ptr<FlowProtocol> protocol_;
+    FlowProtocol protocol_;
     // Master-wide coordination. Closing paths remain in paths_ until acknowledgement or timeout.
     std::map<LinkKey, std::shared_ptr<SharedLink>> shared_links_;
     std::map<std::uint64_t, std::shared_ptr<MasterPath>> paths_;
@@ -289,10 +298,7 @@ class NodeLinkMgr
     std::map<std::uint64_t, LinkParams> local_links_;
     std::map<std::uint64_t, LocalFlow> local_flows_;
     std::map<std::uint64_t, PendingOpen> pending_opens_;
-    asio::steady_timer events_done_;
-    bool stop_ok_ = true;
     bool running_ = false;
-    bool events_running_ = false;
 };
 
 #endif

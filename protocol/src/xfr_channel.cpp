@@ -1,4 +1,6 @@
+#include "icmp.h"
 #include "udp_channel.h"
+#include "platform.h"
 #include "xfr_channel.h"
 #include "asio/experimental/parallel_group.hpp"
 #include <algorithm>
@@ -6,23 +8,95 @@
 #include <limits>
 #include <stdexcept>
 
-#if defined(__linux__)
+#if RELAYWEAVE_PLATFORM_LINUX
+#include <netinet/tcp.h>
 #include <pthread.h>
 #endif
 
 using tcp = asio::ip::tcp;
 using udp = asio::ip::udp;
-using tls_stream = asio::ssl::stream<tcp::socket>;
-
-constexpr auto use_nothrow_awaitable = asio::as_tuple(asio::use_awaitable);
 
 void set_current_thread_name(const char *name)
 {
-#if defined(__linux__)
+#if RELAYWEAVE_PLATFORM_LINUX
     pthread_setname_np(pthread_self(), name);
 #else
     (void)name;
 #endif
+}
+
+asio::awaitable<asio::error_code> connect_relay_endpoint(tcp::socket &socket, tcp::endpoint peer,
+                                                        std::chrono::steady_clock::time_point deadline,
+                                                        asio::any_io_executor probes)
+{
+    asio::error_code error;
+    socket.close(error);
+    socket.open(peer.protocol(), error);
+    if (error)
+    {
+        co_return error;
+    }
+    if (peer.address().is_v4())
+    {
+        const auto address = peer.address().to_v4();
+        std::uint16_t mtu;
+        if (probes)
+        {
+            mtu = co_await asio::co_spawn(probes, ICMP::estimate(address, deadline), asio::use_awaitable);
+        }
+        else
+        {
+            mtu = co_await ICMP::estimate(address, deadline);
+        }
+        if (!socket.is_open()) // Cancelled while switching executors.
+        {
+            co_return asio::error::operation_aborted;
+        }
+#if RELAYWEAVE_PLATFORM_LINUX
+        const int mss = mtu - 40;
+        if (::setsockopt(socket.native_handle(), IPPROTO_TCP, TCP_MAXSEG, &mss, sizeof(mss)) != 0)
+        {
+            throw std::system_error(errno, std::system_category(), "TCP_MAXSEG");
+        }
+        PROXY_DEBUG_PRINT("Relay TCP peer=%s mtu=%u TCP_MAXSEG=%d", socket_peer(peer).c_str(),
+                          static_cast<unsigned>(mtu), mss);
+#elif RELAYWEAVE_PLATFORM_WINDOWS && defined(IP_USER_MTU)
+        // Winsock takes the full IPv4 packet size. TCP_MAXSEG is read-only.
+        const DWORD limit = mtu;
+        if (::setsockopt(socket.native_handle(), IPPROTO_IP, IP_USER_MTU,
+                         reinterpret_cast<const char *>(&limit), sizeof(limit)) == SOCKET_ERROR)
+        {
+            PROXY_DEBUG_PRINT("IP_USER_MTU unavailable error=%d", ::WSAGetLastError());
+        }
+#endif
+    }
+    if (std::chrono::steady_clock::now() >= deadline)
+    {
+        co_return asio::error::timed_out;
+    }
+    auto [ec] = co_await socket.async_connect(peer, asio::cancel_at(deadline, use_nothrow_awaitable));
+    co_return ec;
+}
+
+asio::awaitable<tcp::endpoint> connect_relay(tcp::socket &socket, const tcp::resolver::results_type &endpoints,
+                                             std::chrono::steady_clock::duration timeout,
+                                             asio::any_io_executor probes)
+{
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    asio::error_code last = asio::error::host_not_found;
+    for (const auto &entry : endpoints)
+    {
+        last = co_await connect_relay_endpoint(socket, entry.endpoint(), deadline, probes);
+        if (!last)
+        {
+            co_return entry.endpoint();
+        }
+        if (last == asio::error::operation_aborted || std::chrono::steady_clock::now() >= deadline)
+        {
+            break;
+        }
+    }
+    throw asio::system_error(last, "connect relay peer");
 }
 
 void TrafficCounter::add(std::size_t bytes) noexcept
@@ -227,7 +301,7 @@ std::array<std::uint8_t, 4> encode_tls_data_size(std::size_t size)
 }
 
 /** @brief Frame local TCP data and its send EOF inside the authenticated TLS stream. */
-static asio::awaitable<void> send_tls(tcp::socket &from, tls_stream &to, StreamActivity &activity)
+static asio::awaitable<void> send_tls(tcp::socket &from, TLSStream &to, StreamActivity &activity)
 {
     BytesBuf buffer(32 * 1024);
     for (;;)
@@ -249,7 +323,7 @@ static asio::awaitable<void> send_tls(tcp::socket &from, tls_stream &to, StreamA
 }
 
 /** @brief Decode bounded TLS DATA and translate business FIN into local TCP half-close. */
-static asio::awaitable<void> receive_tls(tls_stream &from, tcp::socket &to, StreamActivity &activity)
+static asio::awaitable<void> receive_tls(TLSStream &from, tcp::socket &to, StreamActivity &activity)
 {
     BytesBuf buffer(tls_data_maximum_payload);
     for (;;)
@@ -269,7 +343,7 @@ static asio::awaitable<void> receive_tls(tls_stream &from, tcp::socket &to, Stre
     }
 }
 
-asio::awaitable<void> relay_tls(tcp::socket &left, tls_stream &right)
+asio::awaitable<void> relay_tls(tcp::socket &left, TLSStream &right)
 {
     StreamActivity activity;
     co_await await_transfers(send_tls(left, right, activity), receive_tls(right, left, activity), &activity);
@@ -298,12 +372,12 @@ static asio::awaitable<void> send_udp_payloads(udp::socket &local_socket, udp::s
 static asio::awaitable<void> receive_udp_payloads(udp::socket &transfer_socket, udp::socket &local_socket,
                                                   UdpChannel &channel)
 {
-    std::array<std::uint8_t, DatagramHeader::maximum_user_payload> datagram;
+    UdpChannel::Receiver receiver(channel);
     for (;;)
     {
-        const auto size = co_await channel.receive(transfer_socket, datagram);
-        const auto sent = co_await local_socket.async_send(asio::buffer(datagram.data(), size), asio::use_awaitable);
-        if (sent != size)
+        const auto payload = co_await receiver.receive(transfer_socket);
+        const auto sent = co_await local_socket.async_send(payload, asio::use_awaitable);
+        if (sent != payload.size())
         {
             throw std::runtime_error("truncated target datagram");
         }
@@ -317,18 +391,9 @@ asio::awaitable<void> relay_udp_connected(udp::socket &local_socket, udp::socket
                            receive_udp_payloads(transfer_socket, local_socket, channel));
 }
 
-asio::awaitable<void> relay_udp_connected(udp::socket &local_socket, udp::socket &transfer_socket,
-                                          DatagramHeader::Buffer session_header)
-{
-    UdpChannel channel;
-    channel.configure(session_header, DatagramHeader::maximum_user_payload);
-    co_await relay_udp_connected(local_socket, transfer_socket, channel);
-}
-
 asio::awaitable<void> await_transfers(asio::awaitable<void> outgoing, asio::awaitable<void> incoming,
                                       StreamActivity *activity)
 {
-    constexpr auto idle_timeout = std::chrono::minutes(1);
     const auto executor = co_await asio::this_coro::executor;
     std::optional<asio::steady_timer> idle_timer;
     auto wait_after_fin = [&](asio::awaitable<void> transfer) -> asio::awaitable<void> {
@@ -346,7 +411,7 @@ asio::awaitable<void> await_transfers(asio::awaitable<void> outgoing, asio::awai
         last_progress = std::chrono::steady_clock::now();
         for (;;)
         {
-            timer.expires_at(*last_progress + idle_timeout);
+            timer.expires_at(*last_progress + StreamActivity::idle_timeout);
             const auto [error] = co_await timer.async_wait(use_nothrow_awaitable);
             if (!last_progress)
             {
@@ -357,7 +422,7 @@ asio::awaitable<void> await_transfers(asio::awaitable<void> outgoing, asio::awai
                 throw asio::system_error(error);
             }
             // Progress updates the timestamp without rearming the timer on every write.
-            if (std::chrono::steady_clock::now() >= *last_progress + idle_timeout)
+            if (std::chrono::steady_clock::now() >= *last_progress + StreamActivity::idle_timeout)
             {
                 throw asio::system_error(asio::error::timed_out, "stream half-close idle timeout");
             }

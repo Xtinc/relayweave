@@ -16,12 +16,15 @@ TEST_MEMBER(RelayNode, flows_)
 TEST_MEMBER(RelayNode, udp_count_)
 TEST_MEMBER(RelayNode, multi_count_)
 TEST_MEMBER(RelayNode, relay_sessions_)
+TEST_MEMBER(RelayNode, state_)
 TEST_MEMBER(RelayNode, stop_relays)
 TEST_MEMBER(RelayNode, handle_relay_peer)
 TEST_MEMBER(RelayNode, handle_relay)
 TEST_MEMBER(RelayNode, handle_cluster_message)
 TEST_MEMBER(NodeSession, stage_)
 TEST_MEMBER(NodeSession, close_reason_)
+TEST_MEMBER(NodeSession, transfer_)
+TEST_MEMBER(SessionTransfer, authorized_)
 TEST_MEMBER(SingleSession, endpoint_)
 TEST_MEMBER(MultiSession, endpoint_)
 
@@ -407,11 +410,11 @@ int main()
         config.datagram.max_relays = 3;
         constexpr std::array cases{
             std::pair{RelayProtocol::Tcp, 1}, std::pair{RelayProtocol::Tls, 0}, std::pair{RelayProtocol::Udp, 3}};
-        auto node = std::make_shared<RelayNode>(control, tcp_io, udp_io, data, ssl, config);
+        RelayNode node(control, tcp_io, udp_io, data, ssl, config);
         const AgentPeer session{"", 1, "consumer"};
         const AgentPeer producer{"", 2, "producer"};
         const AgentPeer unrelated{"", 3, "unrelated"};
-        auto early_stop = asio::co_spawn(control, verify_cancelled_before_start(*node, session), asio::use_future);
+        auto early_stop = asio::co_spawn(control, verify_cancelled_before_start(node, session), asio::use_future);
         control.poll();
         require_capacity(early_stop.wait_for(0s) == std::future_status::ready,
                          "Pre-cancelled relay required a data task to finish");
@@ -419,7 +422,7 @@ int main()
 
         std::uint64_t next_request = 100;
         auto make_relay = [&](RelayProtocol protocol) {
-            return std::make_unique<SingleSession>(*node, session, session,
+            return std::make_unique<SingleSession>(node, session, session,
                 RelayRequest{"capacity", protocol, next_request++},
                 std::make_shared<ServiceTraffic>());
         };
@@ -428,7 +431,7 @@ int main()
             bool rejected = false;
             try
             {
-                test_access::RelayNode_start_relay(*node, make_relay(protocol));
+                test_access::RelayNode_start_relay(node, make_relay(protocol));
             }
             catch (const std::runtime_error &error)
             {
@@ -441,7 +444,7 @@ int main()
             {
                 for (int i = 0; i < capacity; ++i)
                 {
-                    test_access::RelayNode_start_relay(*node, make_relay(protocol));
+                    test_access::RelayNode_start_relay(node, make_relay(protocol));
                 }
                 for (int i = 0; i < 20; ++i)
                 {
@@ -449,9 +452,28 @@ int main()
                 }
             }
         };
-        auto drain = [&] {
-            auto stopped = asio::co_spawn(control, test_access::RelayNode_stop_relays(*node), asio::use_future);
-            for (unsigned step = 0; step < 128 && stopped.wait_for(0s) != std::future_status::ready; ++step)
+        const auto &relays = test_access::RelayNode_relay_sessions_(node);
+        auto cancel_all = [&] {
+            for (const auto &relay : relays)
+                relay->cancel("test", "cancelled");
+        };
+        auto drain = [&](bool shutdown = false) {
+            std::future<void> stopped;
+            if (shutdown)
+            {
+                // Only the last batch closes admission and exercises the one-shot shutdown wait.
+                auto &state = test_access::RelayNode_state_(node);
+                state.store(decltype(state.load())::Stopping);
+                stopped = asio::co_spawn(control, test_access::RelayNode_stop_relays(node), asio::use_future);
+            }
+            else
+            {
+                asio::post(control, cancel_all);
+            }
+            const auto drained = [&] {
+                return shutdown ? stopped.wait_for(0s) == std::future_status::ready : relays.empty();
+            };
+            for (unsigned step = 0; step < 128 && !drained(); ++step)
             {
                 for (auto *io : {&control, &tcp_io, &udp_io, &data})
                 {
@@ -459,32 +481,30 @@ int main()
                     io->poll();
                 }
             }
-            require_capacity(stopped.wait_for(0s) == std::future_status::ready, "closing Relays did not drain");
-            stopped.get();
-            require_capacity(test_access::RelayNode_relay_sessions_(*node).empty() &&
-                                 test_access::RelayNode_requests_(*node).empty() &&
-                                 test_access::RelayNode_endpoints_(*node).empty() &&
-                                 test_access::RelayNode_flows_(*node).empty() &&
-                                 test_access::RelayNode_udp_count_(*node) == 0 &&
-                                 test_access::RelayNode_multi_count_(*node) == 0,
+            require_capacity(drained(), "closing Relays did not drain");
+            if (shutdown)
+                stopped.get();
+            require_capacity(relays.empty() &&
+                                 test_access::RelayNode_requests_(node).empty() &&
+                                 test_access::RelayNode_endpoints_(node).empty() &&
+                                 test_access::RelayNode_flows_(node).empty() &&
+                                 test_access::RelayNode_udp_count_(node) == 0 &&
+                                 test_access::RelayNode_multi_count_(node) == 0,
                              "Drained relays retained indices or capacity");
         };
         // TCP and TLS share one quota; UDP has its own. Do not pump either transfer executor:
         // all admitted requests must remain counted while install is pending.
         asio::post(control, [&] {
-            verify_relay_entry_validation(*node, session);
-            verify_cancellation_dispatch(*node, session, producer, unrelated);
-            verify_session_events(*node, session, producer, unrelated);
-            verify_cluster_failure_reason(*node, session);
+            verify_relay_entry_validation(node, session);
+            verify_cancellation_dispatch(node, session, producer, unrelated);
+            verify_session_events(node, session, producer, unrelated);
+            verify_cluster_failure_reason(node, session);
             admit();
         });
         poll_control();
-        require_capacity(test_access::RelayNode_relay_sessions_(*node).size() == 4, "shared stream or UDP quota was exceeded");
+        require_capacity(test_access::RelayNode_relay_sessions_(node).size() == 4, "shared stream or UDP quota was exceeded");
         asio::post(control, [&] {
-            for (const auto &relay : test_access::RelayNode_relay_sessions_(*node))
-            {
-                relay->cancel("test", "cancelled");
-            }
+            cancel_all();
             for (const auto &entry : cases)
             {
                 reject(entry.first);
@@ -492,14 +512,39 @@ int main()
         });
         poll_control();
         drain();
+
+        // Install a real pair, then pause TCP while the missing Agent forces run() into stop().
+        asio::post(control, [&] { test_access::RelayNode_start_relay(node, make_relay(RelayProtocol::Tcp)); });
+        poll_control();
+        tcp_io.restart();
+        tcp_io.poll();
+        poll_control();
+        asio::post(control, [&] {
+            require_capacity(relays.size() == 1 && test_access::NodeSession_close_reason_(*relays.front()),
+                             "Failed notification did not leave a draining session");
+            auto &relay = static_cast<SingleSession &>(*relays.front());
+            const auto &endpoint = test_access::SingleSession_endpoint_(relay).consumer;
+            require_capacity(test_access::RelayNode_endpoints_(node).at(endpoint.uuid) == &relay,
+                             "Draining relay lost its endpoint before data completion");
+            const RelayAttach request{RelayAttach::Consumer, endpoint.uuid, endpoint.ticket, RelayAttach::ConnectionId{}};
+            test_access::RelayNode_handle_relay(node, CtrlCommand::RelayAttach, session, RelayAttach::to_msg(request));
+            const auto &roles = test_access::SessionTransfer_authorized_(test_access::NodeSession_transfer_(relay));
+            require_capacity(!roles[0] && !roles[1], "Closing relay submitted a late attachment");
+            cancel_all();
+            cancel_all();
+            reject(RelayProtocol::Tcp);
+        });
+        poll_control();
+        drain();
+
         asio::post(control, admit);
         poll_control();
-        require_capacity(test_access::RelayNode_relay_sessions_(*node).size() == 4, "released quotas were not reusable");
+        require_capacity(test_access::RelayNode_relay_sessions_(node).size() == 4, "released quotas were not reusable");
         drain();
 
         auto make_multi = [&](bool ingress) {
             return std::make_unique<MultiSession>(
-                *node, session,
+                node, session,
                 RelayRequest{"capacity", RelayProtocol::Udp, 7, {"test-master", "peer"}, 17, 39, "peer"},
                 ingress);
         };
@@ -507,7 +552,7 @@ int main()
             bool rejected = false;
             try
             {
-                test_access::RelayNode_start_relay(*node, make_multi(ingress));
+                test_access::RelayNode_start_relay(node, make_multi(ingress));
             }
             catch (const std::runtime_error &error)
             {
@@ -522,20 +567,20 @@ int main()
                 auto egress = make_multi(false);
                 auto *ingress_session = ingress.get();
                 auto *egress_session = egress.get();
-                test_access::RelayNode_start_relay(*node, std::move(ingress));
-                test_access::RelayNode_start_relay(*node, std::move(egress));
+                test_access::RelayNode_start_relay(node, std::move(ingress));
+                test_access::RelayNode_start_relay(node, std::move(egress));
                 reject_multi(true);
                 reject_multi(false);
                 ingress_session->cancel("test", "cancelled");
                 egress_session->cancel("test", "cancelled");
                 reject_multi(true);
                 reject_multi(false);
-                test_access::RelayNode_start_relay(*node, make_relay(RelayProtocol::Tcp));
-                require_capacity(test_access::RelayNode_relay_sessions_(*node).size() == 3,
+                test_access::RelayNode_start_relay(node, make_relay(RelayProtocol::Tcp));
+                require_capacity(test_access::RelayNode_relay_sessions_(node).size() == 3,
                                  "Multi quota affected Single admission or released closing instances early");
             });
             poll_control();
-            drain();
+            drain(attempt == 1);
         }
         std::cout << "[PASS] Relay count includes pending, active and draining tasks per protocol\n";
     }

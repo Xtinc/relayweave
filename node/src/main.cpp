@@ -65,8 +65,7 @@ int main(int argc, char *argv[])
         }
         ssl_context.load_verify_file(config.ca_file.string());
 
-        auto node = std::make_shared<RelayNode>(control_io, transfer_tcp_io, transfer_udp_io, cluster_data_io,
-                                                ssl_context, std::move(config));
+        RelayNode node(control_io, transfer_tcp_io, transfer_udp_io, cluster_data_io, ssl_context, std::move(config));
         asio::signal_set signals(signal_io, SIGINT, SIGTERM);
         auto signal = signals.async_wait(asio::use_future);
         std::exception_ptr failure;
@@ -76,31 +75,33 @@ int main(int argc, char *argv[])
             auto tcp_work = asio::make_work_guard(transfer_tcp_io);
             auto udp_work = asio::make_work_guard(transfer_udp_io);
             auto data_work = asio::make_work_guard(cluster_data_io);
-            std::vector<std::thread> workers;
-            workers.reserve(4);
-            ScopeGuard join_workers([&] {
-                control_work.reset();
-                tcp_work.reset();
-                udp_work.reset();
-                data_work.reset();
-                for (auto &worker : workers)
-                {
-                    worker.join();
-                }
-            });
-            workers.emplace_back([&] {
+            std::thread control_worker([&] {
                 set_current_thread_name("node-control");
                 control_io.run();
             });
-            workers.emplace_back([&] {
+            std::vector<std::thread> data_workers;
+            ScopeGuard join_workers([&] {
+                tcp_work.reset();
+                udp_work.reset();
+                data_work.reset();
+                for (auto &worker : data_workers)
+                {
+                    worker.join();
+                }
+                // Data workers can post to control_io until they exit. Keep node alive through both drains.
+                control_work.reset();
+                control_worker.join();
+            });
+            data_workers.reserve(3);
+            data_workers.emplace_back([&] {
                 set_current_thread_name("node-tcp");
                 transfer_tcp_io.run();
             });
-            workers.emplace_back([&] {
+            data_workers.emplace_back([&] {
                 set_current_thread_name("node-udp");
                 transfer_udp_io.run();
             });
-            workers.emplace_back([&] {
+            data_workers.emplace_back([&] {
                 set_current_thread_name("node-data");
                 cluster_data_io.run();
             });
@@ -108,7 +109,7 @@ int main(int argc, char *argv[])
             try
             {
                 asio::post(control_io, asio::use_future([&] {
-                               node->start([&](std::string reason) {
+                               node.start([&](std::string reason) {
                                    asio::post(signal_io, [&, reason = std::move(reason)] {
                                        failure = std::make_exception_ptr(std::runtime_error(reason));
                                        signals.cancel();
@@ -128,7 +129,7 @@ int main(int argc, char *argv[])
             }
             try
             {
-                stopped = node->stop();
+                stopped = node.stop();
             }
             catch (...)
             {

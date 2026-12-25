@@ -1,10 +1,13 @@
 #include "node_control.h"
+#include "tls_test_config.h"
+#include "node_journal.h"
 #include "registry_mgr.h"
 #include "flow_protocol.h"
 #include "member_access.h"
 #include <iostream>
 
 TEST_MEMBER(FlowProtocol, forwarded_bytes_)
+TEST_MEMBER(NodeMetrics, bandwidth_at_)
 
 using namespace std::chrono_literals;
 
@@ -22,31 +25,34 @@ static void verify_bandwidth(bool transit)
     asio::io_context tcp(1);
     asio::io_context udp(1);
     asio::io_context data(1);
-    RegistryMgr registry(8, 8, 8);
+    NodeJournal journal(control.get_executor());
+    const ControlNodeConfig limits{"127.0.0.1", 0, 8, 8, 8};
+    RegistryMgr registry(limits, journal);
     asio::ssl::context ssl(asio::ssl::context::tls);
-    auto session = std::make_shared<TLSChannel>(asio::ip::tcp::socket(control), ssl, TLSChannelRole::S);
+    auto session =
+        std::make_shared<TLSChannel>(asio::ip::tcp::socket(control), ssl, TLSChannelRole::S, test_tls::defaults);
     const auto id = registry.add(session);
     require_metrics(registry.register_service(id, "metrics", RelayProtocol::Tcp) == RegistryMgr::Result::Registered,
                     "Metrics service was not registered");
     auto traffic = registry.find_service("metrics")->traffic;
-    auto protocol = std::make_shared<FlowProtocol>(data.get_executor(), control.get_executor(),
-                                                   "metrics", "127.0.0.1", 0, "127.0.0.1", 0);
-    auto metrics = std::make_shared<NodeMetrics>(control.get_executor(), tcp.get_executor(), udp.get_executor(),
-                                                 registry, 1);
-    metrics->start(*protocol, std::chrono::steady_clock::now() - 5s);
+    FlowProtocol protocol(data.get_executor(), control.get_executor(),
+                          "metrics", "127.0.0.1", 0, "127.0.0.1", 0, journal);
+    NodeMetrics metrics(control.get_executor(), tcp.get_executor(), udp.get_executor(), registry, 1);
+    const auto before_start = std::chrono::steady_clock::now();
+    metrics.start(protocol);
     asio::post(control, [&] {
-        const auto initial = metrics->queue_delays();
+        const auto initial = metrics.queue_delays();
         const auto invalid = std::numeric_limits<std::uint32_t>::max();
         require_metrics(initial.control_queue_delay_us == invalid && initial.transfer_tcp_queue_delay_us == invalid &&
                             initial.transfer_udp_queue_delay_us == invalid,
                         "Unmeasured executor delay was reported as healthy");
-        require_metrics(metrics->available() == 1.0 && metrics->uptime() >= 5s,
-                        "Bootstrap did not record uptime before probe activation");
+        require_metrics(metrics.available() == 1.0 && metrics.uptime() <= std::chrono::steady_clock::now() - before_start,
+                        "Metrics did not record the startup time");
         // Exercise each source independently so one cannot hide stale samples from the other.
-        test_access::FlowProtocol_forwarded_bytes_(*protocol).store(transit ? 100'000'000 : 0);
+        test_access::FlowProtocol_forwarded_bytes_(protocol).store(transit ? 100'000'000 : 0);
         traffic->rx.add(transit ? 1000 : 1'000'000);
         traffic->tx.add(2000);
-        metrics->activate();
+        test_access::NodeMetrics_bandwidth_at_(metrics) -= 5s;
     });
     control.poll();
 
@@ -61,37 +67,32 @@ static void verify_bandwidth(bool transit)
         udp.poll();
         control.restart();
         asio::post(control, [&] {
-            const auto delays = metrics->queue_delays();
+            const auto delays = metrics.queue_delays();
             const auto invalid = std::numeric_limits<std::uint32_t>::max();
             sampled = delays.control_queue_delay_us != invalid && delays.transfer_tcp_queue_delay_us != invalid &&
                       delays.transfer_udp_queue_delay_us != invalid;
-            available = metrics->available();
+            available = metrics.available();
         });
         control.run_for(10ms);
     }
     require_metrics(sampled, "One or more executor probes did not run");
-    require_metrics(available == 0.0 && protocol->take_forwarded_bytes() == 0,
+    require_metrics(available == 0.0 && protocol.take_forwarded_bytes() == 0,
                     transit ? "Transit bytes were omitted" : "Current service rate was omitted");
     require_metrics(traffic->rx_bytes_per_second() > 0 && traffic->tx_bytes_per_second() > 0,
                     "Control probe did not sample service traffic");
 
-    // Cancel control first. Keep the transfer cancellations queued until the owner is released.
-    asio::post(control, [held = metrics] { held->stop_control(); });
+    // Cancel on each owning executor and drain callbacks before destroying the metrics provider.
+    asio::post(control, [&metrics] { metrics.stop_control(); });
     control.restart();
     control.poll();
-    asio::post(tcp, [held = metrics] { held->stop_tcp(); });
-    asio::post(udp, [held = metrics] { held->stop_udp(); });
-    std::weak_ptr<NodeMetrics> weak = metrics;
-    metrics.reset();
-    for (unsigned attempt = 0; attempt < 8; ++attempt)
+    asio::post(tcp, [&metrics] { metrics.stop_tcp(); });
+    asio::post(udp, [&metrics] { metrics.stop_udp(); });
+    for (auto *io : {&tcp, &udp, &control})
     {
-        for (auto *io : {&control, &tcp, &udp})
-        {
-            io->restart();
-            io->poll();
-        }
+        io->restart();
+        io->poll();
+        require_metrics(io->stopped(), "Cancelled probe callbacks rearmed or left work pending");
     }
-    require_metrics(weak.expired(), "Cancelled probe callbacks rearmed or retained metrics after shutdown");
 }
 
 int main()
@@ -100,7 +101,7 @@ int main()
     {
         verify_bandwidth(false);
         verify_bandwidth(true);
-        std::cout << "[PASS] Metrics bootstrap, executor probes, local and transit bandwidth and cancellation ownership\n";
+        std::cout << "[PASS] Metrics bootstrap, executor probes, local and transit bandwidth and cancellation drain\n";
         return 0;
     }
     catch (const std::exception &error)

@@ -1,4 +1,6 @@
 #include "node_address_fixture.h"
+#include "tls_test_config.h"
+#include "platform.h"
 #include "test_data.h"
 #include "relay_agent.h"
 #include "agent_routing.h"
@@ -13,7 +15,7 @@
 #include <stdexcept>
 #include <thread>
 
-#ifdef _WIN32
+#if RELAYWEAVE_PLATFORM_WINDOWS
 #include <io.h>
 #else
 #include <unistd.h>
@@ -24,7 +26,7 @@ namespace
 using namespace std::chrono_literals;
 using tcp = asio::ip::tcp;
 
-#ifdef _WIN32
+#if RELAYWEAVE_PLATFORM_WINDOWS
 constexpr auto duplicate_fd = &_dup;
 constexpr auto redirect_fd = &_dup2;
 constexpr auto close_fd = &_close;
@@ -101,16 +103,15 @@ class LogCapture
 class IoRunner
 {
   public:
-    explicit IoRunner(asio::io_context &io) : io_(io), work_(asio::make_work_guard(io)), thread_([&io] { io.run(); })
+    explicit IoRunner(asio::io_context &io) : work_(asio::make_work_guard(io)), thread_([&io] { io.run(); })
     {
     }
     ~IoRunner()
     {
-        io_.stop();
+        work_.reset();
     }
 
   private:
-    asio::io_context &io_;
     asio::executor_work_guard<asio::io_context::executor_type> work_;
     std::jthread thread_;
 };
@@ -168,8 +169,8 @@ class ControlPeer
 
     asio::awaitable<void> barrier(const LogCapture &logs)
     {
-        const auto marker = "cache-test-barrier-" + std::to_string(++barriers_);
-        channel->send(CtrlMessage{CtrlCommand::ServiceError, njson{{"reason", marker}}});
+        const auto marker = "Unmatched registration result request=" + std::to_string(++barriers_);
+        channel->send(CtrlMessage{CtrlCommand::ServiceResult, njson{{"request_id", barriers_}, {"errors", njson::array()}}});
         co_await wait_for([&] { return logs.read().find(marker) != std::string::npos; },
                           "Agent did not process the control-message barrier");
     }
@@ -195,6 +196,8 @@ class ControlPeer
     tcp::acceptor acceptor;
     std::string host;
     std::shared_ptr<TLSChannel> channel;
+    std::size_t registrations = 0;
+    bool lookup_before_registration = false;
     std::size_t lookups = 0;
     std::size_t identifications = 0;
     std::size_t opens = 0;
@@ -204,7 +207,7 @@ class ControlPeer
   private:
     asio::awaitable<void> session(tcp::socket socket)
     {
-        auto current = std::make_shared<TLSChannel>(std::move(socket), context_, TLSChannelRole::S);
+        auto current = std::make_shared<TLSChannel>(std::move(socket), context_, TLSChannelRole::S, test_tls::defaults);
         try
         {
             co_await current->start({});
@@ -219,7 +222,14 @@ class ControlPeer
                     current->send(CtrlMessage{CtrlCommand::ServerIdentified, njson{{"node_id", "cache-node"}, {"network_ports", test_node_address("unresolved.invalid").to_params().at("network_ports")}}});
                     ++identifications;
                     break;
+                case CtrlCommand::ServiceRegister:
+                    ++registrations;
+                    current->send(CtrlMessage{CtrlCommand::ServiceResult,
+                                              njson{{"request_id", params.at("request_id")}, {"errors", njson::array()}}});
+                    break;
                 case CtrlCommand::ServiceLookup: {
+                    if (params.at("service") == "first" && registrations != identifications)
+                        lookup_before_registration = true;
                     auto located = params;
                     located["node_id"] = "cache-node";
                     located.update(test_node_address("unresolved.invalid").to_params());
@@ -254,7 +264,7 @@ class ControlPeer
         {
             // Expected on deliberate disconnect and Agent shutdown.
         }
-        co_await current->async_disconnect();
+        current->disconnect();
     }
 
     asio::ssl::context &context_;
@@ -282,12 +292,13 @@ asio::awaitable<void> open_batch(const std::array<std::uint16_t, 2> &ports, std:
     }
 }
 
-asio::awaitable<void> verify_cache(ControlPeer &peer, std::shared_ptr<RelayAgent> agent,
-                                   std::array<std::uint16_t, 2> ports, const LogCapture &logs)
+asio::awaitable<void> verify_cache(ControlPeer &peer, std::array<std::uint16_t, 2> ports, const LogCapture &logs)
 {
     co_await wait_for([&] { return peer.lookups == 2 && peer.topology_request != 0; }, "Service discovery timed out");
     co_await peer.barrier(logs);
     co_await open_batch(ports);
+    require(peer.registrations == 1 && !peer.lookup_before_registration && peer.lookups == 2,
+            "Local service lookup preceded registration or was sent twice");
     require(peer.opens == 8, "Batch did not reach both service accept loops");
     logs.expect_calculations(1);
 
@@ -354,7 +365,7 @@ asio::awaitable<void> verify_cache(ControlPeer &peer, std::shared_ptr<RelayAgent
     logs.expect_calculations(3);
 
     const auto identifications = peer.identifications;
-    co_await peer.channel->async_disconnect();
+    peer.channel->disconnect();
     co_await pause(50ms);
     co_await open_batch(ports, 2);
     logs.expect_calculations(3);
@@ -395,23 +406,26 @@ int main()
         config.reconnect_initial_delay = 300ms;
         config.reconnect_max_delay = 300ms;
         config.channel.disconnect_timeout = 500ms;
+        config.services = {{"first", "127.0.0.1", 1, RelayProtocol::Tcp}};
         config.forwards = {{"first", "127.0.0.1", ports[0], RelayProtocol::Tcp},
                            {"second", "127.0.0.1", ports[1], RelayProtocol::Tls}};
-        auto agent = std::make_shared<RelayAgent>(control_io, transfer_io, client_context, std::move(config));
+        RelayAgent agent(control_io, transfer_io, client_context, std::move(config));
         {
             LogCapture logs;
             initialize_logger_config(njson{{"log", {{"debug_enable", true}}}});
-            agent->start();
+            agent.start();
             asio::co_spawn(control_io, peer.run(), asio::detached);
-            auto result = asio::co_spawn(control_io, verify_cache(peer, agent, ports, logs), asio::use_future);
+            auto result = asio::co_spawn(control_io, verify_cache(peer, ports, logs), asio::use_future);
             IoRunner control_runner(control_io), transfer_runner(transfer_io);
             try
             {
                 result.get();
-                agent->stop();
+                agent.stop();
             }
             catch (...)
             {
+                transfer_io.stop();
+                control_io.stop();
                 std::cerr << logs.read();
                 throw;
             }

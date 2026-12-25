@@ -1,5 +1,6 @@
+#include "proxy_fixture.h"
 #include "message.h"
-#include "proxy_server.h"
+#include "platform.h"
 
 #include <array>
 #include <chrono>
@@ -9,11 +10,13 @@
 #include <iostream>
 #include <stdexcept>
 #include <thread>
+#if RELAYWEAVE_PLATFORM_LINUX
+#include <sys/ioctl.h>
+#endif
 
 namespace
 {
-using namespace std::chrono_literals;
-using tcp = asio::ip::tcp;
+using namespace proxy_test;
 
 struct TempFile
 {
@@ -26,42 +29,11 @@ struct TempFile
     std::filesystem::path path;
 };
 
-void require(bool condition, const std::string &message)
-{
-    if (!condition)
-    {
-        throw std::runtime_error(message);
-    }
-}
-
 std::uint16_t unused_port()
 {
     asio::io_context io;
     tcp::acceptor acceptor(io, tcp::endpoint(asio::ip::address_v4::loopback(), 0));
     return acceptor.local_endpoint().port();
-}
-
-std::uint16_t different_port(std::uint16_t other)
-{
-    auto result = unused_port();
-    while (result == other)
-    {
-        result = unused_port();
-    }
-    return result;
-}
-
-ProxyConfig test_config()
-{
-    ProxyConfig config;
-    config.max_connections = 16;
-    config.handshake_timeout = 1s;
-    config.connect_timeout = 1s;
-    config.socks5 = {"127.0.0.1", unused_port()};
-    config.http.address = "127.0.0.1";
-    config.http.port = different_port(config.socks5.port);
-    config.http.max_header_bytes = 4096;
-    return config;
 }
 
 std::string read_all(tcp::socket &socket)
@@ -86,37 +58,6 @@ void read_exact(tcp::socket &socket, void *data, std::size_t size)
 {
     asio::read(socket, asio::buffer(data, size));
 }
-
-class RunningProxy
-{
-  public:
-    explicit RunningProxy(ProxyConfig config)
-        : config(std::move(config)), server(io, this->config)
-    {
-        server.start();
-        thread = std::thread([this]() { io.run(); });
-    }
-
-    ~RunningProxy()
-    {
-        if (thread.joinable())
-        {
-            std::promise<void> stopped;
-            auto result = stopped.get_future();
-            asio::post(io, [this, &stopped]() {
-                server.stop();
-                stopped.set_value();
-            });
-            result.wait();
-            thread.join();
-        }
-    }
-
-    ProxyConfig config;
-    asio::io_context io;
-    ProxyServer server;
-    std::thread thread;
-};
 
 void verify_config()
 {
@@ -144,6 +85,17 @@ void verify_config()
             "Proxy listeners were not parsed");
     require(parsed.udp_max_targets == 64 && parsed.udp_target_timeout == 12s, "UDP target limits were not parsed");
 
+    auto minimal = value;
+    minimal["proxy"] = njson::object();
+    minimal["http"].erase("max_header_bytes");
+    write_config(minimal);
+    const auto defaults = load_proxy_config(path);
+    require(defaults.max_connections == 512 && defaults.handshake_timeout == 10s && defaults.connect_timeout == 10s,
+            "Unexpected default proxy limits");
+    require(defaults.udp_max_targets == 256 && defaults.udp_target_timeout == 60s &&
+                defaults.http.max_header_bytes == 32768,
+            "Unexpected default UDP or HTTP limits");
+
     const auto require_rejected = [&](njson candidate, std::string_view description) {
         write_config(candidate);
         bool rejected = false;
@@ -158,6 +110,9 @@ void verify_config()
         require(rejected, "Invalid proxy configuration was accepted: " + std::string(description));
     };
     auto invalid = value;
+    invalid.erase("proxy");
+    require_rejected(invalid, "missing proxy settings");
+    invalid = value;
     invalid["unknown"] = true;
     require_rejected(std::move(invalid), "unknown root field");
     invalid = value;
@@ -167,8 +122,47 @@ void verify_config()
     invalid["http"]["port"] = 11080;
     require_rejected(std::move(invalid), "duplicate listen port");
     invalid = value;
+    invalid["http"]["port"] = 11080;
+    invalid["http"]["address"] = "0.0.0.0";
+    require_rejected(invalid, "overlapping wildcard listener");
+    invalid.erase("http");
+    invalid.erase("socks5");
+    require_rejected(invalid, "all listeners disabled");
+    auto separate = value;
+    separate["http"]["port"] = 11080;
+    separate["http"]["address"] = "127.0.0.2";
+    write_config(separate);
+    require(load_proxy_config(path).http.port == 11080, "Distinct listener addresses cannot share a port");
+    for (const bool http : {false, true})
+    {
+        auto single = value;
+        single.erase(http ? "socks5" : "http");
+        const auto port = unused_port();
+        single[http ? "http" : "socks5"]["port"] = port;
+        write_config(single);
+        RunningProxy proxy(load_proxy_config(path));
+        require(!(http ? proxy.config.socks5.port : proxy.config.http.port), "Omitted listener still enabled");
+        asio::io_context io;
+        tcp::socket client(io);
+        client.connect({asio::ip::address_v4::loopback(), port});
+        if (http)
+        {
+            asio::write(client, asio::buffer("bad\r\n\r\n", 7));
+            require(read_all(client).starts_with("HTTP/1.1 400"), "HTTP-only listener failed");
+        }
+        else
+        {
+            const std::array<std::uint8_t, 3> greeting{5, 1, 2};
+            asio::write(client, asio::buffer(greeting));
+            require(read_all(client) == "\x05\xff", "SOCKS5-only listener failed");
+        }
+    }
+    invalid = value;
     invalid["proxy"]["max_connections"] = 0;
     require_rejected(std::move(invalid), "zero connection limit");
+    invalid = value;
+    invalid["proxy"]["max_connections"] = 1001;
+    require_rejected(std::move(invalid), "excessive connection limit");
     invalid = value;
     invalid["proxy"]["udp_max_targets"] = 0;
     require_rejected(std::move(invalid), "zero UDP target limit");
@@ -269,6 +263,79 @@ void verify_http_origin_form(RunningProxy &proxy)
     require(response.find("204 No Content") != std::string::npos, "Origin-form HTTP request failed");
 }
 
+void verify_http_body_boundaries(RunningProxy &proxy)
+{
+    asio::io_context io;
+    const auto local = asio::ip::address_v4::loopback();
+    tcp::acceptor origin(io, {local, 0});
+    const auto prefix = "POST / HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(origin.local_endpoint().port()) + "\r\n";
+    auto check = [&](std::string framing, std::string body) {
+        tcp::socket client(io);
+        client.connect({local, proxy.config.http.port});
+        const auto request = prefix + framing + "\r\n" + body + "GET /next HTTP/1.1\r\nHost: other.test\r\n\r\n";
+        asio::write(client, asio::buffer(request));
+        auto upstream = origin.accept();
+        const auto forwarded = read_all(upstream);
+        const auto end = forwarded.find("\r\n\r\n");
+        require(end != std::string::npos && forwarded.substr(end + 4) == body,
+                "HTTP proxy forwarded bytes outside the first request");
+        constexpr std::string_view response = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+        asio::write(upstream, asio::buffer(response));
+        upstream.close();
+        require(read_all(client) == response, "HTTP response after upload did not drain");
+    };
+    check("", "");
+    check("Content-Length: 4\r\n", "DATA");
+    check("Content-Length: 65537\r\n", std::string(65537, 'x'));
+    check("Transfer-Encoding: gzip, chunked\r\n", "0\r\n\r\n");
+    check("Transfer-Encoding: chunked\r\n", "2;tag=abc\r\nAB\r\n3\r\nCDE\r\n0\r\nX-End: yes\r\n\r\n");
+    check("Transfer-Encoding: chunked\r\n", "10000\r\n" + std::string(65536, 'x') + "\r\n0\r\n\r\n");
+
+    std::string chunks;
+    for (int i = 0; i < 2000; ++i)
+    {
+        chunks += "1\r\nx\r\n";
+    }
+    check("Transfer-Encoding: chunked\r\n", chunks + "0\r\nX-A: a\r\nX-B: b\r\n\r\n");
+
+    for (const bool early : {true, false})
+    {
+        tcp::socket client(io);
+        client.connect({local, proxy.config.http.port});
+        const auto request = prefix + "Content-Length: 4\r\nExpect: 100-continue\r\n\r\n";
+        asio::write(client, asio::buffer(request));
+        auto upstream = origin.accept();
+        std::string header;
+        asio::read_until(upstream, asio::dynamic_buffer(header), "\r\n\r\n");
+        if (!early)
+        {
+            constexpr std::string_view interim = "HTTP/1.1 100 Continue\r\n\r\n";
+            asio::write(upstream, asio::buffer(interim));
+            std::string received;
+            asio::read_until(client, asio::dynamic_buffer(received), "\r\n\r\n");
+            require(received == interim, "Proxy did not relay 100 Continue");
+            asio::write(client, asio::buffer("DATA", 4));
+            require(read_all(upstream) == "DATA", "Delayed body was not forwarded");
+        }
+        const std::string response = early ? "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n"
+                                           : "HTTP/1.1 204 No Content\r\n\r\n";
+        asio::write(upstream, asio::buffer(response));
+        upstream.close();
+        require(read_all(client) == response, "Response stalled waiting for the request body");
+    }
+
+    for (const auto malformed : {"2\r\nA", "invalid\r\n", "3\r\nABCx\r\n", "0\r\nContent-Length: 5\r\n\r\n"})
+    {
+        tcp::socket client(io);
+        client.connect({local, proxy.config.http.port});
+        const auto request = prefix + "Transfer-Encoding: chunked\r\n\r\n" + malformed;
+        asio::write(client, asio::buffer(request));
+        auto upstream = origin.accept();
+        client.shutdown(tcp::socket::shutdown_send);
+        require(read_all(client).starts_with("HTTP/1.1 400"), "Malformed chunk framing was accepted");
+    }
+}
+
 void verify_http_connect(RunningProxy &proxy)
 {
     asio::io_context origin_io;
@@ -307,6 +374,14 @@ void verify_http_errors(RunningProxy &proxy)
 {
     asio::io_context io;
     for (const std::string_view request : {
+             "GET relative HTTP/1.1\r\n\r\n",
+             "GET http://example.test?query#fragment HTTP/1.1\r\nHost: example.test\r\n\r\n",
+             "CONNECT [not-an-ipv6-address]:443 HTTP/1.1\r\nHost: ignored\r\n\r\n",
+             "CONNECT [::1] HTTP/1.1\r\n\r\n",
+             "CONNECT [::1]extra:443 HTTP/1.1\r\n\r\n",
+             "CONNECT ::1:443 HTTP/1.1\r\n\r\n",
+             "CONNECT 127.0.0.1:65536 HTTP/1.1\r\n\r\n",
+             "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: gzip\r\n\r\n",
              "GET /path#fragment HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
              "GET /path\tinvalid HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
              "POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\ncontent-length: 9\r\n\r\n",
@@ -321,27 +396,6 @@ void verify_http_errors(RunningProxy &proxy)
         require(read_all(client).find("400 Bad Request") != std::string::npos,
                 "Invalid HTTP target or framing was not rejected: " + std::string(request));
     }
-    tcp::socket malformed(io);
-    malformed.connect({asio::ip::address_v4::loopback(), proxy.config.http.port});
-    asio::write(malformed, asio::buffer("GET relative HTTP/1.1\r\n\r\n", 25));
-    require(read_all(malformed).find("400 Bad Request") != std::string::npos,
-            "Malformed HTTP request did not return 400");
-
-    tcp::socket fragment(io);
-    fragment.connect({asio::ip::address_v4::loopback(), proxy.config.http.port});
-    constexpr std::string_view fragment_request =
-        "GET http://example.test?query#fragment HTTP/1.1\r\nHost: example.test\r\n\r\n";
-    asio::write(fragment, asio::buffer(fragment_request));
-    require(read_all(fragment).find("400 Bad Request") != std::string::npos,
-            "HTTP URI fragment was not rejected");
-
-    tcp::socket invalid_ipv6(io);
-    invalid_ipv6.connect({asio::ip::address_v4::loopback(), proxy.config.http.port});
-    constexpr std::string_view invalid_ipv6_request =
-        "CONNECT [not-an-ipv6-address]:443 HTTP/1.1\r\nHost: ignored\r\n\r\n";
-    asio::write(invalid_ipv6, asio::buffer(invalid_ipv6_request));
-    require(read_all(invalid_ipv6).find("400 Bad Request") != std::string::npos,
-            "Invalid bracketed IPv6 authority was not rejected");
 
     tcp::socket oversized(io);
     oversized.connect({asio::ip::address_v4::loopback(), proxy.config.http.port});
@@ -507,6 +561,28 @@ void verify_socks_ip_address(RunningProxy &proxy, bool ipv6)
     origin_thread.join();
 }
 
+void verify_handshake_deadline()
+{
+    auto config = test_config();
+    config.handshake_timeout = 250ms;
+    RunningProxy proxy(config);
+    asio::io_context io;
+    tcp::socket client(io);
+    client.connect({asio::ip::address_v4::loopback(), config.socks5.port});
+    const std::array<std::uint8_t, 2> greeting{5, 1};
+    asio::write(client, asio::buffer(greeting));
+    std::this_thread::sleep_for(150ms);
+    asio::write(client, asio::buffer("\0", 1));
+    std::array<char, 2> method;
+    read_exact(client, method.data(), method.size());
+    std::this_thread::sleep_for(150ms);
+    // A fresh timeout per field would still accept the BIND request and send a reply.
+    const std::array<std::uint8_t, 4> request{5, 2, 0, 1};
+    asio::error_code ignored;
+    asio::write(client, asio::buffer(request), ignored);
+    require(read_all(client).empty(), "SOCKS5 handshake renewed its deadline");
+}
+
 void verify_capacity_and_timeout()
 {
     auto config = test_config();
@@ -528,6 +604,36 @@ void verify_capacity_and_timeout()
             "Incomplete HTTP handshake did not return 408");
 }
 
+void verify_session_removal()
+{
+    auto config = test_config();
+    config.max_connections = 3;
+    RunningProxy proxy(config);
+    asio::io_context io;
+    auto start = [&]() {
+        tcp::socket socket(io);
+        socket.connect({asio::ip::address_v4::loopback(), config.socks5.port});
+        const std::array<std::uint8_t, 3> greeting{5, 1, 0};
+        asio::write(socket, asio::buffer(greeting));
+        std::array<std::uint8_t, 2> method;
+        read_exact(socket, method.data(), method.size());
+        require(method == std::array<std::uint8_t, 2>{5, 0}, "Session capacity not restored");
+        return socket;
+    };
+    auto finish = [](tcp::socket &socket) {
+        socket.shutdown(tcp::socket::shutdown_send);
+        require(read_all(socket).empty(), "Unexpected response on incomplete SOCKS5 command");
+    };
+    auto first = start();
+    auto middle = start();
+    auto last = start();
+    finish(middle); // Moves last to the vacated slot.
+    auto replacement = start();
+    finish(last);
+    finish(first);
+    finish(replacement);
+}
+
 void verify_stop_with_queued_accept()
 {
     for (const bool http : {false, true})
@@ -546,7 +652,55 @@ void verify_stop_with_queued_accept()
     }
 }
 
-#if defined(__linux__)
+#if RELAYWEAVE_PLATFORM_LINUX
+void verify_early_response(RunningProxy &proxy)
+{
+    asio::io_context io;
+    const auto local = asio::ip::address_v4::loopback();
+    tcp::acceptor origin(io, {local, 0});
+    const auto request = "POST / HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(origin.local_endpoint().port()) +
+                         "\r\nContent-Length: 4194304\r\n\r\n";
+    const auto response = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 65536\r\n\r\n" + std::string(65536, 'R');
+    for (const bool reset : {false, true})
+    {
+        tcp::socket client(io);
+        client.connect({local, proxy.config.http.port});
+        asio::write(client, asio::buffer(request));
+        auto upstream = origin.accept();
+        std::jthread writer([&] {
+            asio::error_code error;
+            std::array<char, 32768> data{};
+            for (int i = 0; i < 128 && !error; ++i)
+            {
+                asio::write(client, asio::buffer(data), error);
+            }
+        });
+        std::array<char, 4096> prefix;
+        read_exact(upstream, prefix.data(), prefix.size());
+        asio::write(upstream, asio::buffer(response));
+        if (reset)
+        {
+            // RST discards unacknowledged bytes even without a proxy.
+            int pending = 1;
+            const auto limit = std::chrono::steady_clock::now() + 1s;
+            while (pending && std::chrono::steady_clock::now() < limit)
+            {
+                require(::ioctl(upstream.native_handle(), TIOCOUTQ, &pending) == 0, "Cannot check TCP send queue");
+                std::this_thread::yield();
+            }
+            require(!pending, "Origin response was not acknowledged");
+            upstream.set_option(asio::socket_base::linger(true, 0));
+            upstream.close();
+        }
+        else
+        {
+            upstream.shutdown(tcp::socket::shutdown_send);
+            read_all(upstream);
+        }
+        require(read_all(client) == response, "Proxy truncated an early 413 during upload");
+    }
+}
+
 void verify_connect_timeout()
 {
     asio::io_context io;
@@ -589,7 +743,7 @@ void verify_listener_rollback()
     auto config = test_config();
     tcp::acceptor occupied(io);
     occupied.open(tcp::v4());
-#if defined(_WIN32)
+#if RELAYWEAVE_PLATFORM_WINDOWS
     // SO_REUSEADDR can share an occupied port on Windows; make the fixture exclusive before bind.
     const BOOL exclusive = TRUE;
     require(::setsockopt(occupied.native_handle(), SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
@@ -621,18 +775,24 @@ int main()
         verify_config();
         verify_listener_rollback();
         verify_stop_with_queued_accept();
-#if defined(__linux__)
+#if RELAYWEAVE_PLATFORM_LINUX
         verify_connect_timeout();
 #endif
-        RunningProxy proxy(test_config());
+        RunningProxy proxy;
         verify_http_forward(proxy);
         verify_http_origin_form(proxy);
         verify_http_connect(proxy);
+        verify_http_body_boundaries(proxy);
+#if RELAYWEAVE_PLATFORM_LINUX
+        verify_early_response(proxy);
+#endif
         verify_http_errors(proxy);
         verify_socks5(proxy);
         verify_socks_ip_address(proxy, false);
         verify_socks_ip_address(proxy, true);
         verify_capacity_and_timeout();
+        verify_session_removal();
+        verify_handshake_deadline();
         std::cout << "[PASS] Proxy configuration, HTTP, CONNECT, SOCKS5, and lifecycle\n";
         return 0;
     }

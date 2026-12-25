@@ -1,7 +1,7 @@
 #include "node_common.h"
+#include "random_id.h"
 #include <algorithm>
 #include <limits>
-#include <openssl/rand.h>
 #include <stdexcept>
 
 njson AttachInfo::to_params(RelayProtocol protocol) const
@@ -149,6 +149,10 @@ void LocalRelayPair::close()
 RemoteRelayPair::RemoteRelayPair(asio::any_io_executor executor, int agent_role)
     : RelayPair(executor), role(agent_role), ticket(generate_random_id())
 {
+    if (role != RelayAttach::Consumer && role != RelayAttach::Producer)
+    {
+        throw std::invalid_argument("invalid relay endpoint role");
+    }
 }
 
 asio::awaitable<void> RemoteRelayPair::prepare(FlowProtocol &channel, std::uint64_t epoch, std::uint64_t flow_id,
@@ -207,17 +211,4 @@ void RelayIdAllocator::release(std::uint64_t uuid) noexcept
 {
     const std::lock_guard lock(mutex_);
     active_ids_.erase(uuid);
-}
-
-std::uint64_t generate_random_id()
-{
-    std::uint64_t value;
-    do
-    {
-        if (RAND_bytes(reinterpret_cast<unsigned char *>(&value), static_cast<int>(sizeof(value))) != 1)
-        {
-            throw std::runtime_error("OpenSSL failed to generate relay ID");
-        }
-    } while (value == 0);
-    return value;
 }

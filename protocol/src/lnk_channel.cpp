@@ -1,6 +1,8 @@
-#include "path_mtu.h"
+#include "icmp.h"
+#include "xfr_channel.h"
 #include "flow_protocol.h"
 #include "tls_channel.h"
+#include "udp_channel.h"
 #include <asio/experimental/parallel_group.hpp>
 #include <cassert>
 #include <chrono>
@@ -8,15 +10,11 @@
 
 namespace
 {
-using lnk::FlowState;
-using lnk::Frame;
-using lnk::NodeLink;
-using lnk::PooledBuffer;
 using LinkPhase = NodeLink::Phase;
 
-constexpr std::size_t udp_send_queue_capacity = 100;
 // Reserve admission capacity for control frames in the shared UDP send queue.
 constexpr std::size_t reserved_control_frames = 4;
+constexpr std::size_t udp_send_queue_capacity = UdpLimits::routed_burst + reserved_control_frames;
 constexpr std::size_t control_queue_capacity = 4096;
 constexpr std::size_t max_pending_accepts = 100;
 constexpr std::size_t max_datagram_size =
@@ -56,7 +54,7 @@ std::string_view link_stage(LinkPhase state)
 }
 } // namespace
 
-lnk::NodeLink::NodeLink(asio::any_io_executor executor, LinkSpec values)
+NodeLink::NodeLink(asio::any_io_executor executor, LinkSpec values)
     : spec(std::move(values)), resolver(executor), writable(executor, 1), deadline(Clock::now() + link_setup_timeout)
 {
     if (spec.transport == RelayProtocol::Tcp)
@@ -66,10 +64,12 @@ lnk::NodeLink::NodeLink(asio::any_io_executor executor, LinkSpec values)
 }
 
 LnkChannel::LnkChannel(FlowProtocol &protocol, asio::any_io_executor executor, std::string node_id,
-                       std::string tcp_address, std::uint16_t tcp_port, std::string udp_address, std::uint16_t udp_port)
+                       std::string tcp_address, std::uint16_t tcp_port, std::string udp_address, std::uint16_t udp_port,
+                       NodeJournal &journal)
     : protocol_(protocol), executor_(executor), node_id_(std::move(node_id)), acceptor_(executor),
-      udp_socket_(executor), tcp_address_(std::move(tcp_address)), udp_address_(std::move(udp_address)),
-      tcp_port_(tcp_port), udp_port_(udp_port), udp_writes_(executor, udp_send_queue_capacity)
+      journal_(journal), udp_socket_(executor), tcp_address_(std::move(tcp_address)),
+      udp_address_(std::move(udp_address)), tcp_port_(tcp_port), udp_port_(udp_port),
+      udp_writes_(executor, udp_send_queue_capacity)
 {
 }
 
@@ -103,7 +103,7 @@ void LnkChannel::rollback() noexcept
 void LnkChannel::notify(const NodeLink &link, CtrlCommand command, std::string reason, std::string_view stage)
 {
     protocol_.emit({command, link.spec.epoch, link.spec.id, std::string(stage.empty() ? link_stage(link.phase) : stage),
-                    std::move(reason)});
+                    std::move(reason), link.endpoint.address()});
 }
 
 void LnkChannel::fail(NodeLink &link, std::string reason, std::string_view stage)
@@ -113,7 +113,7 @@ void LnkChannel::fail(NodeLink &link, std::string reason, std::string_view stage
         return;
     }
     notify(link, CtrlCommand::LinkError, std::move(reason), stage);
-    close(link.spec.id);
+    release_link(link);
 }
 
 void LnkChannel::close(std::uint64_t id)
@@ -124,30 +124,37 @@ void LnkChannel::close(std::uint64_t id)
         return;
     }
     auto link = found->second;
-    const auto state = std::exchange(link->phase, LinkPhase::Closed);
+    const auto stage = link_stage(link->phase);
+    release_link(*link);
+    notify(*link, CtrlCommand::LinkClosed, {}, stage);
+}
+
+void LnkChannel::release_link(NodeLink &link)
+{
+    const auto id = link.spec.id;
+    const auto state = std::exchange(link.phase, LinkPhase::Closed);
     if (state == LinkPhase::Ready)
     {
         PROXY_INFO_PRINT("Node link [x] id=%llu transport=%s peer=%s", static_cast<unsigned long long>(id),
-                         relay_protocol_name(link->spec.transport).data(), link->spec.peer.c_str());
+                         relay_protocol_name(link.spec.transport).data(), link.spec.peer.c_str());
     }
-    link->resolver.cancel();
+    link.resolver.cancel();
     asio::error_code ignored;
-    if (link->socket)
+    if (link.socket)
     {
-        link->socket->close(ignored);
-        link->writable.cancel();
-        link->writable.close();
+        link.socket->close(ignored);
+        link.writable.cancel();
+        link.writable.close();
     }
     // Drain this Link once; Flow closure only needs to discard from surviving Links.
-    connections_.erase(found);
-    link->writes.clear();
-    link->controls.clear();
-    link->credits.clear();
+    link.writes.clear();
+    link.controls.clear();
+    link.credits.clear();
+    connections_.erase(id);
     protocol_.link_flows_closed(id);
-    notify(*link, CtrlCommand::LinkClosed, {}, link_stage(state));
 }
 
-void LnkChannel::prepare(lnk::LinkSpec spec)
+void LnkChannel::prepare(LinkSpec spec)
 {
     // Control parameters have already been validated by NodeLinkMgr.
     const auto id = spec.id;
@@ -192,7 +199,15 @@ asio::awaitable<void> LnkChannel::prepare_udp(std::shared_ptr<NodeLink> link)
             fail(*link, "resolver returned no endpoints");
             co_return;
         }
-        link->endpoint = {endpoints.begin()->endpoint().address(), link->spec.udp_port};
+        const auto address = endpoints.begin()->endpoint().address();
+        link->endpoint = {address, link->spec.udp_port};
+        if (address.is_v4())
+        {
+            co_await asio::co_spawn(protocol_.events_.get_executor(), ICMP::estimate(address.to_v4(), link->deadline),
+                                    asio::use_awaitable);
+            if (link->phase == LinkPhase::Closed)
+                co_return;
+        }
         link->phase = LinkPhase::Prepared;
         notify(*link, CtrlCommand::LinkPrepared);
     }
@@ -281,8 +296,8 @@ asio::awaitable<void> LnkChannel::establish(std::shared_ptr<NodeLink> link)
                 co_return;
             }
             if (!enqueue(*link,
-                         Frame{{LnkFrType::Attach, false, static_cast<std::uint32_t>(payload.size()), link->spec.epoch},
-                               PooledBuffer(protocol_.payload_pool_, payload)}))
+                         LnkFrame{{LnkFrType::Attach, false, static_cast<std::uint32_t>(payload.size()), link->spec.epoch},
+                                  PooledBuffer(protocol_.payload_pool_, payload)}))
             {
                 fail(*link, "UDP send queue full");
             }
@@ -308,8 +323,8 @@ asio::awaitable<void> LnkChannel::establish(std::shared_ptr<NodeLink> link)
         }
         auto endpoint = endpoints.begin()->endpoint();
         link->phase = LinkPhase::Connecting;
-        if (auto error = co_await pmtu::connect_one(*link->socket, endpoint, link->deadline,
-                                                    protocol_.events_.get_executor()))
+        if (auto error = co_await connect_relay_endpoint(*link->socket, endpoint, link->deadline,
+                                                         protocol_.events_.get_executor()))
         {
             throw asio::system_error(error);
         }
@@ -369,6 +384,12 @@ asio::awaitable<void> LnkChannel::accept_loop()
     }
 }
 
+void LnkChannel::record_failure(asio::ip::address_v4 source, std::string_view reason)
+{
+    const auto result = blacklist_.record_failure(source, reason);
+    journal_.post_blacklist(blacklist_.listener(), source, result);
+}
+
 asio::awaitable<void> LnkChannel::accept(std::unique_ptr<tcp::socket> socket, asio::ip::address_v4 source)
 {
     std::shared_ptr<NodeLink> link;
@@ -402,7 +423,7 @@ asio::awaitable<void> LnkChannel::accept(std::unique_ptr<tcp::socket> socket, as
         {
             if (!protocol_.stopping_)
             {
-                blacklist_.record_failure(source, e.what());
+                record_failure(source, e.what());
             }
             co_return;
         }
@@ -430,7 +451,7 @@ asio::awaitable<void> LnkChannel::accept(std::unique_ptr<tcp::socket> socket, as
     }
 }
 
-bool LnkChannel::enqueue(NodeLink &link, Frame frame)
+bool LnkChannel::enqueue(NodeLink &link, LnkFrame frame)
 {
     // Caller has validated routing and Flow credit on the same data executor.
     assert(link.phase != LinkPhase::Closed && !protocol_.stopping_);
@@ -440,7 +461,7 @@ bool LnkChannel::enqueue(NodeLink &link, Frame frame)
         if (frame.header.kind == LnkFrType::Data || frame.header.kind == LnkFrType::Fin)
         {
             assert(frame.owner);
-            const lnk::FlowWriteTag tag{frame.owner.get(), frame.header.reverse};
+            const FlowWriteTag tag{frame.owner.get(), frame.header.reverse};
             link.writes.push(tag, std::move(frame));
         }
         else if (frame.header.kind == LnkFrType::Credit)
@@ -459,7 +480,7 @@ bool LnkChannel::enqueue(NodeLink &link, Frame frame)
         return true;
     }
     const bool business = is_business(frame.header.kind);
-    if (business && udp_pending_data_ >= udp_send_queue_capacity - reserved_control_frames)
+    if (business && udp_pending_data_ >= UdpLimits::routed_burst)
     {
         return false;
     }
@@ -480,10 +501,10 @@ void LnkChannel::process(NodeLink &link, const LnkFrameHeader &header, PooledBuf
     switch (header.kind)
     {
     case LnkFrType::Credit:
-        protocol_.receive(link, Frame{header, std::move(payload)});
+        protocol_.receive(link, LnkFrame{header, std::move(payload)});
         break;
     case LnkFrType::Ping:
-        if (!enqueue(link, Frame{{LnkFrType::Pong, false, 0, header.epoch, 0, header.sequence}}))
+        if (!enqueue(link, LnkFrame{{LnkFrType::Pong, false, 0, header.epoch, 0, header.sequence}}))
         {
             fail(link, "send queue full");
         }
@@ -499,7 +520,7 @@ void LnkChannel::process(NodeLink &link, const LnkFrameHeader &header, PooledBuf
     case LnkFrType::Data:
     case LnkFrType::Fin:
     case LnkFrType::Reset: {
-        protocol_.receive(link, Frame{header, std::move(payload)});
+        protocol_.receive(link, LnkFrame{header, std::move(payload)});
         break;
     }
     default:
@@ -572,7 +593,7 @@ asio::awaitable<void> LnkChannel::tcp_write(NodeLink &link)
             co_await link.writable.async_receive(asio::use_awaitable);
             continue;
         }
-        Frame queued;
+        LnkFrame queued;
         if (control_run < 16 || link.writes.empty())
         {
             if (!link.controls.empty())
@@ -672,9 +693,9 @@ asio::awaitable<void> LnkChannel::udp_read()
                         fail(*link, "UDP acknowledgement exceeds frame body limit");
                         continue;
                     }
-                    if (!enqueue(*link, Frame{{LnkFrType::Attached, false, static_cast<std::uint32_t>(response.size()),
-                                               header.epoch},
-                                              PooledBuffer(protocol_.payload_pool_, response)}))
+                    if (!enqueue(*link, LnkFrame{{LnkFrType::Attached, false, static_cast<std::uint32_t>(response.size()),
+                                                  header.epoch},
+                                                 PooledBuffer(protocol_.payload_pool_, response)}))
                     {
                         fail(*link, "UDP send queue full");
                     }
@@ -772,7 +793,7 @@ LnkChannel::Clock::time_point LnkChannel::poll(Clock::time_point now)
         {
             link->last_ping = now;
             ++link->ping;
-            if (!enqueue(*link, Frame{{LnkFrType::Ping, false, 0, link->spec.epoch, 0, link->ping}}))
+            if (!enqueue(*link, LnkFrame{{LnkFrType::Ping, false, 0, link->spec.epoch, 0, link->ping}}))
             {
                 fail(*link, "send queue full");
                 continue;

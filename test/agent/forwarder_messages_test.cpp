@@ -1,6 +1,7 @@
 #include "node_address_fixture.h"
+#include "tls_test_config.h"
 #include "agent_session.h"
-#include "forwarder.h"
+#include "relay_agent.h"
 #include "member_access.h"
 #include "test_data.h"
 #include <future>
@@ -21,7 +22,6 @@ TEST_MEMBER(Forwarder, next_request_id_)
 TEST_MEMBER(Forwarder, endpoints_)
 TEST_MEMBER(AgentSession, reason)
 TEST_MEMBER(AgentSession, selection)
-TEST_MEMBER(Forwarder, active_tasks_)
 
 namespace
 {
@@ -56,40 +56,31 @@ asio::awaitable<void> start_consumer(Forwarder &owner, RelayProtocol protocol, s
 
 asio::awaitable<void> verify_drained(Forwarder &owner)
 {
-    require(test_access::Forwarder_relays_(owner).empty() && test_access::Forwarder_endpoints_(owner).empty() &&
-                test_access::Forwarder_active_tasks_(owner) == 0,
-            "Invalid message retained a session or an owned task");
+    require(test_access::Forwarder_relays_(owner).empty() && test_access::Forwarder_endpoints_(owner).empty(),
+            "Invalid message retained a session or an endpoint");
     co_return;
 }
 
-asio::awaitable<void> exercise(asio::io_context &control, asio::io_context &transfer,
+asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asio::io_context &transfer,
                                asio::ssl::context &server_ssl, asio::ssl::context &client_ssl)
 {
     tcp::acceptor listener(control, {asio::ip::address_v4::loopback(), 0});
     tcp::socket socket(control);
     co_await socket.async_connect(listener.local_endpoint(), asio::use_awaitable);
     auto peer = std::make_shared<TLSChannel>(co_await listener.async_accept(asio::use_awaitable),
-                                            server_ssl, TLSChannelRole::S);
-    auto channel = std::make_shared<TLSChannel>(std::move(socket), client_ssl, TLSChannelRole::C);
+                                            server_ssl, TLSChannelRole::S, test_tls::defaults);
+    auto channel = std::make_shared<TLSChannel>(std::move(socket), client_ssl, TLSChannelRole::C, test_tls::defaults);
     co_await await_transfers(peer->start({}), channel->start("localhost"));
 
-    // Reserve a non-listening TCP port so valid offers fail attachment deterministically.
-    tcp::socket unavailable(transfer);
-    unavailable.open(tcp::v4());
-    unavailable.bind({asio::ip::address_v4::loopback(), 0});
-    AgentConfig config;
-    for (const auto protocol : {RelayProtocol::Tcp, RelayProtocol::Tls, RelayProtocol::Udp})
-        config.services.push_back({service_name(protocol), "127.0.0.1", unavailable.local_endpoint().port(), protocol});
-    auto agent = std::make_shared<RelayAgent>(control, transfer, client_ssl, config);
-    auto &owner = *test_access::RelayAgent_forwarder_(*agent);
+    auto &owner = test_access::RelayAgent_forwarder_(agent);
     owner.start();
     // Supply an already identified primary; selection and session cleanup use production paths.
-    auto &connection = test_access::RelayAgent_connection_(*agent);
+    auto &connection = test_access::RelayAgent_connection_(agent);
     test_access::NodeConnection_connected_(connection) = true;
     test_access::NodeConnection_channel_(connection) = channel;
     test_access::NodeConnection_node_id_(connection) = "node";
     test_access::NodeConnection_address_(connection) = "127.0.0.1";
-    auto &agent_control = test_access::RelayAgent_control_(*agent);
+    auto &agent_control = test_access::RelayAgent_control_(agent);
     test_access::AgentControl_running_(agent_control) = true;
     for (const auto protocol : {RelayProtocol::Tcp, RelayProtocol::Tls, RelayProtocol::Udp})
         test_access::AgentControl_service_locations_(agent_control)[{service_name(protocol), protocol}] =
@@ -227,10 +218,10 @@ asio::awaitable<void> exercise(asio::io_context &control, asio::io_context &tran
             "A malformed message prevented later valid producer handling");
     co_await asio::co_spawn(transfer, verify_drained(owner), asio::use_awaitable);
     asio::post(transfer, [&owner] { owner.stop(); });
-    co_await asio::co_spawn(transfer, owner.close(), asio::use_awaitable);
     channel->disconnect();
     peer->disconnect();
-    co_await await_transfers(channel->async_disconnect(), peer->async_disconnect());
+    channel->disconnect();
+    peer->disconnect();
 }
 } // namespace
 
@@ -248,7 +239,15 @@ int main()
         client.use_private_key_file((data / "tls_channel_test_client.key").string(), asio::ssl::context::pem);
         client.load_verify_file((data / "tls_channel_test_ca.pem").string());
         asio::io_context control(1), transfer(1);
-        auto result = asio::co_spawn(control, exercise(control, transfer, server, client), asio::use_future);
+        // Reserve a non-listening TCP port so valid offers fail attachment deterministically.
+        tcp::socket unavailable(transfer);
+        unavailable.open(tcp::v4());
+        unavailable.bind({asio::ip::address_v4::loopback(), 0});
+        AgentConfig config;
+        for (const auto protocol : {RelayProtocol::Tcp, RelayProtocol::Tls, RelayProtocol::Udp})
+            config.services.push_back({service_name(protocol), "127.0.0.1", unavailable.local_endpoint().port(), protocol});
+        RelayAgent agent(control, transfer, client, std::move(config));
+        auto result = asio::co_spawn(control, exercise(agent, control, transfer, server, client), asio::use_future);
         const auto deadline = std::chrono::steady_clock::now() + 5s;
         while (result.wait_for(0ms) != std::future_status::ready)
         {
@@ -259,6 +258,10 @@ int main()
             transfer.poll();
         }
         result.get();
+        transfer.restart();
+        transfer.run();
+        control.restart();
+        control.run();
         std::cout << "[PASS] Malformed relay messages reject/cancel promptly and drain without stopping transfer_io\n";
         return 0;
     }

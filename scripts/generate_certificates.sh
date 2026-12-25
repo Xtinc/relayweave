@@ -95,7 +95,7 @@ if [[ $# -gt 0 ]]; then
     [[ $# == 1 && "$1" == --help ]] && exit 0
     exit 2
 fi
-for tool in openssl tar date sort; do
+for tool in openssl tar zip gpg date sort; do
     command -v "$tool" >/dev/null || die "Required command not found: $tool"
 done
 
@@ -108,7 +108,7 @@ backup=
 renew_client=true
 rotate_client=true
 if [[ "$mode" == 2 ]]; then
-    ask "Path to offline ca-backup.tar.gz"
+    ask "Path to offline ca-backup.tar.gz.gpg (or legacy ca-backup.tar.gz)"
     [[ -f "$REPLY" ]] || die "CA backup not found."
     backup=$(realpath -- "$REPLY")
     renew_client=false
@@ -139,10 +139,10 @@ while true; do
     ask "Node ID (leave blank to finish)"
     [[ -n "$REPLY" ]] || break
     node_id=$REPLY
-    [[ "$node_id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || { echo "Invalid Node ID." >&2; continue; }
+    [[ "$node_id" != all && "$node_id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || { echo "Invalid Node ID." >&2; continue; }
     duplicate=false
     for existing in "${node_ids[@]}"; do
-        [[ "$existing" != "$node_id" ]] || duplicate=true
+        [[ "${existing,,}" != "${node_id,,}" ]] || duplicate=true
     done
     [[ "$duplicate" == false ]] || { echo "Duplicate Node ID." >&2; continue; }
     ask "IP addresses/DNS names for $node_id (comma-separated)"
@@ -184,6 +184,13 @@ read_password PROXY_SERVER_CA_PASSWORD "Server CA password"
 read_password PROXY_CLIENT_CA_PASSWORD "Client CA password"
 export PROXY_SERVER_CA_PASSWORD PROXY_CLIENT_CA_PASSWORD
 cd "$work_dir"
+mkdir gnupg
+# Reuse the Server CA passphrase for the outer archive. Never put it in argv.
+backup_gpg() {
+    gpg --no-options --homedir "$work_dir/gnupg" --batch --no-autostart \
+        --no-symkey-cache --s2k-count 65011712 --pinentry-mode loopback \
+        --passphrase-fd 3 "$@" 3<<< "$PROXY_SERVER_CA_PASSWORD"
+}
 
 check_pair() {
     openssl x509 -in "$1" -pubkey -noout > cert-public.pem
@@ -215,7 +222,11 @@ EOF
 
 ca_files=(server-ca.pem server-ca.key client-ca.pem client-ca.key shared-client.pem shared-client.key)
 if [[ "$mode" == 2 ]]; then
-    cp -- "$backup" ca-backup.tar.gz
+    if [[ "$backup" == *.gpg ]]; then
+        backup_gpg --output ca-backup.tar.gz --decrypt "$backup" || die "Cannot decrypt CA backup."
+    else
+        cp -- "$backup" ca-backup.tar.gz
+    fi
     backup=ca-backup.tar.gz
     members=$(tar -tzf "$backup") || die "Cannot read CA backup."
     [[ "$(printf '%s\n' "$members" | LC_ALL=C sort)" == "$(printf '%s\n' "${ca_files[@]}" | LC_ALL=C sort)" ]] ||
@@ -250,7 +261,7 @@ for kind in server client; do
     fi
 done
 
-mkdir packages nodes
+mkdir -p packages/private packages/deploy nodes
 for i in "${!node_ids[@]}"; do
     node_id=${node_ids[$i]}
     node_dir=nodes/$node_id
@@ -268,7 +279,7 @@ for i in "${!node_ids[@]}"; do
     openssl verify -CAfile server-ca.pem -purpose sslclient "$node_dir/server.pem"
     cp -- server-ca.pem client-ca.pem "$node_dir/"
     chmod 644 "$node_dir/"*.pem
-    tar -czf "packages/node-$node_id.tar.gz" -C "$node_dir" -- server.pem server.key server-ca.pem client-ca.pem
+    zip -qj "packages/deploy/node-$node_id.zip" "$node_dir"/{server.pem,server.key,server-ca.pem,client-ca.pem}
 done
 if [[ "$renew_client" == true ]]; then
     [[ "$rotate_client" == false ]] || new_key shared-client.key
@@ -279,10 +290,12 @@ openssl verify -CAfile client-ca.pem -purpose sslclient shared-client.pem ||
     die "Client certificate is invalid; select renewal when reusing a backup."
 chmod 644 server-ca.pem client-ca.pem shared-client.pem
 chmod 600 server-ca.key client-ca.key shared-client.key
-tar -czf packages/client.tar.gz -- shared-client.pem shared-client.key server-ca.pem
-tar -czf packages/ca-backup.tar.gz -- "${ca_files[@]}"
-chmod 600 packages/*.tar.gz
+zip -qj packages/deploy/client.zip shared-client.pem shared-client.key server-ca.pem
+tar -czf - -- "${ca_files[@]}" | backup_gpg --symmetric --cipher-algo AES256 \
+    --output packages/private/ca-backup.tar.gz.gpg
+chmod 600 packages/deploy/*.zip packages/private/ca-backup.tar.gz.gpg
 mv -Tn -- packages "$output_dir"
 [[ ! -d packages ]] || die "Output directory was created by another process; refusing to overwrite: $output_dir"
 echo "Certificates generated and verified: $output_dir"
-echo "Keep ca-backup.tar.gz on the offline signing machine; do not distribute it to Nodes or Agents."
+echo "Distribute only the appropriate ZIP from deploy/. Agent and Dashboard use the same client.zip."
+echo "Keep private/ca-backup.tar.gz.gpg offline. The outer archive uses the Server CA password."

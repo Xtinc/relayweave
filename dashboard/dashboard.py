@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 
 from flask import Flask, abort, jsonify, render_template, request
+from markupsafe import Markup
 
 # Keep sibling modules importable regardless of the current working directory.
 DASHBOARD_DIR = Path(__file__).resolve().parent
@@ -76,9 +77,18 @@ def gzip_response(response):
     return response
 
 
+def _template_asset(name: str) -> Markup:
+    return Markup((DASHBOARD_DIR / "templates" / name).read_text(encoding="utf-8"))
+
+
 @app.route("/")
 def index():
-    return render_template("dashboard.html")
+    return render_template(
+        "dashboard.html",
+        dashboard_css=_template_asset("dashboard.css"),
+        flow_lanes_js=_template_asset("flow_lanes.js"),
+        dashboard_js=_template_asset("dashboard.js"),
+    )
 
 
 @app.route("/api/snapshot")
@@ -108,7 +118,8 @@ def api_snapshot():
         bounds["traffic_until"] = traffic_until
     snap = _client.snapshot(queue_since, traffic_since, **bounds)
     topology = _topology_snapshot(snap.topology, time.monotonic(), snap.connected)
-    flow_map = _flow_renderer.render(snap.flow_map, flow_service, flow_protocol, topology=topology)
+    flow_map = _flow_renderer.render(snap.flow_map, flow_service, flow_protocol, topology=topology,
+                                     centerlines=request.args.get("flow_centerlines") == "1")
     nodes = [_node_snapshot(node, now) for node in snap.nodes.values()]
     nodes.sort(key=lambda node: node["node_id"])
     connected_nodes, total_nodes = _cluster_counts(snap)

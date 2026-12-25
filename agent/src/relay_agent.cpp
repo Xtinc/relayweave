@@ -1,5 +1,4 @@
 #include "relay_agent.h"
-#include "forwarder.h"
 #include <algorithm>
 #include <future>
 #include <unordered_set>
@@ -18,6 +17,7 @@ AgentConfig load_agent_config(const std::filesystem::path &path)
     const auto &certificate = required_object(root, "certificate", "root");
     reject_unknown_fields(certificate, {"ca_file", "certificate_chain", "private_key", "server_name"}, "certificate");
 
+    constexpr std::size_t max_path_nodes = 8;
     AgentConfig result;
     result.network_label = optional_string(root, "network_label", "default");
     if (result.network_label.empty())
@@ -44,15 +44,8 @@ AgentConfig load_agent_config(const std::filesystem::path &path)
     if (const auto routing = root.find("routing"); routing != root.end())
     {
         reject_unknown_fields(*routing, {"max_nodes"}, "routing");
-        if (routing->contains("max_nodes"))
-        {
-            const auto maximum = require_unsigned(*routing, "max_nodes", true);
-            if (maximum > 8)
-            {
-                throw std::runtime_error("routing.max_nodes must be between 1 and 8");
-            }
-            result.routing_max_nodes = static_cast<std::size_t>(maximum);
-        }
+        result.routing_max_nodes = static_cast<std::size_t>(
+            optional_unsigned(*routing, "max_nodes", result.routing_max_nodes, 1, max_path_nodes, "routing"));
     }
 
     const auto services = root.find("services");
@@ -62,6 +55,9 @@ AgentConfig load_agent_config(const std::filesystem::path &path)
         {
             throw std::runtime_error("root.services must be an array");
         }
+        if (services->size() > max_registration_services)
+            throw std::runtime_error("root.services exceeds the registration batch limit of " +
+                                     std::to_string(max_registration_services));
         std::unordered_set<std::string> names;
         for (std::size_t index = 0; index < services->size(); ++index)
         {
@@ -109,7 +105,7 @@ AgentConfig load_agent_config(const std::filesystem::path &path)
             parsed.protocol = required_protocol(forward, location);
             if (const auto path = forward.find("path"); path != forward.end())
             {
-                if (!path->is_array() || path->size() > 8)
+                if (!path->is_array() || path->size() > max_path_nodes)
                 {
                     throw std::runtime_error(location + ".path must be an array of at most 8 Node IDs");
                 }
@@ -168,19 +164,17 @@ AgentConfig load_agent_config(const std::filesystem::path &path)
 
 RelayAgent::RelayAgent(asio::io_context &control_io, asio::io_context &transfer_io, asio::ssl::context &ssl_context,
                        AgentConfig config)
-    : control_executor_(control_io.get_executor()), transfer_executor_(transfer_io.get_executor()),
-      config_(std::move(config)), routing_(control_io, config_.routing_max_nodes, config_.network_label),
+    : control_executor_(control_io.get_executor()), config_(std::move(config)),
+      routing_(control_io, config_),
       connection_(control_executor_, ssl_context, config_),
-      forwarder_(std::make_unique<Forwarder>(*this, transfer_executor_, ssl_context, config_)),
-      control_(control_executor_, transfer_executor_, config_, connection_, routing_, *forwarder_)
+      forwarder_(*this, transfer_io.get_executor(), ssl_context, config_),
+      control_(control_executor_, config_, connection_, routing_, forwarder_)
 {
     if (&control_io == &transfer_io)
     {
         throw std::invalid_argument("Control and transfer channels require distinct io_context instances");
     }
 }
-
-RelayAgent::~RelayAgent() = default;
 
 void RelayAgent::start()
 {
@@ -189,19 +183,28 @@ void RelayAgent::start()
         PROXY_ERROR_PRINT("RelayWeave Agent can only be started once.");
         return;
     }
-    forwarder_->start();
     state_ = State::Running;
+    forwarder_.start();
     connection_.start(control_);
     control_.start();
 }
 
 void RelayAgent::stop()
 {
-    if (state_ == State::Stopped)
+    if (state_ != State::Running)
     {
+        state_ = State::Stopped;
         return;
     }
-    asio::co_spawn(control_executor_, stop_on_control_executor(), asio::use_future).get();
+    PROXY_INFO_PRINT("Agent stopping");
+    auto control_stop = asio::post(control_executor_, asio::use_future([this] {
+        control_.stop();
+        connection_.stop();
+        routing_.stop();
+    }));
+    asio::post(forwarder_.executor(), asio::use_future([this] { forwarder_.stop(); })).get();
+    control_stop.get();
+    state_ = State::Stopped;
 }
 
 asio::awaitable<RelaySelection> RelayAgent::select_relay(ServiceKey service, std::string destination,
@@ -211,21 +214,4 @@ asio::awaitable<RelaySelection> RelayAgent::select_relay(ServiceKey service, std
     return asio::co_spawn(control_executor_,
                           control_.select_relay(std::move(service), std::move(destination), deadline, std::move(path)),
                           asio::use_awaitable);
-}
-
-asio::awaitable<void> RelayAgent::stop_on_control_executor()
-{
-    state_ = State::Stopping;
-    PROXY_INFO_PRINT("Agent stopping");
-    control_.stop();
-    routing_.stop();
-    connection_.stop();
-    asio::post(transfer_executor_, [this] { forwarder_->stop(); });
-
-    co_await control_.close();
-    co_await routing_.close();
-    co_await connection_.close();
-    co_await asio::co_spawn(transfer_executor_, forwarder_->close(), asio::use_awaitable);
-    state_ = State::Stopped;
-    PROXY_INFO_PRINT("Agent stopped");
 }

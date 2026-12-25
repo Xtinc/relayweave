@@ -23,8 +23,14 @@ void verify_groups()
             "Duplicate changed ownership or value");
     for (int group = 0; group < 32; group += 2)
     {
-        map.erase_secondary(group);
-        map.erase_secondary(group);
+        int removed = 0;
+        const auto count = [&](int key, int value) noexcept {
+            if (key % 32 == group && value == key * 2)
+                ++removed;
+        };
+        map.erase_secondary(group, count);
+        map.erase_secondary(group, count);
+        require(removed == 8, "Removal did not notify once per entry");
     }
     require(map.size() == 128 && !map.find(0) && map.find(1) == saved, "Removal affected another group");
     int next = 1;
@@ -63,7 +69,7 @@ void verify_rollback()
         }
     }
     require(map.try_emplace(2, 1, 2, 20), "Retry failed");
-    map.erase_secondary(1);
+    map.erase_secondary(1, [](int, const Value &) noexcept {});
     require(map.size() == 0, "Retry left an unindexed entry");
 }
 } // namespace

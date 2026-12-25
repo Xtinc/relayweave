@@ -1,5 +1,7 @@
 # RelayWeave
 
+Linux 使用 [Deb 包](docs/RelayWeave打包与安装.md#5-首次安装)，Windows 使用 [ZIP 便携包](docs/RelayWeave打包与安装.md#windows-便携包)。软件与[证书](docs/证书制作与部署.md)分开交付。每个 Node 使用自己的 `node-<ID>.zip`，Agent 和 Dashboard 共用 `client.zip`，Proxy 无需证书。首次安装 Deb 后需手动启用并启动服务，升级程序保留证书。
+
 本文是项目的编码风格约束，适用于贡献者和 AI 编码工具。新增与修改代码应遵循本文，异步代码参考
 `protocol/src/xfr_channel.cpp` 和 `protocol/src/tls_channel.cpp` 的既有风格。
 
@@ -14,16 +16,18 @@ Agent 的双执行域、部件、主控连接、业务生命周期及停止顺�
 内存分配、协程数量模型及资源复核见 [运行时生命周期与资源模型](docs/RelayWeave设计.md#8-运行时生命周期与资源模型)；
 配置参考与可观测性见 [配置参考与可观测性](docs/RelayWeave设计.md#9-配置参考与可观测性)；
 全量控制命令规范见 [附录 A. 控制协议全量报文规范](docs/RelayWeave设计.md#附录-a-控制协议全量报文规范-wire-protocol-specification)。
-测试分组与运行入口见 [测试目录](test/README.md)。
-RelayNode 直接持有 node/nodelink_mgr，统一协调 NodeLink 建连与 NodeFlow 路径事务，层次与 Pipeline/DatagramMgr 一致。
+测试分组与运行入口见 [测试目录](test/README.md)。单节点业务首响、双向吞吐、UDP 往返和多跳流控的测量方法见 [业务流程与通道基准](benchmark/README.md)。
+RelayNode 负责固定模块的一次性启动和停机，按值持有的 NodeLinkMgr 协调 NodeLink 建连与 NodeFlow 路径事务。
 NodeLinkMgr 直接持有 protocol/FlowProtocol；协议服务持有 lnk_channel 的邻接 TCP/UDP 传输并统一管理 Flow。
 部件通过 FlowStream/FlowDatagram 收发，层次与接口见 [逻辑流传输引擎](docs/RelayWeave设计.md#52-逻辑流传输引擎-flowprotocol)。
 protocol/message 定义 Node 固定二进制帧，业务载荷不经过 JSON/CBOR。
+Node 和 Agent 的控制通道 `TLSChannel` 均通过只读引用使用所属进程配置中的 `channel`。配置在所有通道和异步任务退出后释放。调用方用 `disconnect()` 请求关闭，通道在 `control_io` 上自行完成限时 TLS 关闭握手，重连可以同时开始退避。
 控制通知使用有界协程收发接口，数据域直接逐跳分派，不通过模块回调注册。
 Flow 提交后不做周期续租。主控断开时注销该连接的服务并关闭相关业务。Agent 自动重连，重新注册和发现服务，新业务重新建流。
-Producer 注册失败由 Agent 按 `service.error.code` 分类处理。容量不足时每 5 秒重试，名称冲突受心跳超时窗口限制。详见[控制消息与会话管理](docs/RelayWeave设计.md#d2-控制消息与会话管理)。
+Producer 在主控就绪后批量注册最多 256 个服务，Node 用一条回复列出所有失败项。Agent 每 5 秒仅重试待确认或可恢复的服务，名称冲突按各自的心跳超时窗口处理。Node 和 Agent 需同步升级。详见[服务注册与注销](docs/RelayWeave设计.md#321-本机服务注册与注销-registrymgr)。
 路径超时用于建立阶段和关闭确认。Agent 的 Consumer UDP 关联默认空闲 60 秒回收。NodeLink 与集群控制连接分别用心跳检测失联。
-NodeSession 保存共同状态、取消和数据任务所有权；SingleSession、MultiSession 在 control_io 各自以完整 run 负责业务、错误首因和收尾，多跳首尾通过集群单播通信。
+NodeSession 按值持有 SessionTransfer。SingleSession 和 MultiSession 各自的根协程负责启动、保留首个关闭原因和等待数据任务退出。会话关闭后拒绝新接入。
+Node 的配置结构和解析入口集中在 [node_config.h](node/inc/node_config.h)。RelayNode 按值持有一份只读 NodeConfig，各固定模块按需引用对应配置段。
 RelayNode 直接持有唯一 RegistryMgr 和 NodeSession 容器，负责全局业务创建、查找分派和停止排空；两个具体会话各自主持完整生命周期。
 NodeControl 借用注册表、拓扑和业务元数据，统一处理公共注册、查询与集群响应回送；NodeMetrics 拥有队列探针、流量采样和运行指标。
 两者统一声明和实现在 `node_control.h/.cpp` 中，保持各自的所有权和执行域。
@@ -31,8 +35,8 @@ RelayNode 在业务消息入口集中解析字段，以普通值类型交给 Nod
 master 只保留 NodeLinkMgr 原有建路职责，不保存中继业务状态。
 Agent 支持最佳路径提交、首 Node 定位及首末接入；首末 socket 直接桥接 NodeFlow，双方绑定后发送 relay.ready。
 Consumer 可在每条 `forwards` 中配置完整 `path`；拓扑与探测判定可用时优先采用，否则沿用自动选路。省略或 `[]` 为纯自动模式，见设计文档 §4.3.4。
-RelayAgent 直接持有 AgentControl、NodeConnection、AgentRouting 和 Forwarder，配置保留在 relay_agent.h/.cpp。
-AgentControl 借用同级模块，负责发现与入口等待；NodeConnection 直接拥有主控连接及重连和排空状态，AgentRouting 拥有目的 Node 路径缓存。
+RelayAgent 按值持有 AgentControl、NodeConnection、AgentRouting 和 Forwarder，以及一份只读的 `AgentConfig`（定义在 `agent/inc/agent_config.h`）。监听器和 Producer 会话借用其中的转发与服务配置。
+AgentControl 负责服务注册、发现和入口选择，NodeConnection 管理主控连接与重连，AgentRouting 维护探测和目的 Node 路径缓存。
 Agent 服务发现只保存目的 Node 位置，选路后的逻辑入口控制信令继续由唯一主控连接代转，不提供主控离线定位。
 Forwarder 拥有长期本地监听和业务容器，AgentSession 统一一次 TCP/TLS/UDP 接入与复制；UDP 按监听器与完整客户端源端点按需建立独立会话，建立期间只缓存首包并丢弃后续包；服务离线时只保留本地 forward。
 UDP Consumer 按双向业务空闲超时回收关联（默认 60 秒），所有监听器共用 UDP 建立并发上限（代码固定为 100 个）；受限的新客户端报文直接丢弃。
@@ -46,7 +50,7 @@ TCP/TLS 共用 Node 的 `tcp` 数据端口、容量及限速，接入授权经�
 TCP 共享发送队列按流标签交错插入，算法、接口与实现见 [近似公平队列调度算法](docs/RelayWeave设计.md#55-近似公平队列调度算法-fairqueue)。
 部署见 [打包与安装](docs/RelayWeave打包与安装.md)、[证书制作与部署](docs/证书制作与部署.md)
 和 [管理面板部署说明](dashboard/README.md)。
-SOCKS5 TCP/UDP 能力、关联所有权与容量配置见 [SOCKS5 代理](docs/SOCKS5代理设计.md)。
+独立 Proxy 的执行器与停机顺序见 [Proxy 进程与会话生命周期](docs/RelayWeave设计.md#24-proxy-进程与会话生命周期)。HTTP 转发、CONNECT 隧道、共享 DNS、SOCKS5 UDP 关联及配置见 [HTTP 与 SOCKS5 代理设计](docs/SOCKS5代理设计.md)。
 
 Node 根级 `network_ports` 宣告 1～4 组标签与地址，必须包含 `default`；不内置回环地址。
 NodeLink 和节点探测使用按字典序选出的共同非默认标签，Agent 使用根级 `network_label`（缺省 `default`）；

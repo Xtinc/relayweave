@@ -117,15 +117,12 @@ tcp::socket connect_to_server(asio::io_context &io, const std::string &host, std
     return socket;
 }
 
-TLSChannelConfig debug_config()
-{
-    TLSChannelConfig config;
-    config.handshake_timeout = 5s;
-    config.disconnect_timeout = 5s;
-    config.heartbeat_interval = 2s;
-    config.heartbeat_timeout = 8s;
-    return config;
-}
+constexpr TLSChannelConfig debug_config{
+    .handshake_timeout = 5s,
+    .disconnect_timeout = 5s,
+    .heartbeat_interval = 2s,
+    .heartbeat_timeout = 8s,
+};
 
 void require_data_file(const std::filesystem::path &path)
 {
@@ -204,11 +201,14 @@ int main(int argc, char *argv[])
                                  ? accept_client(io, arguments.port)
                                  : connect_to_server(io, arguments.host, arguments.port);
 
-        auto channel = std::make_shared<TLSChannel>(std::move(socket), ssl_context, arguments.role, debug_config());
+        auto channel = std::make_shared<TLSChannel>(std::move(socket), ssl_context, arguments.role, debug_config);
         auto start_future = asio::co_spawn(
             channel->executor(),
             channel->start(arguments.role == TLSChannelRole::C ? arguments.host : std::string{}), asio::use_future);
-        std::jthread io_thread([&io]() { io.run(); });
+        // Keep the executor available for quit even if the peer disconnects while stdin is idle.
+        std::jthread io_thread;
+        auto work = asio::make_work_guard(io);
+        io_thread = std::jthread([&io] { io.run(); });
         start_future.get();
 
         std::cout << "[TLS] " << (arguments.role == TLSChannelRole::S ? "Server" : "Client") << " connected.\n"
@@ -228,10 +228,9 @@ int main(int argc, char *argv[])
             }
         }
 
-        auto disconnect_future =
-            asio::co_spawn(channel->executor(), channel->async_disconnect(), asio::use_future);
-        disconnect_future.get();
-        channel.reset();
+        channel->disconnect();
+        work.reset();
+        io_thread.join();
 
         std::cout << "[DONE] TLSChannel event loop stopped.\n";
         return 0;

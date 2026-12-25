@@ -6,6 +6,15 @@
 #include <functional>
 #include <type_traits>
 
+/** @brief Allocate a nonzero request ID from the calling executor's own sequence. */
+inline std::uint64_t allocate_request_id(std::uint64_t &next)
+{
+    const auto id = next++;
+    if (next == 0)
+        next = 1;
+    return id;
+}
+
 /** @brief Identify a service by name and Agent-facing transport. */
 struct ServiceKey
 {

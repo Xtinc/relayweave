@@ -2,16 +2,15 @@
 #define RELAYWEAVE_NODE_CONNECTION_H
 
 #include "agent_common.h"
-#include "async_event.h"
 
 struct AgentConfig;
 class AgentControl;
 
 /**
- * @brief Own the Agent's sole primary control connection and its complete retry/drain lifecycle.
+ * @brief Own the Agent's sole primary control connection and its complete retry lifecycle.
  * @details RelayAgent owns this object directly. Mutable state and operations require control_io;
  * start() may also run before workers. The borrowed control, configuration and TLS context outlive
- * close(). Business sessions borrow the active TLSChannel through a weak pointer.
+ * the control worker. Business sessions borrow the active TLSChannel through a weak pointer.
  */
 class NodeConnection
 {
@@ -23,18 +22,18 @@ class NodeConnection
      * @param config Immutable Agent configuration, borrowed through shutdown.
      */
     NodeConnection(asio::any_io_executor executor, asio::ssl::context &ssl_context, const AgentConfig &config);
+    NodeConnection(const NodeConnection &) = delete;
+    NodeConnection &operator=(const NodeConnection &) = delete;
+    NodeConnection(NodeConnection &&) = delete;
+    NodeConnection &operator=(NodeConnection &&) = delete;
+
     /**
      * @brief Start the primary connection once, before workers or on control_io.
-     * @param control Receiver of connection events and replies, borrowed until close() completes.
+     * @param control Receiver of connection events and replies, borrowed until control_io drains.
      */
     void start(AgentControl &control);
     /** @brief Cancel DNS, connect, retry and the primary TLS channel on control_io. */
     void stop();
-    /**
-     * @brief Await task completion after stop() on control_io.
-     * @return Completes after connection I/O and the TLS channel have drained.
-     */
-    asio::awaitable<void> close();
     /** @brief Inspect identified connection readiness on control_io.
      * @return True only while running with a verified server.identified identity.
      */
@@ -52,23 +51,11 @@ class NodeConnection
     const std::string &address() const noexcept { return address_; }
     /** @brief Enqueue control output on control_io.
      * @param message Owned message to send.
-     * @pre ready() is true on the same executor; run() owns the active channel.
+     * @pre ready() is true on the same executor.
      */
     void send(CtrlMessage message) const;
 
   private:
-    /** @brief Own cancellable I/O from start() until the connection task drains. */
-    struct Operations
-    {
-        /** @brief Construct operations on the connection executor. */
-        explicit Operations(asio::any_io_executor executor);
-        /** @brief Cancel DNS, connect, and retry operations. */
-        void cancel();
-        asio::ip::tcp::resolver resolver;
-        asio::ip::tcp::socket socket;
-        asio::steady_timer retry;
-    };
-    /** @brief Run identified receive/retry cycles, report terminal failure, and notify drainage on control_io. */
     asio::awaitable<void> run(AgentControl &control);
     asio::any_io_executor executor_;
     asio::ssl::context &ssl_context_;
@@ -76,9 +63,10 @@ class NodeConnection
     std::string node_id_;
     std::string address_;
     std::string id_;
-    std::weak_ptr<TLSChannel> channel_;
-    std::optional<Operations> operations_;
-    AsyncEvent stopped_event_;
+    std::shared_ptr<TLSChannel> channel_;
+    asio::ip::tcp::resolver resolver_;
+    asio::ip::tcp::socket socket_;
+    asio::steady_timer retry_;
     bool running_ = true;
     bool connected_ = false;
 };

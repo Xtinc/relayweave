@@ -1,6 +1,7 @@
 #include "udp_channel.h"
 #include "message.h"
 
+#include <algorithm>
 #include <functional>
 #include <iostream>
 #include <limits>
@@ -86,6 +87,8 @@ void test_control_commands()
              CommandCase{CtrlCommand::ServerIdentified, "server.identified", CtrlCommand::Server, CtrlCommand::Server},
              CommandCase{CtrlCommand::ServerStatusQuery, "server.status.query", CtrlCommand::Server, CtrlCommand::Server},
              CommandCase{CtrlCommand::ServerTrafficReported, "server.traffic.reported", CtrlCommand::Server, CtrlCommand::Server},
+             CommandCase{CtrlCommand::ServiceRegister, "service.register", CtrlCommand::Service, CtrlCommand::Service},
+             CommandCase{CtrlCommand::ServiceResult, "service.result", CtrlCommand::Service, CtrlCommand::Service},
              CommandCase{CtrlCommand::ServiceListed, "service.listed", CtrlCommand::Service, CtrlCommand::Service}})
     {
         const auto message = unpack_message(WireMessage::pack(CtrlMessage{command}));
@@ -451,30 +454,77 @@ void test_udp_session_header()
             "UDP payload limit does not reserve room for the session header");
 }
 
-void test_mtu_and_fragments()
+void test_mtu_schedule()
 {
-    for (unsigned mtu = 576; mtu <= 1500; ++mtu)
+    using namespace std::chrono_literals;
+    const auto now = PathMTU::Clock::now();
+    PathMTU path;
+    auto tick = [&](bool ok) {
+        path.sent();
+        return path.next(ok, now);
+    };
+    require(tick(false).empty(), "A failed ordinary echo launched size probes");
+    const auto initial = tick(true);
+    require(initial.size() == 7 && std::ranges::count(initial, 1200) == 1 && std::ranges::count(initial, 576) == 1,
+            "The first reply did not launch the full cold batch");
+    require(tick(true).empty(), "A second RTT started a duplicate batch");
+    for (auto it = initial.rbegin(); it != initial.rend(); ++it)
     {
-        pmtu::Search search;
-        unsigned count = 0;
-        while (const auto size = search.next())
+        require(!path.measured(now), "An incomplete batch published a partial measurement");
+        const bool ready = path.record(*it, *it <= 1300, *it > 1300 ? 1300 : 0, now);
+        require(ready == !path.pending(), "A partial batch woke a connection early");
+    }
+    require(!path.pending() && path.measured(now) == 1300, "Reordered replies lost the largest confirmed size");
+    for (unsigned sent = 4; sent < 60; ++sent)
+        require(tick(true).empty(), "PMTU refresh was triggered before 60 ordinary echoes");
+
+    const auto refresh = tick(true);
+    require(refresh.size() == 1 && refresh.front() == 1500, "Missing single-size refresh on the 60th echo");
+    path.record(1500, false, 1372, now);
+    require(path.measured(now) == 1300, "An unconfirmed hint replaced the cached value");
+    const auto hinted = tick(true);
+    require(hinted.size() == 1 && hinted.front() == 1372, "A router hint did not advance on the next tick");
+    path.record(1372, true, 0, now);
+    require(path.measured(now) == 1372 && tick(true).empty(), "A confirmed router hint did not finish the refresh");
+    const auto later = now + 121s;
+    require(!path.measured(later), "An expired measurement remained usable");
+    const auto cold = path.next(true, later);
+    require(!cold.empty(), "Expired measurement did not start a new batch");
+    path.record(cold.back(), true, 0, later);
+    require(!path.measured(later), "An early reply revived an expired measurement");
+
+    PathMTU lost;
+    for (const auto size : lost.next(true, now))
+        lost.record(size, false, 0, now);
+    require(lost.cached(now) && !lost.measured(now) && lost.next(true, now + 4s).empty(),
+            "A failed size batch must suppress retries without reporting a measured MTU");
+    const auto recovered = lost.next(true, now + 5s);
+    require(recovered.size() == initial.size(), "A failed batch did not expire");
+    for (const auto size : recovered)
+        require(lost.record(size, true, 0, now + 5s) == (size == PathMTU::maximum),
+                "The maximum reply must wake waiters exactly once");
+
+    // Exercise the real batch and subsequent RTT ticks for every IPv4 boundary, including total loss.
+    for (unsigned mtu = PathMTU::minimum - 1; mtu <= PathMTU::maximum; ++mtu)
+    {
+        PathMTU silent;
+        for (unsigned round = 0;; ++round)
         {
-            require(++count <= 16, "PMTU search failed to converge");
-            search.record(size <= mtu);
+            silent.sent();
+            const auto sizes = silent.next(true, now);
+            if (sizes.empty())
+                break;
+            require(round < 16 && (round == 0 || sizes.size() == 1), "Invalid incremental MTU search");
+            for (auto size : sizes)
+                silent.record(size, size <= mtu, 0, now);
         }
-        require(search.confirmed() == mtu, "PMTU search lost a non-standard boundary");
+        require(!silent.pending() && silent.measured(now) == (mtu < PathMTU::minimum ? 0 : mtu),
+                "Silent loss produced an incorrect path MTU");
     }
-    pmtu::Search hint;
-    hint.record(false, 1300);
-    require(hint.next() == 1300 && !hint.confirmed(), "Router hint used without confirmation");
-    hint.record(true);
-    require(!hint.next() && hint.confirmed() == 1300, "Confirmed router hint lost");
-    pmtu::Search blocked;
-    while (blocked.next())
-    {
-        blocked.record(false);
-    }
-    require(!blocked.confirmed(), "Silent ICMP was reported as a measured MTU");
+}
+
+void test_udp_limits()
+{
     require(UdpLimits::budget(1300, false) == 1256 && UdpLimits::budget(1300, true) == 1224,
             "UDP headers were counted incorrectly");
     njson params = njson::object();
@@ -484,36 +534,6 @@ void test_mtu_and_fragments()
             "Peer limit or legacy negotiation failed");
     params["udp_forward_bytes"] = 0u;
     require_throws([&]() { UdpLimits::read(params); }, "Zero fragment budget accepted");
-
-    using namespace std::chrono_literals;
-    UdpChannel channel;
-    channel.configure(DatagramHeader::encode(7), DatagramHeader::maximum_user_payload);
-    const auto now = std::chrono::steady_clock::now();
-    BytesBuf output(4000);
-    const auto fragment = [](unsigned id, unsigned offset, unsigned length, unsigned total = 4000) {
-        const auto header = UdpChannel::encode(id, offset, total);
-        BytesBuf frame(header.begin(), header.end());
-        for (unsigned i = 0; i < length; ++i)
-        {
-            frame.push_back(static_cast<std::uint8_t>(offset + i));
-        }
-        return frame;
-    };
-    require(!channel.accept(fragment(1, 3672, 328), output, now), "Last fragment alone completed");
-    require(!channel.accept(fragment(1, 3672, 328), output, now), "Duplicate fragment completed");
-    require(!channel.accept(fragment(1, 0, 1224), output, now), "Partial fragment completed");
-    require(!channel.accept(fragment(1, 1200, 1224), output, now), "Overlapping fragment accepted");
-    require(!channel.accept(fragment(1, 1224, 1224), output, now), "Gap completed");
-    require(channel.accept(fragment(1, 2448, 1224), output, now) == 4000, "Out-of-order assembly failed");
-    for (unsigned i = 0; i < output.size(); ++i)
-    {
-        require(output[i] == static_cast<std::uint8_t>(i), "Reassembled data mismatch");
-    }
-    require(!channel.accept(fragment(1, 0, 1, 1), output, now), "Completed id repeated");
-    require(channel.accept(fragment(2, 0, 0, 0), output, now) == 0, "Empty datagram lost");
-    require(!channel.accept(fragment(3, 0, 1224, 2000), output, now), "Missing tail accepted");
-    require(!channel.accept(fragment(3, 1224, 776, 2000), output, now + 3s), "Expired fragment retained");
-    require(!channel.accept(fragment(4, 3999, 2), output, now + 3s), "Overflow accepted");
 }
 
 void test_protocol_selection()
@@ -547,7 +567,8 @@ int main()
         test_message_fragmentation();
         test_message_size_estimate();
         test_udp_session_header();
-        test_mtu_and_fragments();
+        test_mtu_schedule();
+        test_udp_limits();
         test_protocol_selection();
         std::cout << "[PASS] relay framing, UDP session header, and validation\n";
         return 0;

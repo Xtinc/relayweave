@@ -1,50 +1,11 @@
 #ifndef RELAYWEAVE_RELAY_AGENT_H
 #define RELAYWEAVE_RELAY_AGENT_H
 
+#include "agent_config.h"
 #include "agent_control.h"
 #include "agent_routing.h"
+#include "forwarder.h"
 #include "node_connection.h"
-
-struct AgentServiceConfig
-{
-    std::string name;
-    std::string target_host;
-    std::uint16_t target_port = 0;
-    RelayProtocol protocol = RelayProtocol::Tcp;
-};
-
-struct AgentForwardConfig
-{
-    std::string service;
-    std::string listen_address;
-    std::uint16_t listen_port = 0;
-    RelayProtocol protocol = RelayProtocol::Tcp;
-    std::vector<std::string> path;
-};
-
-struct AgentConfig
-{
-    std::string host;
-    std::string network_label = "default";
-    std::uint16_t port = 0;
-    std::filesystem::path ca_file;
-    std::filesystem::path certificate_chain;
-    std::filesystem::path private_key;
-    std::optional<std::string> server_name;
-    std::chrono::steady_clock::duration connect_timeout = std::chrono::seconds(5);
-    std::chrono::steady_clock::duration reconnect_initial_delay = std::chrono::milliseconds(500);
-    std::chrono::steady_clock::duration reconnect_max_delay = std::chrono::seconds(10);
-    std::chrono::steady_clock::duration relay_open_timeout = std::chrono::seconds(10);
-    std::chrono::steady_clock::duration udp_idle_timeout = std::chrono::seconds(60);
-    std::vector<AgentServiceConfig> services;
-    std::vector<AgentForwardConfig> forwards;
-    TLSChannelConfig channel;
-    std::size_t routing_max_nodes = 4;
-};
-
-AgentConfig load_agent_config(const std::filesystem::path &path);
-
-class Forwarder;
 
 /**
  * @brief Own Agent modules and coordinate startup, executor crossing, and shutdown.
@@ -66,18 +27,22 @@ class RelayAgent
      */
     RelayAgent(asio::io_context &control_io, asio::io_context &transfer_io, asio::ssl::context &ssl_context,
                AgentConfig config);
-    ~RelayAgent();
+    RelayAgent(const RelayAgent &) = delete;
+    RelayAgent &operator=(const RelayAgent &) = delete;
+    RelayAgent(RelayAgent &&) = delete;
+    RelayAgent &operator=(RelayAgent &&) = delete;
+
     /**
      * @brief Start local listeners and control tasks once, before workers run.
      * @throws std::exception On setup failure; keep executors running and call stop().
      */
     void start();
     /**
-     * @brief Synchronously cancel and drain control tasks, then business tasks.
+     * @brief Stop admission and reconnects, cancel sessions and routing probes.
      * @pre Called sequentially by the owner outside Agent executors, without overlapping start();
-     * workers run until draining completes.
-     * @details Completed repeated calls return immediately; incomplete drains may be retried.
-     * @throws std::exception If draining fails; state remains Stopping.
+     * after a start attempt both executors must remain running throughout stop().
+     * @details Release transfer work and join its worker before releasing control work.
+     * Keep the Agent alive until both workers have exited, including on partial startup.
      */
     void stop();
     /**
@@ -91,25 +56,20 @@ class RelayAgent
      */
     asio::awaitable<RelaySelection> select_relay(ServiceKey service, std::string destination,
                                                  std::chrono::steady_clock::time_point deadline,
-                                                 std::vector<std::string> path = {});
+                                                 std::vector<std::string> path);
 
   private:
     enum class State
     {
         Created,
         Running,
-        Stopping,
         Stopped,
     };
-    /** @brief Cancel and drain owned modules on control_io. */
-    asio::awaitable<void> stop_on_control_executor();
-
     asio::io_context::executor_type control_executor_;
-    asio::io_context::executor_type transfer_executor_;
-    AgentConfig config_;
+    const AgentConfig config_;
     AgentRouting routing_;
     NodeConnection connection_;
-    std::unique_ptr<Forwarder> forwarder_;
+    Forwarder forwarder_;
     AgentControl control_;
     State state_ = State::Created;
 };

@@ -109,7 +109,8 @@ void local_accessor_lifetime()
 void close_during_binding()
 {
     asio::io_context io;
-    FlowProtocol protocol(io.get_executor(), io.get_executor(), "node", "127.0.0.1", 0, "127.0.0.1", 0);
+    NodeJournal journal(io.get_executor());
+    FlowProtocol protocol(io.get_executor(), io.get_executor(), "node", "127.0.0.1", 0, "127.0.0.1", 0, journal);
     const TrafficLimitConfig limits;
     auto traffic = std::make_shared<ServiceTraffic>();
     PendingRemotePair pair(io.get_executor());
@@ -143,17 +144,12 @@ void datagram_install_rollback(bool remote)
     for (std::ptrdiff_t failure = 0; failure < 64; ++failure)
     {
         asio::io_context io;
-        auto ids = std::make_shared<RelayIdAllocator>();
-        DatagramMgr manager(io.get_executor(), ids, {asio::ip::address_v4::loopback(), 0}, 1, {});
+        RelayIdAllocator ids;
+        const DatagramNodeConfig config{"127.0.0.1", 0, 1};
+        DatagramMgr manager(io.get_executor(), ids, config);
         const auto install = [&] {
             return remote ? manager.install_remote_pair(RelayAttach::Consumer).uuid
                           : manager.install_local_pair().consumer.uuid;
-        };
-        const auto close = [&](std::uint64_t uuid) {
-            if (remote)
-                manager.close_remote_pair(uuid);
-            else
-                manager.close_local_pair(uuid);
         };
         std::uint64_t uuid = 0;
         bool failed = false;
@@ -169,12 +165,13 @@ void datagram_install_rollback(bool remote)
         allocations_before_failure = -1;
         if (!failed)
         {
-            close(uuid);
+            manager.close_pair(uuid);
+            manager.close_pair(uuid); // Repeated cleanup must leave all indices empty.
         }
         require(test_access::DatagramMgr_local_pairs_(manager).empty() &&
                     test_access::DatagramMgr_remote_pairs_(manager).empty() &&
                     test_access::DatagramMgr_bindings_(manager).empty() &&
-                    test_access::RelayIdAllocator_active_ids_(*ids).empty(),
+                    test_access::RelayIdAllocator_active_ids_(ids).empty(),
                 "Datagram installation retained a pair, binding or UUID after allocation failure");
         if (!failed)
         {
@@ -182,7 +179,7 @@ void datagram_install_rollback(bool remote)
             return;
         }
         // Failed installation must leave the only capacity slot usable.
-        close(install());
+        manager.close_pair(install());
     }
     throw std::runtime_error("Datagram allocation failure coverage never reached successful installation");
 }

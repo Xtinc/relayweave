@@ -1,27 +1,71 @@
-# SOCKS5 代理
+# HTTP 与 SOCKS5 代理设计
 
-`relayweave-proxy` 的 SOCKS5 入口支持无认证协商、TCP CONNECT 和 UDP ASSOCIATE。
+`relayweave-proxy` 提供两个可独立启用的 TCP 入口。HTTP 入口支持普通 HTTP 请求和 CONNECT 隧道，SOCKS5 入口支持无认证协商、TCP CONNECT 和 UDP ASSOCIATE。
 TCP 和 UDP 的目标地址均可为 IPv4、IPv6 或域名；域名在代理出口解析。
-BIND、用户名密码及 GSSAPI 认证尚未实现，不将当前实现称为完整的 SOCKS5 标准实现。
+两个入口均不验证客户端身份。SOCKS5 未实现 BIND、用户名密码和 GSSAPI 认证。
 协议依据为 [RFC 1928](https://www.rfc-editor.org/rfc/rfc1928.txt)。
+
+## 代理入口与 TCP 建连
+
+示例配置仅绑定回环地址，适合同机应用或 Producer Agent 访问。通过 Agent 的 `tls` 服务发布时，Agent 之间的加密在 Producer 终止，Proxy 接收普通 TCP 字节。HTTP CONNECT 成功后，客户端和目标可以在隧道内自行协商 TLS。
+
+配置文件可以省略 `http` 或 `socks5`，至少保留一个监听器。地址必须是数字 IP，端口范围为 1 到 65535。
+两个入口可在不同的具体 IP 上使用同一端口。同端口且地址相同，或其中一方为通配地址时，配置校验失败。
+全部绑定成功后才开始接收连接。任一绑定失败会释放之前的监听器。
+
+HTTP 和 SOCKS5 共用一个执行器和连接配额。每个入口接收失败后等待 100 ms 重试，停机时立即取消等待。
+接收失败和超额拒连分别按入口限频，每秒各记录至多一次。客户端及上游 TCP 连接都尝试开启 `TCP_NODELAY`。
+
+- 协商阶段使用一个 `handshake_timeout_ms` 期限。SOCKS5 方法选择、命令及分段读取共用这一期限。
+  HTTP 请求头还受 `http.max_header_bytes` 限制。HTTP 读头超时后可用独立的 1 秒预算回复 408。
+- 数字 IP 直接建连。域名解析和后续 TCP 尝试共享 `connect_timeout_ms`，超时返回 HTTP 504 或 SOCKS5 0x04。
+  双栈结果按系统解析顺序选择首选地址族，另一族最多等待 200 ms 或剩余预算的一半，首选族失败会提前唤醒。
+  每族内部串行尝试，最多并发两个套接字，成功后关闭另一端并等待其退出。
+- 成功建连后，协议回复、CONNECT 预读数据或普通 HTTP 上游请求头写入使用新的 `handshake_timeout_ms` 期限。
+  HTTP CONNECT 和 SOCKS5 CONNECT 在进入双向 TCP 转发前释放协商缓冲。
+
+## DNS 查询与缓存
+
+代理进程使用两个 Asio 后台解析线程。HTTP、SOCKS5 TCP 和 UDP 对相同域名合并在途查询，
+每个等待者独立超时或取消。服务端 LRU 最多保存 512 条成功记录，期限取 30 秒与
+`udp_target_timeout_ms` 的较小值。另存最多 128 条域名不存在的记录，期限 2 秒。临时错误和超时不缓存。
+共享结果只包含地址，各会话单独使用目标端口。最后一个等待者退出后，迟到的解析结果会被丢弃。
+两个解析线程都繁忙时新查询仍会排队，进程退出也可能需要等待系统解析调用返回。
+
+## HTTP 请求与响应
+
+`http_proxy::negotiate` 接受 HTTP/1.0 和 HTTP/1.1 请求。CONNECT 要求显式端口，IPv6 字面量使用方括号。代理写出 `200 Connection Established` 后，先将读头时多读的字节发给上游，再交给 `relay_tcp` 双向转发。
+
+普通 HTTP 每条连接只转发一次请求。绝对 URI 必须使用 `http://`，省略端口时使用 80。路径形式和 `*` 使用 Host 选择上游。代理将绝对 URI 改为路径和查询串，重建 Host 与 Content-Length，移除 Proxy-Authorization、Proxy-Connection 和 Connection 指定的逐跳字段，再发送 `Connection: close`。
+
+请求头冲突、同时声明 Content-Length 和 Transfer-Encoding、最终传输编码不为 chunked 等情况返回 400。读头超过容量返回 431，读头超时返回 408。上游建连超时返回 504，其他建连失败返回 502。错误响应最多等待 1 秒。请求体损坏且尚未开始向客户端发送响应时可以回复 400。
+
+没有请求体时，发完头部即向上游半关闭写方向，单协程读取响应，每次读写取得进展后重新计算 1 分钟空闲期限。
+有请求体时按 Content-Length 或最终为 chunked 的传输编码流式转发，支持 `100 Continue` 和提前响应。
+分块长度行和尾部字段受请求头容量限制，已校验的连续字节在需要更多输入或消息结束时合并写出，不转发第二条请求。
+
+源站拒绝上传时，代理继续转发已经收到的响应。响应结束后先向客户端发送 FIN，再停止未完成的上传，
+按 8 KiB 缓冲读取并丢弃剩余数据，累计达到 1 MiB 或等待达到 100 ms 时停止。源站复位仍按异常记录，无法恢复被源站复位丢弃的未送达字节。
 
 ## UDP 关联与所有权
 
 客户端在 SOCKS5 TCP 连接上完成协商并发送 UDP ASSOCIATE。
-请求中的地址和端口描述客户端的 UDP 来源，不是业务目标；不知道来源时可以填写全零。
-代理回复一个独立 UDP 接收地址和动态端口，客户端随后向该端点发送 SOCKS5 UDP 报文。
+请求中的地址和端口描述客户端的 UDP 来源，未知时可填写全零。非零 IP 必须匹配 TCP 对端，域名解析结果必须包含该对端。来源不匹配或来源域名解析失败时返回 `0x02`。
+代理在 TCP 控制连接的本地地址上绑定独立 UDP 动态端口，并将绑定结果回复给客户端。客户端随后向该端点发送 SOCKS5 UDP 报文。
 
 `ProxyServer` 通过 `unique_ptr` 独占活动 `ProxySession`；UDP Session 按值持有唯一 `Socks5UdpAssociation`。
 关联借用所属 Session 的 TCP socket，直接持有客户端接收 socket、IPv4/IPv6 出口 socket、
-UDP resolver 和两个有界 LRU 缓存。所有状态都在 Proxy 的单线程执行器访问，不增加锁或 strand。
-IPv6 出口不可用时仍提供 IPv4 UDP 转发。
+独立的解析等待定时器和两个有界 LRU 缓存。关联状态只在 Proxy 的单线程执行器访问。
+优先创建 IPv4 出口，首次需要 IPv6 时创建仅收发 IPv6 的出口。IPv4 出口不可用时直接尝试 IPv6。
+IPv4 映射地址会先转回 IPv4，客户端来源校验和出口选择使用相同的地址表示。
 
-`run()` 使用独立的 TCP 生命周期、客户端收包、IPv4/IPv6 目标收包协程链。
+`run()` 使用独立的 TCP 生命周期、客户端收包、域名解析、IPv4/IPv6 目标收包协程链。
 任何链结束后取消并等待其他链完成，Session 才能被移除；TCP EOF 和 Proxy stop 都关闭 UDP socket
 并取消解析任务。TCP 半关闭写方向同样结束关联。UDP 空闲不会单独解除仍存活的 TCP 关联。
 
 会话根任务及完成处理器借用会话地址，取消只请求结束，不立即删除容器项或释放容量；所有并行收发
-汇合后，完成处理器才记录结果并移除会话。启动失败回滚容器登记，不额外引入共享会话所有权。
+汇合后，完成处理器才记录结果并移除会话。移除时用末项填补空位并更新其索引，其他会话的对象地址保持稳定。
+启动失败回滚容器登记，不额外引入共享会话所有权。
 跨模块所有权和排空约束见 [设计文档附录 C](RelayWeave设计.md#附录-c-会话工程约束与所有权审计-engineering-invariants)。
 
 ## UDP 报文与隔离
@@ -33,7 +77,7 @@ RSV(2) | FRAG(1) | ATYP(1) | 地址(可变) | 端口(2) | 载荷
 ```
 
 - 只接受 `RSV=0`、`FRAG=0`。不实现可选的 SOCKS5 应用层分片重组，非零 FRAG 丢弃。
-- 支持 IPv4、IPv6、非空 ASCII 域名，拒绝截断头、非法地址类型及业务目标端口零。
+- 支持 IPv4、IPv6 和 1～255 字节的可见 ASCII 域名。拒绝截断头、非法地址类型及业务目标端口零。出口跳过未指定地址和多播地址。
 - UDP 来源 IP 必须等于 TCP 对端。请求给出非零来源端口时必须匹配；未知端口在第一个头部有效的
   客户端报文上固定，同一关联不接受其他来源端口抢占。
 - 客户端与目标使用不同 socket 收包。出口只向本关联近期请求过的目标发送回复，防止未请求的来源注入。
@@ -45,15 +89,27 @@ RSV(2) | FRAG(1) | ATYP(1) | 地址(可变) | 端口(2) | 载荷
 
 ## 容量与配置
 
-兼容原有配置。`proxy` 下新增两个可选字段：
+IP 目标和域名缓存命中可直接发送。每个关联用一个独立协程处理解析未命中的报文。
+同一域名的不同目标端口共享一次查询和缓存结果，回复授权仍按 IP 和端口分别检查。
+UDP 目标在 IPv4 出口可用时优先采用首个 IPv4 地址，否则选取首个 IPv6 地址。每次只向一个地址发送，不执行 TCP 的双栈并发尝试。
+等待队列最多容纳 32 个报文、合计 128 KiB 载荷。超过上限时丢弃新入队报文，
+等待时间计入解析期限。域名之间可能因缓存和解析耗时发生乱序。
 
-| 字段 | 默认值 | 作用 |
-|---|---|---|
-| `udp_max_targets` | `256` | 每个关联的域名解析缓存和目标授权缓存各自的容量，范围 1..4096 |
-| `udp_target_timeout_ms` | `60000` | 两个缓存的 TTL；只在报文事件中检查和淘汰，不启动周期定时器 |
+配置文件必须有 `proxy` 对象，可用 `{}` 采用默认值。启用的入口必须填写 `address` 和 `port`。未知字段会导致配置加载失败。完整示例见 [proxy.example.json](../proxy/proxy.example.json)。
+
+| 可选字段 | 默认值 | 范围与用途 |
+|---|---:|---|
+| `log.debug_enable` | `false` | 布尔值，控制调试日志 |
+| `proxy.max_connections` | 512 | 1～1000，两个入口共享的活动会话名额 |
+| `proxy.handshake_timeout_ms` | 10000 | 1～3600000 毫秒，协商与建连后的回复分别计时 |
+| `proxy.connect_timeout_ms` | 10000 | 1～3600000 毫秒，TCP 解析和建连的总预算，也用于 UDP 域名查询 |
+| `proxy.udp_max_targets` | 256 | 1～4096，每个关联的域名缓存与目标授权缓存各自的容量 |
+| `proxy.udp_target_timeout_ms` | 60000 | 1～3600000 毫秒，两个关联缓存的 TTL，也限制共享正缓存的期限 |
+| `http.max_header_bytes` | 32768 | 1024～1048576 字节，限制请求头、分块长度行和尾部字段 |
 
 目标授权在客户端发送时刷新 TTL，收到回复不会延长授权。解析缓存命中只更新 LRU 顺序，
-不延长 DNS 缓存 TTL；该 TTL 为本地缓存策略，不读取 DNS 响应中的 TTL。
+不延长 DNS 缓存 TTL。关联缓存按共享解析结果的原始完成时间计时，独立于进程正缓存的 30 秒上限。
+两种 TTL 都是本地策略，不读取 DNS 响应中的 TTL，过期项在访问时清理。
 超过容量时淘汰最近最少使用条目。每个 UDP 关联占用一个 `max_connections` 名额，
 与 HTTP、TCP CONNECT 共用容量限制。解析超时沿用 `connect_timeout_ms`。
 
@@ -61,24 +117,39 @@ RSV(2) | FRAG(1) | ATYP(1) | 地址(可变) | 端口(2) | 载荷
 的首包缓存、固定 100 个建立并发和 60 秒 idle 属于另一条接入路径，不套用于 SOCKS5 UDP ASSOCIATE；
 本关联始终受 TCP 控制连接寿命及 Proxy 容量约束。
 
-UDP 收发协程仍在循环外复用约 64 KiB 缓冲，存在每个活动任务的常驻内存成本，不是逐包分配。
+Linux 等待套接字可读后才借用约 64 KiB 缓冲。每个并发发送独占缓冲直到发送完成，
+代理线程最多保留 16 个空闲缓冲。非阻塞发送遇到队列满时转为异步等待。其他平台使用独立的异步接收缓冲。
+回复头使用固定 22 字节数组，按地址类型只发送其中的 10 或 22 字节。
 容量估算须同时计入会话、缓存、收发任务和 socket 缓冲，不能只按 `udp_max_targets` 推算总内存。
 
 ## 使用方式
 
-启动 `relayweave-proxy proxy.json` 后，客户端连接配置中的 SOCKS5 TCP 入口，选择无认证方法并发送
+从仓库根目录使用示例配置启动代理。
+
+```console
+./build/proxy/relayweave-proxy proxy/proxy.example.json
+```
+
+HTTP 客户端使用 `http://127.0.0.1:11081`。SOCKS5 客户端使用 `127.0.0.1:11080`，需要代理端解析目标时应传入域名。两个端口均来自示例配置。
+
+使用 UDP 时，客户端连接 SOCKS5 TCP 入口，选择无认证方法并发送
 UDP ASSOCIATE。客户端读取成功回复中的 BND.ADDR/BND.PORT，再直接向该 UDP 端点发送带目标地址的报文。
 客户端须保持 TCP 控制连接打开；服务端返回的 UDP 地址和端口须能从客户端访问。
 
 回复中的动态端口由每个关联独立绑定，结束关联后释放。数据收发遵循标准 SOCKS5 UDP 格式，
-不提供 UDP-over-TCP 等私有扩展。
+不提供 UDP-over-TCP 等私有扩展。只通过 Agent 发布 SOCKS5 的 TCP 监听端口时，远端客户端无法借该流式隧道访问动态 UDP 端口。代理看到的 TCP 对端也会是 Producer 的连接地址。
 
 ## 验证
 
+启用 `BUILD_TESTING` 并完成构建后，执行 `ctest --test-dir build -L proxy --output-on-failure`。
+
 `socks5_udp` 测试通过真实 TCP/UDP socket 验证 IPv4/IPv6 入口、跨地址族转发、域名、空载荷和最大报文，
 以及非法头、分片丢弃、来源端口固定、多关联隔离、回复来源检查、缓存容量/过期、TCP 关闭和 Proxy stop。
-`proxy` 保留 HTTP、CONNECT、SOCKS5 TCP、超时和停止回归；原先拒绝 UDP ASSOCIATE 的断言改为拒绝 BIND。
+`proxy` 覆盖 HTTP 请求体边界、分块与尾部字段、大上传期间的 413 与复位、CONNECT、
+SOCKS5 分段握手、单入口配置、监听冲突及停机。
+Linux 静态构建在 `proxy_dns` 中替换 `getaddrinfo`，检查慢查询隔离、独立超时、跨协议合并、
+负缓存、IPv6 连接阻塞时的 IPv4 回退及关联关闭后的结果丢弃。
+`socks5_udp` 通过链接时替换 `socket` 模拟 IPv4 UDP 不可用。代理程序使用系统实现。
+`proxy_relay_integration` 验证 HTTP 和 SOCKS5 TCP 经 RelayWeave TLS 隧道转发。
 
-所有权调整后的历史集成回归还覆盖 Proxy 停机、并行任务退出及容量释放；范围与日期见
-[设计文档的实施验证记录](RelayWeave设计.md#e1-分阶段验收与关键覆盖)。这些是既有测试和历史结果说明，
-本次文档归并未重新运行网络测试。软件包与服务管理见 [RelayWeave 打包与安装](RelayWeave打包与安装.md)。
+软件包与服务管理见 [RelayWeave 打包与安装](RelayWeave打包与安装.md)。

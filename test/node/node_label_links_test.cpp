@@ -1,5 +1,7 @@
 #include "node_address_fixture.h"
 #include "node_fixture.h"
+#include "random_id.h"
+#include <deque>
 #include <future>
 #include <iostream>
 
@@ -33,8 +35,9 @@ struct Cluster
     asio::executor_work_guard<asio::io_context::executor_type> udp_work{datagram.get_executor()};
     asio::executor_work_guard<asio::io_context::executor_type> data_work{data.get_executor()};
     asio::ssl::context ssl{asio::ssl::context::tls_server};
-    std::vector<std::shared_ptr<RelayNode>> nodes;
-    std::vector<std::thread> workers;
+    std::deque<RelayNode> nodes;
+    std::thread control_worker;
+    std::vector<std::thread> data_workers;
 
     Cluster()
     {
@@ -63,31 +66,31 @@ struct Cluster
                  {i < 2 ? "vpc-a" : "vpc-b", i < 2 ? address : "127.0.1.3"},
                  {i < 2 ? "vpc-z" : "other", "127.0.1.99"}});
             config.channel.disconnect_timeout = 100ms;
-            auto node = std::make_shared<RelayNode>(control, transfer, datagram, data, ssl, config);
-            node->start();
-            nodes.push_back(std::move(node));
+            auto &node = nodes.emplace_back(control, transfer, datagram, data, ssl, config);
+            node.start();
         }
-        workers.emplace_back([this] { control.run(); });
-        workers.emplace_back([this] { transfer.run(); });
-        workers.emplace_back([this] { datagram.run(); });
-        workers.emplace_back([this] { data.run(); });
+        control_worker = std::thread([this] { control.run(); });
+        data_workers.emplace_back([this] { transfer.run(); });
+        data_workers.emplace_back([this] { datagram.run(); });
+        data_workers.emplace_back([this] { data.run(); });
     }
 
     ~Cluster()
     {
         for (auto &node : nodes)
-            node->stop();
-        control_work.reset();
+            node.stop();
         tcp_work.reset();
         udp_work.reset();
         data_work.reset();
-        for (auto &worker : workers)
+        for (auto &worker : data_workers)
             worker.join();
+        control_work.reset();
+        control_worker.join();
     }
 
     Topology &topology(std::size_t index)
     {
-        return *test_access::RelayNode_topology_(*nodes[index]);
+        return test_access::RelayNode_topology_(nodes[index]);
     }
 
     auto shared(const std::string &right, RelayProtocol transport)

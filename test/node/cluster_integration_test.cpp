@@ -1,3 +1,5 @@
+#include "service_registration.h"
+#include "tls_test_config.h"
 #include "node_address_fixture.h"
 #include "test_data.h"
 #include "cluster_mgr.h"
@@ -5,6 +7,7 @@
 #include <deque>
 #include <future>
 #include <iostream>
+#include <optional>
 #include <set>
 #include <thread>
 
@@ -14,6 +17,7 @@ using tcp = asio::ip::tcp;
 TEST_MEMBER(RelayNode, registry_)
 TEST_MEMBER(RelayNode, topology_)
 TEST_MEMBER(ClusterMgr, retry_timer_)
+TEST_MEMBER(ClusterMgr, room_)
 
 namespace
 {
@@ -74,19 +78,23 @@ asio::awaitable<std::shared_ptr<TLSChannel>> connect(asio::ssl::context &context
 {
     tcp::socket socket(co_await asio::this_coro::executor);
     co_await socket.async_connect({asio::ip::address_v4::loopback(), port}, asio::use_awaitable);
-    TLSChannelConfig config;
-    config.disconnect_timeout = 100ms;
+    static constexpr TLSChannelConfig config{.disconnect_timeout = 100ms};
     auto channel = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::C, config);
     co_await channel->start(std::move(host));
     co_return channel;
 }
 
-asio::awaitable<void> verify(asio::io_context &io, asio::ssl::context &context, asio::ssl::context &client_context,
+// The cluster loops borrow their nodes and TLS contexts until control.run() returns.
+struct ClusterFixture
+{
+    asio::io_context control{1}, tcp_io{1}, udp_io{1}, data{1};
+    std::deque<RelayNode> nodes;
+};
+
+asio::awaitable<void> verify(ClusterFixture &fixture, asio::ssl::context &context, asio::ssl::context &client_context,
                              asio::ssl::context &anonymous_context)
 {
-    asio::io_context tcp_io(1);
-    asio::io_context udp_io(1);
-    TestClusterDataIO cluster_data;
+    auto &io = fixture.control;
     tcp::acceptor reservation(io, {asio::ip::address_v4::loopback(), 0});
     const auto port = reservation.local_endpoint().port();
     reservation.close();
@@ -100,45 +108,37 @@ asio::awaitable<void> verify(asio::io_context &io, asio::ssl::context &context, 
 
     Inbox a_inbox;
     Inbox b_inbox;
-    std::vector<std::shared_ptr<RelayNode>> owners;
-    std::vector<std::shared_ptr<ClusterMgr>> nodes;
-    auto make_owner = [&](const ClusterConfig &cluster) {
+    auto make_owner = [&](ClusterConfig::Role role, std::string id, std::uint16_t control_port,
+                          std::size_t limit) -> RelayNode & {
         auto settings = make_test_node_config();
-        settings.control.address = settings.tcp.address = settings.datagram.address =
-            "127.0.0.1";
-        settings.cluster = cluster;
-        settings.cluster.network_ports = test_node_address("127.0.0.1");
+        settings.control.address = settings.tcp.address = settings.datagram.address = "127.0.0.1";
+        settings.control.max_connections = limit;
+        settings.cluster.role = role;
+        settings.cluster.node_id = std::move(id);
+        settings.cluster.control_port = control_port;
         settings.channel = channel;
-        auto owner = std::make_shared<RelayNode>(io, tcp_io, udp_io, cluster_data.io, context, std::move(settings));
-        owners.push_back(owner);
-        return owner;
+        return fixture.nodes.emplace_back(io, fixture.tcp_io, fixture.udp_io, fixture.data, context, std::move(settings));
     };
-    auto make = [&](ClusterConfig::Role role, std::string node_id, std::shared_ptr<RelayNode> &owner) {
-        ClusterConfig config{role, std::move(node_id), "127.0.0.1", port};
-        config.network_ports = test_node_address("127.0.0.1");
-        owner = make_owner(config);
-        auto node = std::make_shared<ClusterMgr>(
-            *owner, io.get_executor(), context, std::move(config), channel, 16);
-        require(node->broadcast(CtrlMessage{"before.start"}) == ClusterMgr::SendResult::Stopped, "Stopped cluster accepted a send");
-        node->start();
-        nodes.push_back(node);
-        return node;
-    };
-
-    std::shared_ptr<RelayNode> master_owner;
-    auto master = make(ClusterConfig::Role::Master, "master", master_owner);
+    ScopeGuard stop([&] {
+        for (auto &node : fixture.nodes)
+            test_node::cluster(node).stop();
+    });
+    auto &master_owner = make_owner(ClusterConfig::Role::Master, "master", port, 16);
+    auto &master = test_node::cluster(master_owner);
+    require(test_access::ClusterMgr_room_(master).has_value(), "Master did not construct its room");
+    require(master.broadcast(CtrlMessage{"before.start"}) == ClusterMgr::SendResult::Stopped,
+            "Stopped cluster accepted a send");
+    master.start();
     std::shared_ptr<TLSChannel> a;
     std::shared_ptr<TLSChannel> b;
     std::exception_ptr failure;
     try
     {
-        a = co_await connect(context, port);
-        b = co_await connect(context, port);
-        const auto &master_topology = *test_access::RelayNode_topology_(*master_owner);
+        auto legacy = co_await connect(context, port);
+        const auto &master_topology = test_access::RelayNode_topology_(master_owner);
         require(master_topology.epoch() != 0 && master_topology.members().size() == 1 &&
                     master_topology.members().contains("master"),
                 "Single-node master did not apply its own membership");
-        auto legacy = co_await connect(context, port);
         legacy->send(CtrlMessage{CtrlCommand::ClusterJoin,
                                  njson{{"node_id", "legacy"}, {"address", "127.0.0.1"}}});
         bool legacy_rejected = false;
@@ -153,8 +153,11 @@ asio::awaitable<void> verify(asio::io_context &io, asio::ssl::context &context, 
         }
         require(legacy_rejected && !master_topology.members().contains("legacy"),
                 "Legacy peer without label metadata joined the cluster");
-        co_await legacy->async_disconnect();
+        legacy->disconnect();
+        // Each peer's join deadline starts at handshake completion.
+        a = co_await connect(context, port);
         a->send(CtrlMessage{"cluster.join", test_node_member("a")});
+        b = co_await connect(context, port);
         b->send(CtrlMessage{"cluster.join", test_node_member("b")});
         co_await receive_until(a, a_inbox, [&] { return a_inbox.count("cluster.joined") == 1; });
         co_await receive_until(b, b_inbox, [&] { return b_inbox.count("cluster.joined") == 1; });
@@ -173,7 +176,7 @@ asio::awaitable<void> verify(asio::io_context &io, asio::ssl::context &context, 
         require(!b_inbox.messages.back().second.params->contains("target"),
                 "Cluster target leaked into a broadcast delivery");
 
-        a->send(CtrlMessage{"direct", njson{{"target", "b"}, {"request_id", 2}}});
+        a->send(CtrlMessage{"direct", njson{{"target", "b"}, {"request_id", 2}, {"source", "master"}}});
         co_await receive_until(b, b_inbox, [&] { return b_inbox.count("direct") == 1; });
         require(b_inbox.messages.back().first == "a" &&
                     b_inbox.messages.back().second.params->at("request_id") == 2 &&
@@ -182,7 +185,7 @@ asio::awaitable<void> verify(asio::io_context &io, asio::ssl::context &context, 
         a->send(CtrlMessage{"direct.self", njson{{"target", "a"}}});
         co_await receive_until(a, a_inbox, [&] { return a_inbox.count("direct.self") == 1; });
         require(a_inbox.messages.back().first == "a", "Self-unicast lost its authenticated source");
-        master->broadcast(CtrlMessage{"direct.barrier"});
+        master.broadcast(CtrlMessage{"direct.barrier"});
         co_await receive_until(a, a_inbox, [&] { return a_inbox.count("direct.barrier") == 1; });
         co_await receive_until(b, b_inbox, [&] { return b_inbox.count("direct.barrier") == 1; });
         require(a_inbox.count("direct") == 0 && b_inbox.count("direct") == 1 &&
@@ -202,24 +205,27 @@ asio::awaitable<void> verify(asio::io_context &io, asio::ssl::context &context, 
                 {"agent_session_id", 1U}, {"service", "missing-service"}, {"protocol", "tcp"}}));
             co_await receive_until(b, b_inbox, [&] { return b_inbox.count(name) == 1; });
             const auto barriers = a_inbox.count("origin.barrier");
-            master->send("a", CtrlMessage{"origin.barrier"});
+            master.send("a", CtrlMessage{"origin.barrier"});
             co_await receive_until(a, a_inbox, [&] { return a_inbox.count("origin.barrier") > barriers; });
             std::cout << "[MESSAGES] command=" << name << " source_deliveries=" << a_inbox.count(name)
                       << " other_peer_deliveries=" << b_inbox.count(name) << '\n';
             require(a_inbox.count(name) == 0, "Broadcast was echoed back to its source");
             require(b_inbox.messages.back().first == "a", "Filtered broadcast lost its authenticated source");
         }
-        require(master->broadcast(CtrlMessage{"master.notice"}) == ClusterMgr::SendResult::Submitted, "Master rejected a broadcast submission");
+        require(master.broadcast(CtrlMessage{"master.notice"}) == ClusterMgr::SendResult::Submitted, "Master rejected a broadcast submission");
         co_await receive_until(a, a_inbox, [&] { return a_inbox.count("master.notice") == 1; });
         co_await receive_until(b, b_inbox, [&] { return b_inbox.count("master.notice") == 1; });
         require(b_inbox.count("reported") == 0, "Response broadcast was echoed back to its source");
-        require(master->send({}, CtrlMessage{"invalid.target"}) == ClusterMgr::SendResult::InvalidMessage, "Empty target was accepted");
-        require(master->broadcast(CtrlMessage{"invalid.params", njson::array()}) == ClusterMgr::SendResult::InvalidMessage, "Invalid parameters were accepted");
-        require(master->broadcast(CtrlMessage{"cluster.invalid"}) == ClusterMgr::SendResult::InvalidMessage, "Reserved command was accepted");
-        require(master->broadcast(CtrlMessage{std::string(CtrlMessage::max_command_length + 1, 'x')}) == ClusterMgr::SendResult::InvalidMessage,
+        require(master.send({}, CtrlMessage{"invalid.target"}) == ClusterMgr::SendResult::InvalidMessage, "Empty target was accepted");
+        require(master.broadcast(CtrlMessage{"invalid.params", njson::array()}) == ClusterMgr::SendResult::InvalidMessage, "Invalid parameters were accepted");
+        require(master.broadcast(CtrlMessage{"cluster.invalid"}) == ClusterMgr::SendResult::InvalidMessage, "Reserved command was accepted");
+        require(master.broadcast(CtrlMessage{std::string(CtrlMessage::max_command_length + 1, 'x')}) == ClusterMgr::SendResult::InvalidMessage,
                 "Encoding failure was reported as a successful submission");
-        require(master->broadcast(CtrlMessage{"after.invalid"}) == ClusterMgr::SendResult::Submitted, "Invalid send prevented the next submission");
+        require(master.broadcast(CtrlMessage{"after.invalid", njson{{"source", "b"}}}) ==
+                    ClusterMgr::SendResult::Submitted, "Invalid send prevented the next submission");
         co_await receive_until(b, b_inbox, [&] { return b_inbox.count("after.invalid") == 1; });
+        require(b_inbox.messages.back().first == "master" && !b_inbox.messages.back().second.params->contains("target"),
+                "Local broadcast failed to replace the supplied source or remove the target");
 
         // Leave room for conservative estimation of this message's small envelope.
         // Authentication by the largest identity must still fit the final wire budget.
@@ -243,7 +249,7 @@ asio::awaitable<void> verify(asio::io_context &io, asio::ssl::context &context, 
         large->send(budget_message("all", legal_size));
         co_await receive_budget(a, a_inbox);
         co_await receive_budget(b, b_inbox);
-        master->send(longest_id, CtrlMessage{"budget.origin.barrier"});
+        master.send(longest_id, CtrlMessage{"budget.origin.barrier"});
         co_await receive_until(large, large_inbox, [&] { return large_inbox.count("budget.origin.barrier") == 1; });
         require(large_inbox.count("budget.notice") == 0, "Large broadcast was echoed back to its source");
 
@@ -252,20 +258,20 @@ asio::awaitable<void> verify(asio::io_context &io, asio::ssl::context &context, 
         large->send(CtrlMessage{"budget.barrier", njson{{"target", "b"}}});
         co_await receive_until(b, b_inbox, [&] { return b_inbox.count("budget.barrier") == 1; });
         require(b_inbox.count("budget.notice") == 0, "Oversized input was forwarded to a healthy target");
-        require(master->send("b", budget_message("b", cluster_max_message_length)) ==
+        require(master.send("b", budget_message("b", cluster_max_message_length)) ==
                     ClusterMgr::SendResult::InvalidMessage, "Local send consumed the reserved routing budget");
-        require(master->send("b", budget_message("b", legal_size)) ==
+        require(master.send("b", budget_message("b", legal_size)) ==
                     ClusterMgr::SendResult::Submitted, "Local send rejected a legal near-limit input");
         co_await receive_until(b, b_inbox, [&] { return b_inbox.count("budget.notice") == 1; });
         require(b_inbox.messages.back().first == "master", "Maximum local send lost its source");
         b_inbox.messages.pop_back();
-        co_await large->async_disconnect();
+        large->disconnect();
 
         auto duplicate = co_await connect(context, port);
         duplicate->send(CtrlMessage{"cluster.join", test_node_member("a")});
         require((co_await duplicate->async_receive()).type() == CtrlCommand::ClusterError,
                 "Duplicate node joined the room");
-        co_await duplicate->async_disconnect();
+        duplicate->disconnect();
 
         auto reserved = co_await connect(context, port);
         reserved->send(CtrlMessage{"cluster.join", test_node_member("all")});
@@ -273,15 +279,14 @@ asio::awaitable<void> verify(asio::io_context &io, asio::ssl::context &context, 
                 "Reserved all node_id joined the room");
         // A rejected peer may send another frame instead of closing voluntarily.
         reserved->send(CtrlMessage{"ignored"});
-        co_await asio::co_spawn(io, reserved->async_wait_closed(), asio::cancel_after(1s, asio::use_awaitable));
-        co_await reserved->async_disconnect();
+        co_await test_tls::expect_closed(*reserved, 1s);
 
         auto oversized_id = co_await connect(context, port);
         oversized_id->send(CtrlMessage{CtrlCommand::ClusterJoin,
                                       test_node_member(std::string(cluster_max_node_id_length + 1, 'n'))});
         require((co_await oversized_id->async_receive()).type() == CtrlCommand::ClusterError,
                 "Oversized remote identity joined the cluster");
-        co_await oversized_id->async_disconnect();
+        oversized_id->disconnect();
 
         // A server certificate is a valid member identity; ordinary client identities are rejected.
         for (auto *invalid_context : {&client_context, &anonymous_context})
@@ -299,7 +304,7 @@ asio::awaitable<void> verify(asio::io_context &io, asio::ssl::context &context, 
                 rejected = true;
             }
             if (peer)
-                co_await peer->async_disconnect();
+                peer->disconnect();
             require(rejected, "Untrusted or absent member certificate accepted");
         }
 
@@ -320,7 +325,7 @@ asio::awaitable<void> verify(asio::io_context &io, asio::ssl::context &context, 
         raw->send(CtrlMessage{"identity", njson{{"target", "all"}, {"source", "a"}}});
         co_await receive_until(a, a_inbox, [&] { return a_inbox.count("identity") == 1; });
         require(a_inbox.messages.back().first == "raw", "Peer forged the broadcast source");
-        master->send("raw", CtrlMessage{"identity.barrier"});
+        master.send("raw", CtrlMessage{"identity.barrier"});
         auto raw_delivery = co_await raw->async_receive();
         std::uint64_t joined_version = 0;
         while (raw_delivery.command == "topology.members")
@@ -349,7 +354,7 @@ asio::awaitable<void> verify(asio::io_context &io, asio::ssl::context &context, 
             invalid_closed = true;
         }
         require(invalid_closed, "Invalid cluster command did not close the session");
-        co_await raw->async_disconnect();
+        raw->disconnect();
         co_await receive_until(a, a_inbox, [&] {
             const auto &message = a_inbox.messages.back().second;
             return message.type() == CtrlCommand::TopologyMembers && message.params->at("version") > joined_version;
@@ -365,10 +370,10 @@ asio::awaitable<void> verify(asio::io_context &io, asio::ssl::context &context, 
         for (std::size_t i = 0; i < channel.max_queued_messages + 2 &&
                                 result == ClusterMgr::SendResult::Submitted; ++i)
         {
-            result = master->send("b", CtrlMessage{"queued.notice"});
+            result = master.send("b", CtrlMessage{"queued.notice"});
         }
         require(result == ClusterMgr::SendResult::QueueFull, "Master overflow did not return QueueFull");
-        require(!co_await master->async_stop(), "Overflow did not preserve its failure result");
+        require(!master.stop() && !master.stop(), "Overflow did not preserve its failure result");
         bool closed = false;
         try
         {
@@ -384,18 +389,14 @@ asio::awaitable<void> verify(asio::io_context &io, asio::ssl::context &context, 
                      error.code() == asio::experimental::error::channel_cancelled;
         }
         require(closed, "Overflow did not close the remote control channel");
-        require(master->send("b", CtrlMessage{"after.stop"}) == ClusterMgr::SendResult::Stopped, "Stopped master accepted submission");
-        co_await a->async_disconnect();
-        co_await b->async_disconnect();
+        require(master.send("b", CtrlMessage{"after.stop"}) == ClusterMgr::SendResult::Stopped, "Stopped master accepted submission");
+        a->disconnect();
+        b->disconnect();
 
-        // Pending handshakes count against the cluster connection limit.
-        ClusterConfig limited_config{ClusterConfig::Role::Master, "limited", "127.0.0.1", port};
-        limited_config.network_ports = test_node_address("127.0.0.1");
-        auto limited_owner = make_owner(limited_config);
-        auto limited = std::make_shared<ClusterMgr>(*limited_owner, io.get_executor(), context,
-                                                    std::move(limited_config), channel, 1);
-        nodes.push_back(limited);
-        limited->start();
+        // The one-second shutdown checks must complete before the handshake timeout.
+        channel.handshake_timeout = 10s;
+        auto &limited = test_node::cluster(make_owner(ClusterConfig::Role::Master, "limited", port, 1));
+        limited.start();
         tcp::socket first(io);
         tcp::socket second(io);
         co_await first.async_connect({asio::ip::address_v4::loopback(), port}, asio::use_awaitable);
@@ -405,37 +406,51 @@ asio::awaitable<void> verify(asio::io_context &io, asio::ssl::context &context, 
             co_await second.async_read_some(asio::buffer(byte), asio::cancel_after(1s, use_nothrow_awaitable));
         require(limit_error == asio::error::eof || limit_error == asio::error::connection_reset,
                 "Cluster connection limit did not reject pending peer");
-        co_await limited->async_stop();
+        require(limited.stop() && limited.stop(), "Repeated master stop failed");
+        const auto &room = test_access::ClusterMgr_room_(limited);
+        require(room && room->size() == 2, "Master stop released a session before its reader completed");
+        auto [closed_error, remaining] =
+            co_await first.async_read_some(asio::buffer(byte), asio::cancel_after(1s, use_nothrow_awaitable));
+        require(closed_error == asio::error::eof || closed_error == asio::error::connection_reset,
+                "Master stop left a handshaking participant open");
 
         // A slave directly cancels its in-progress handshake and drains the channel.
         tcp::acceptor silent_master(io, {asio::ip::address_v4::loopback(), 0});
-        ClusterConfig handshaking_config{ClusterConfig::Role::Slave, "handshaking", "127.0.0.1",
-                                         silent_master.local_endpoint().port()};
-        handshaking_config.network_ports = test_node_address("127.0.0.1");
-        auto handshaking_owner = make_owner(handshaking_config);
-        auto handshaking = std::make_shared<ClusterMgr>(*handshaking_owner, io.get_executor(), context,
-                                                        std::move(handshaking_config), channel, 1);
-        nodes.push_back(handshaking);
-        handshaking->start();
+        auto &handshaking = test_node::cluster(make_owner(ClusterConfig::Role::Slave, "handshaking",
+                                                          silent_master.local_endpoint().port(), 1));
+        require(!test_access::ClusterMgr_room_(handshaking), "Slave constructed a cluster room");
+        handshaking.start();
         auto silent_socket = co_await silent_master.async_accept(asio::use_awaitable);
-        require(handshaking->send("master", CtrlMessage{"not.joined"}) == ClusterMgr::SendResult::NotConnected, "Unjoined slave accepted submission");
-        co_await handshaking->async_stop();
+        // Wait for the ClientHello so the stop hits TLS rather than a pending TCP connect.
+        co_await asio::async_read(silent_socket, asio::buffer(byte), asio::cancel_after(1s, asio::use_awaitable));
+        require(handshaking.send("master", CtrlMessage{"not.joined"}) == ClusterMgr::SendResult::NotConnected,
+                "Unjoined slave accepted submission");
+        require(handshaking.stop(), "Slave stop during handshake failed");
+        require(handshaking.broadcast(CtrlMessage{"after.stop"}) == ClusterMgr::SendResult::Stopped,
+                "Stopped slave accepted a submission");
+        // Drain the rest of the ClientHello and observe cancellation from the peer.
+        std::array<char, 4096> pending{};
+        const auto deadline = std::chrono::steady_clock::now() + 1s;
+        asio::error_code error;
+        while (!error)
+            co_await silent_socket.async_read_some(asio::buffer(pending),
+                asio::cancel_at(deadline, asio::redirect_error(asio::use_awaitable, error)));
+        require(error == asio::error::eof || error == asio::error::connection_reset,
+                "Slave stop left its TLS handshake open");
     }
     catch (...)
     {
         failure = std::current_exception();
     }
 
-    if (a) co_await a->async_disconnect();
-    if (b) co_await b->async_disconnect();
-    for (const auto &node : nodes)
-        co_await node->async_stop();
+    if (a) a->disconnect();
+    if (b) b->disconnect();
     if (failure)
         std::rethrow_exception(failure);
 }
 
-/** @brief Stop before slave-loop entry or during real refused-connect backoff without waiting for a retry. */
-void verify_slave_stop_boundaries(asio::ssl::context &context)
+/** @brief Stop either role before loop entry, and interrupt a slave's refused-connect backoff. */
+void verify_stop_boundaries(asio::ssl::context &context)
 {
     asio::io_context control(1);
     asio::io_context tcp_io(1);
@@ -449,52 +464,48 @@ void verify_slave_stop_boundaries(asio::ssl::context &context)
     settings.cluster.role = ClusterConfig::Role::Slave;
     settings.cluster.node_id = "stopping-slave";
     settings.cluster.control_port = unavailable.local_endpoint().port();
-    auto owner = std::make_shared<RelayNode>(control, tcp_io, udp_io, data, context, settings);
-
     for (const bool before_entry : {true, false})
     {
         control.restart();
-        auto slave = std::make_shared<ClusterMgr>(*owner, control.get_executor(), context, settings.cluster,
-                                                  settings.channel, 1);
-        std::weak_ptr<ClusterMgr> retained = slave;
-        std::future<bool> stopped;
-        if (before_entry)
+        RelayNode owner(control, tcp_io, udp_io, data, context, settings);
+        auto &slave = test_node::cluster(owner);
+        slave.start();
+        if (!before_entry)
         {
-            stopped = asio::co_spawn(control, slave->async_stop(), asio::use_future);
-            slave->start();
-        }
-        else
-        {
-            slave->start();
             // Loopback refusal can take over 2 s on Windows. Allow the 5 s connect deadline
             // before checking that stop interrupts backoff within the separate 1 s budget.
             const auto deadline = std::chrono::steady_clock::now() + 6s;
-            while (test_access::ClusterMgr_retry_timer_(*slave).expiry() <= std::chrono::steady_clock::now() &&
+            while (test_access::ClusterMgr_retry_timer_(slave).expiry() <= std::chrono::steady_clock::now() &&
                    std::chrono::steady_clock::now() < deadline)
             {
                 control.restart();
                 control.run_one_until(deadline);
             }
-            require(test_access::ClusterMgr_retry_timer_(*slave).expiry() > std::chrono::steady_clock::now(),
+            require(test_access::ClusterMgr_retry_timer_(slave).expiry() > std::chrono::steady_clock::now(),
                     "Refused slave connection did not enter retry backoff");
-            require(slave->send("master", CtrlMessage{"before.join"}) == ClusterMgr::SendResult::NotConnected,
+            require(slave.send("master", CtrlMessage{"before.join"}) == ClusterMgr::SendResult::NotConnected,
                     "Retrying slave accepted a send before joining");
-            stopped = asio::co_spawn(control, slave->async_stop(), asio::use_future);
         }
-        control.restart();
-        control.run_for(1s);
-        require(stopped.wait_for(0s) == std::future_status::ready && stopped.get(),
-                "Slave stop waited for connection or retry expiry");
-        require(slave->send("master", CtrlMessage{"after.stop"}) == ClusterMgr::SendResult::Stopped,
+        require(slave.stop() && slave.stop(), "Repeated slave stop failed");
+        require(slave.send("master", CtrlMessage{"after.stop"}) == ClusterMgr::SendResult::Stopped,
                 "Stopped slave accepted a send");
-        auto repeated = asio::co_spawn(control, slave->async_stop(), asio::use_future);
         control.restart();
         control.run_for(1s);
-        require(repeated.wait_for(0s) == std::future_status::ready && repeated.get(),
-                "Repeated slave stop did not finish");
-        slave.reset();
-        require(retained.expired(), "Stopped slave retained a reconnect task");
+        require(control.stopped(), "Stopped slave left a reconnect task pending");
     }
+
+    unavailable.close();
+    control.restart();
+    settings.cluster.role = ClusterConfig::Role::Master;
+    settings.cluster.node_id = "stopping-master";
+    RelayNode owner(control, tcp_io, udp_io, data, context, settings);
+    auto &master = test_node::cluster(owner);
+    master.start();
+    require(master.stop(), "Master stop before loop entry failed");
+    control.run_for(1s);
+    require(control.stopped(), "Stopped master left a cluster task pending");
+    const auto &room = test_access::ClusterMgr_room_(master);
+    require(room && room->size() == 0, "Master joined its room after stop");
 }
 
 asio::awaitable<CtrlMessage> client_reply(const std::shared_ptr<TLSChannel> &client, CtrlCommand command)
@@ -531,14 +542,12 @@ CtrlMessage located_reply(const CtrlMessage &query)
 }
 
 asio::awaitable<void> verify_public_queries(const std::shared_ptr<TLSChannel> &peer,
-                                           asio::ssl::context &client_context, const std::shared_ptr<RelayNode> &master,
+                                           asio::ssl::context &client_context, RelayNode &master,
                                            std::uint16_t master_port, std::uint16_t slave_port)
 {
     auto local = co_await connect(client_context, slave_port);
     auto remote = co_await connect(client_context, master_port);
-    local->send(CtrlMessage(CtrlCommand::ServiceRegister,
-                           njson{{"request_id", 100U}, {"service", "public-query"}, {"protocol", "tcp"}}));
-    co_await client_reply(local, CtrlCommand::ServiceOk);
+    co_await test_service::register_one(*local, 100, "public-query", "tcp");
     njson snapshot;
     for (const auto &client : {local, remote})
     {
@@ -617,7 +626,7 @@ asio::awaitable<void> verify_public_queries(const std::shared_ptr<TLSChannel> &p
     peer->send(located_reply(independent));
     const auto other_reply = co_await client_reply(other, CtrlCommand::ServiceLocated);
     require(other_reply.params->at("request_id") == 201U, "Independent lookup lost its request ID");
-    co_await other->async_disconnect();
+    other->disconnect();
     auto forged_snapshot = snapshot;
     forged_snapshot["target"] = query.params->at("source");
     forged_snapshot["requester_node"] = query.params->at("source");
@@ -637,10 +646,10 @@ asio::awaitable<void> verify_public_queries(const std::shared_ptr<TLSChannel> &p
     remote->send(CtrlMessage(CtrlCommand::ServiceLookup,
                              njson{{"request_id", 202U}, {"service", "observer-service"}, {"protocol", "tcp"}}));
     const auto late = co_await peer_query(peer, 202U);
-    co_await remote->async_disconnect();
+    remote->disconnect();
     const auto old_session = late.params->at("session_id").get<std::uint64_t>();
     const auto deadline = std::chrono::steady_clock::now() + 1s;
-    while (test_access::RelayNode_registry_(*master).find_session(old_session))
+    while (test_access::RelayNode_registry_(master).find_session(old_session))
     {
         require(std::chrono::steady_clock::now() < deadline, "Disconnected client remained registered");
         asio::steady_timer wait(co_await asio::this_coro::executor, 1ms);
@@ -656,9 +665,7 @@ asio::awaitable<void> verify_public_queries(const std::shared_ptr<TLSChannel> &p
     const auto current = co_await client_reply(replacement, CtrlCommand::ServiceLocated);
     require(current.params->at("request_id") == 203U, "Late reply reached the replacement client");
 
-    replacement->send(CtrlMessage(CtrlCommand::ServiceRegister,
-                                 njson{{"request_id", 204U}, {"service", "master-only-query"}, {"protocol", "tcp"}}));
-    co_await client_reply(replacement, CtrlCommand::ServiceOk);
+    co_await test_service::register_one(*replacement, 204, "master-only-query", "tcp");
     njson lookup{{"request_id", 205U}, {"service", "master-only-query"}, {"protocol", "tcp"},
                  {"session_id", fresh.params->at("session_id")}};
     require(test_node::cluster(master).broadcast(CtrlMessage(CtrlCommand::ServiceLookup, lookup)) ==
@@ -671,10 +678,20 @@ asio::awaitable<void> verify_public_queries(const std::shared_ptr<TLSChannel> &p
     const auto self = co_await client_reply(replacement, CtrlCommand::ServiceLocated);
     require(self.params->at("request_id") == 206U && self.params->at("node_id") == "test-master",
             "Master echoed its own broadcast or failed to deliver a self-unicast");
+    std::vector<CtrlMessage> malformed;
     for (const auto command : {CtrlCommand::RelayCancel, CtrlCommand::RelayReject})
+        malformed.emplace_back(command, njson{{"uuid", 1U}, {"reason", false}});
+    malformed.push_back(test_service::batch(1, njson::array()));
+    malformed.push_back(test_service::batch(2, njson::array({test_service::item("same", "tcp"),
+                                                            test_service::item("same", "udp")})));
+    auto oversized = njson::array();
+    for (std::size_t i = 0; i <= max_registration_services; ++i)
+        oversized.push_back(test_service::item("extra-" + std::to_string(i), "tcp"));
+    malformed.push_back(test_service::batch(3, std::move(oversized)));
+    for (auto &message : malformed)
     {
         auto invalid = co_await connect(client_context, slave_port);
-        invalid->send(CtrlMessage(command, njson{{"uuid", 1U}, {"reason", false}}));
+        invalid->send(std::move(message));
         bool closed = false;
         try
         {
@@ -685,15 +702,15 @@ asio::awaitable<void> verify_public_queries(const std::shared_ptr<TLSChannel> &p
             closed = error.code() == asio::experimental::error::channel_closed ||
                      error.code() == asio::experimental::error::channel_cancelled;
         }
-        require(closed, "Malformed Agent cancellation did not close its control connection");
-        co_await invalid->async_disconnect();
+        require(closed, "Malformed Agent message did not close its control connection");
+        invalid->disconnect();
     }
     local->send(CtrlMessage(CtrlCommand::ServiceList, njson{{"request_id", 207U}}));
     const auto healthy = co_await client_reply(local, CtrlCommand::ServiceListed);
     require(healthy.params->at("services") == njson::array({"public-query"}),
             "Malformed Agent messages affected another control connection");
-    co_await local->async_disconnect();
-    co_await replacement->async_disconnect();
+    local->disconnect();
+    replacement->disconnect();
 }
 
 void verify_relay_node(asio::ssl::context &context, asio::ssl::context &client_context)
@@ -715,8 +732,8 @@ void verify_relay_node(asio::ssl::context &context, asio::ssl::context &client_c
     const auto master_port = client_reservation.local_endpoint().port();
     client_reservation.close();
     settings.control.port = master_port;
-    auto master = std::make_shared<RelayNode>(control, tcp_io, udp_io, cluster_data.io, context, settings);
-    master->start();
+    RelayNode master(control, tcp_io, udp_io, cluster_data.io, context, settings);
+    master.start();
     settings.cluster.role = ClusterConfig::Role::Slave;
     settings.cluster.node_id = "slave";
     configure_test_cluster_data(settings.cluster);
@@ -725,10 +742,10 @@ void verify_relay_node(asio::ssl::context &context, asio::ssl::context &client_c
     const auto slave_port = client_reservation.local_endpoint().port();
     client_reservation.close();
     settings.control.port = slave_port;
-    auto slave = std::make_shared<RelayNode>(control, tcp_io, udp_io, cluster_data.io, context, settings);
-    slave->start();
+    RelayNode slave(control, tcp_io, udp_io, cluster_data.io, context, settings);
+    slave.start();
     // A real cluster peer observes wire replies; RelayNode needs no generic inbox.
-    auto scenario = [&](std::uint64_t previous_epoch) -> asio::awaitable<std::uint64_t> {
+    auto scenario = [&](RelayNode &active_master, std::uint64_t previous_epoch) -> asio::awaitable<std::uint64_t> {
         auto peer = co_await connect(context, port);
         peer->send(CtrlMessage{"cluster.join", test_node_member("observer")});
         std::uint64_t epoch = 0;
@@ -768,12 +785,14 @@ void verify_relay_node(asio::ssl::context &context, asio::ssl::context &client_c
         }
         require(test_node::cluster(slave).send("test-master", CtrlMessage{"slave.notice"}) == ClusterMgr::SendResult::Submitted,
                 "Joined slave rejected a valid submission");
-        co_await verify_public_queries(peer, client_context, master, master_port, slave_port);
-        co_await peer->async_disconnect();
+        co_await verify_public_queries(peer, client_context, active_master, master_port, slave_port);
+        peer->disconnect();
         co_return epoch;
     };
 
-    auto result = asio::co_spawn(control, scenario(0), asio::use_future);
+    std::optional<RelayNode> replacement;
+    auto control_work = asio::make_work_guard(control);
+    auto result = asio::co_spawn(control, scenario(master, 0), asio::use_future);
     std::thread control_thread([&] { control.run(); });
     std::thread tcp_thread([&] { tcp_io.run(); });
     std::thread udp_thread([&] { udp_io.run(); });
@@ -781,25 +800,29 @@ void verify_relay_node(asio::ssl::context &context, asio::ssl::context &client_c
     try
     {
         const auto epoch = result.get();
-        master->stop();
+        master.stop();
         auto restarted = make_test_node_config();
         restarted.control.address = restarted.tcp.address = restarted.datagram.address = "127.0.0.1";
         restarted.cluster.control_port = port;
         restarted.channel.disconnect_timeout = 100ms;
         restarted.control.port = master_port;
-        master = std::make_shared<RelayNode>(control, tcp_io, udp_io, cluster_data.io, context, std::move(restarted));
-        master->start();
-        asio::co_spawn(control, scenario(epoch), asio::use_future).get();
+        replacement.emplace(control, tcp_io, udp_io, cluster_data.io, context, std::move(restarted));
+        replacement->start();
+        asio::co_spawn(control, scenario(*replacement, epoch), asio::use_future).get();
     }
     catch (...)
     {
         failure = std::current_exception();
     }
-    master->stop();
-    slave->stop();
-    control_thread.join();
+    if (replacement)
+        replacement->stop();
+    master.stop();
+    slave.stop();
     tcp_thread.join();
     udp_thread.join();
+    cluster_data.join();
+    control_work.reset();
+    control_thread.join();
     if (failure)
         std::rethrow_exception(failure);
 }
@@ -810,17 +833,26 @@ int main()
     try
     {
         const auto data = test_data::directory();
-        asio::io_context io(1);
         asio::ssl::context context(asio::ssl::context::tls);
         asio::ssl::context client_context(asio::ssl::context::tls);
         asio::ssl::context anonymous_context(asio::ssl::context::tls);
         configure(context, data);
         configure(client_context, data, true);
         anonymous_context.load_verify_file((data / "tls_channel_test_ca.pem").string());
-        auto result = asio::co_spawn(io, verify(io, context, client_context, anonymous_context), asio::use_future);
-        io.run();
-        result.get();
-        verify_slave_stop_boundaries(context);
+        {
+            ClusterFixture fixture;
+            auto result = asio::co_spawn(fixture.control, verify(fixture, context, client_context, anonymous_context),
+                                         asio::use_future);
+            fixture.control.run();
+            result.get();
+            for (auto &node : fixture.nodes)
+            {
+                const auto &room = test_access::ClusterMgr_room_(test_node::cluster(node));
+                if (room)
+                    require(room->size() == 1, "Remote cluster session survived control_io drainage");
+            }
+        }
+        verify_stop_boundaries(context);
         verify_relay_node(context, client_context);
         std::cout << "[PASS] cluster room, broadcast, mTLS, reconnect and shutdown\n";
         return 0;

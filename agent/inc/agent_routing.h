@@ -2,6 +2,7 @@
 #define RELAYWEAVE_AGENT_ROUTING_H
 
 #include "agent_common.h"
+#include "agent_config.h"
 #include "lru_cache.h"
 #include "probe_set.h"
 #include "route_graph.h"
@@ -18,20 +19,24 @@ class AgentRouting
 
     /**
      * @brief Own topology, probe targets, and the destination cache on control_io.
-     * @param io Single-threaded control execution domain, valid through close().
-     * @param max_nodes Maximum real Nodes per path, in [1, 8].
-     * @param network_label Local Agent label used for every Node address selection.
+     * @param io Single-threaded control execution domain, valid through destruction.
+     * @param config Validated Agent settings borrowed through shutdown for path limits and address selection.
      */
-    AgentRouting(asio::io_context &io, std::size_t max_nodes, std::string network_label);
-    // Returns true only when the required targets changed.
+    AgentRouting(asio::io_context &io, const AgentConfig &config);
+    AgentRouting(const AgentRouting &) = delete;
+    AgentRouting &operator=(const AgentRouting &) = delete;
+    AgentRouting(AgentRouting &&) = delete;
+    AgentRouting &operator=(AgentRouting &&) = delete;
+
+    // Return true only when the merged probe targets changed.
     bool set_required_targets(ProbeSet::Targets targets);
     void begin_request(std::uint64_t request_id, Clock::time_point now);
     bool request_pending(Clock::time_point now) const noexcept;
     /** @brief Work required after accepting a snapshot on control_io. */
-    struct SnapshotChanges
+    struct SnapshotActions
     {
-        bool targets = false;
-        bool sessions = false;
+        bool refresh_probes = false;
+        bool revalidate_sessions = false;
     };
     /**
      * @brief Accept the pending response and reuse the topology for an unchanged epoch and version.
@@ -40,8 +45,8 @@ class AgentRouting
      * @param primary Keep this connected Node as a probe target even during a membership change.
      * @return Probe and session work on success, or no value for an ignored response.
      */
-    std::optional<SnapshotChanges> accept_snapshot(const nlohmann::json &snapshot, Clock::time_point now,
-                                                    std::string_view primary);
+    std::optional<SnapshotActions> accept_snapshot(const nlohmann::json &snapshot, Clock::time_point now,
+                                                   std::string_view primary);
     void invalidate_snapshot();
     /** @brief Copy validated membership for transfer_io without sharing mutable topology state. */
     std::unordered_set<std::string> members() const;
@@ -49,11 +54,10 @@ class AgentRouting
     {
         return snapshot_.epoch;
     }
-    /** @brief Cancel probe refresh on control_io; close() drains probes. */
-    void stop();
+    /** @brief Refresh probe targets on control_io and report whether they remained current. */
     asio::awaitable<bool> refresh_probes();
-    // Must be awaited on the Agent control io_context, like refresh_probes().
-    asio::awaitable<void> close();
+    /** @brief Cancel DNS and ICMP on control_io. Keep this object alive until control_io drains. */
+    void stop();
     /**
      * @brief Select a configured, cached or minimum-cost path on control_io.
      * @param service Service name and protocol included in diagnostic logs.
@@ -68,7 +72,6 @@ class AgentRouting
   private:
     static constexpr auto REQUEST_TIMEOUT = std::chrono::seconds(10);
     static constexpr auto SNAPSHOT_EXPIRY = std::chrono::seconds(15);
-    static constexpr std::size_t MAX_PATH_NODES = 8;
     static constexpr std::size_t MAX_SNAPSHOT_ENTRIES = 65536;
     static constexpr std::size_t MAX_SNAPSHOT_NODES = 1024;
 
@@ -124,12 +127,11 @@ class AgentRouting
     /** @brief Check a validated nonempty path against current topology and measurements on control_io. */
     bool path_available(const std::vector<std::string> &path, const std::string &destination,
                         Clock::time_point now, bool configured) const;
-    void update_targets();
+    bool update_targets();
 
     // Destination cache has its own TTL; routine snapshot/probe updates retain valid entries.
     LRUCache<std::string, std::vector<std::string>> path_cache_{PATH_CACHE_CAPACITY, PATH_CACHE_TTL};
-    std::size_t max_nodes_;
-    std::string network_label_;
+    const AgentConfig &config_;
     ProbeSet probes_;
     ProbeSet::Targets required_targets_;
     Snapshot snapshot_;

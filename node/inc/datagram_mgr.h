@@ -7,11 +7,11 @@
 /**
  * @brief Own the shared Agent UDP listener, source bindings, and relay resources.
  * @details Pair operations require transfer_udp_io; RelayNode calls start() during serialized startup.
- * Local pairs forward through the shared receive loop; remote pairs bridge a FlowDatagram.
+ * The owner outlives the receive loop. Local pairs forward through the shared socket; remote pairs bridge a FlowDatagram.
  * Controllers drain pair tasks before close. Closing erases bindings before waking waiters;
  * invalid, oversized, rate-limited, or congested datagrams are dropped as whole packets.
  */
-class DatagramMgr : public RelayTransport, public std::enable_shared_from_this<DatagramMgr>
+class DatagramMgr : public RelayTransport
 {
     using udp = asio::ip::udp;
 
@@ -38,13 +38,10 @@ class DatagramMgr : public RelayTransport, public std::enable_shared_from_this<D
     /**
      * @brief Configure the listener, shared relay ID allocator, capacity, and service traffic limits.
      * @param executor Single-threaded transfer_udp_io executor owning socket, bindings, and pair state.
-     * @param id_allocator Node-wide allocator shared by TCP, TLS, and UDP relay resources.
-     * @param listen_endpoint Local endpoint of the shared Agent UDP socket.
-     * @param capacity Combined limit for local pairs and remote endpoints managed by this listener.
-     * @param config Per-direction service byte rates and burst sizes; excess datagrams are dropped.
+     * @param id_allocator Borrowed Node-wide allocator for TCP, TLS, and UDP relay resources.
+     * @param config Node-owned datagram settings borrowed until all data tasks drain.
      */
-    DatagramMgr(asio::any_io_executor executor, std::shared_ptr<RelayIdAllocator> id_allocator,
-                udp::endpoint listen_endpoint, std::size_t capacity, TrafficLimitConfig config);
+    DatagramMgr(asio::any_io_executor executor, RelayIdAllocator &id_allocator, const DatagramNodeConfig &config);
 
     /** @brief Open the listener and launch its receive or accept task exactly once during bootstrap. */
     void start();
@@ -57,73 +54,17 @@ class DatagramMgr : public RelayTransport, public std::enable_shared_from_this<D
      */
     AttachInfo install_remote_pair(int role) override;
     /**
-     * @brief Await Agent attachment and bind its Flow in one transfer-executor operation.
-     * @param uuid Node-local relay ID returned by install_remote_pair().
-     * @param channel Protocol service owning the committed Flow, borrowed through preparation.
-     * @param epoch Cluster authorization epoch of the Flow.
-     * @param flow_id Nonzero committed Flow ID.
-     * @param traffic Optional local service accounting record.
-     * @param accessor Consumer peer label used for accounting.
-     * @return Completes after attachment and Flow binding; failures and cancellation propagate as exceptions.
-     * @details Runs on transfer_udp_io and retains the endpoint through attachment and Flow binding.
-     */
-    asio::awaitable<void> prepare_remote_pair(std::uint64_t uuid, Authorizations &authorizations, FlowProtocol &channel,
-                                              std::uint64_t epoch, std::uint64_t flow_id, SRVTrafficPtr traffic,
-                                              std::string accessor) override;
-    /**
-     * @brief Require an attached, bound remote endpoint and enable forwarding before relay.ready.
-     * @param uuid Node-local nonzero relay ID returned by the corresponding install operation.
-     */
-    void activate_remote_pair(std::uint64_t uuid) override;
-    /**
-     * @brief Await remote forwarding until completion or cancellation; the controller drains this task.
-     * @param uuid Node-local nonzero relay ID returned by the corresponding install operation.
-     * @pre The endpoint has been activated on transfer_udp_io.
-     * @details The shared listener forwards Agent input; this task awaits the Flow-to-Agent return path.
-     * Cancellation and I/O failures propagate.
-     */
-    asio::awaitable<void> run_remote_pair(std::uint64_t uuid) override;
-    /**
-     * @brief Idempotently erase the remote endpoint, close its Flow port, and release the relay ID.
-     * @param uuid Node-local nonzero relay ID returned by the corresponding install operation.
-     * @details Pending attachment waits are woken after lookup removal; tasks retaining the resource
-     * can finish safely. Keep the manager alive until those tasks have drained.
-     */
-    void close_remote_pair(std::uint64_t uuid) override;
-    /**
      * @brief Reserve one relay ID and return separate Producer and Consumer attachment credentials.
      * @return Producer and Consumer attachment descriptors sharing one uuid and using distinct tickets.
      * @throws std::runtime_error If the manager is stopped or its combined relay capacity is exhausted.
      */
     AttachPair install_local_pair() override;
-    /**
-     * @brief Await both Agent attachments and prepare service accounting on the transfer executor.
-     * @param uuid Node-local relay ID returned by install_local_pair().
-     * @param traffic Nonempty local service accounting record.
-     * @param accessor Consumer peer label used for accounting.
-     * @return Completes after preparation; throws if attachment closes or its wait is cancelled.
-     * @details Runs on transfer_udp_io and retains the pair through attachment and preparation.
-     */
-    asio::awaitable<void> prepare_local_pair(std::uint64_t uuid, Authorizations &authorizations, SRVTrafficPtr traffic,
-                                             std::string accessor) override;
-    /** @copydoc RelayTransport::udp_limits */
-    UdpLimits udp_limits(std::uint64_t uuid) const override;
-    /** @brief Activate the prepared local pair before relay.ready. */
-    void activate_local_pair(std::uint64_t uuid) override;
-    /**
-     * @brief Await local transfer lifetime; the controller must drain this task before closing the pair.
-     * @param uuid Node-local nonzero relay ID returned by the corresponding install operation.
-     * @pre The pair has been activated on transfer_udp_io.
-     * @details The shared listener performs packet I/O; this task waits for the pair's finished event.
-     */
-    asio::awaitable<void> run_local_pair(std::uint64_t uuid) override;
-    /**
-     * @brief Idempotently erase the local pair, wake waiters, and release its relay ID.
-     * @param uuid Node-local nonzero relay ID returned by the corresponding install operation.
-     * @details Pending attachment waits are woken after lookup removal; tasks retaining the resource
-     * can finish safely. Keep the manager alive until those tasks have drained.
-     */
-    void close_local_pair(std::uint64_t uuid) override;
+
+    asio::awaitable<UdpLimits> prepare_pair(std::uint64_t uuid, Authorizations &authorizations, Setup &setup) override;
+    void activate_pair(std::uint64_t uuid) override;
+    asio::awaitable<void> run_pair(std::uint64_t uuid) override;
+    void close_pair(std::uint64_t uuid) override;
+
     /** @brief Reject admission and close the listener and all pairs on the owning transfer executor. */
     void stop();
 
@@ -135,15 +76,13 @@ class DatagramMgr : public RelayTransport, public std::enable_shared_from_this<D
     std::uint64_t allocate_session_id() const;
 
     asio::any_io_executor executor_;
-    std::shared_ptr<RelayIdAllocator> id_allocator_;
-    udp::endpoint listen_endpoint_;
+    RelayIdAllocator &id_allocator_;
+    const DatagramNodeConfig &config_;
+    const udp::endpoint listen_endpoint_;
     udp::socket socket_;
-    std::size_t capacity_;
-    TrafficLimitConfig config_;
     std::unordered_map<std::uint64_t, Binding> bindings_;
     std::unordered_map<std::uint64_t, std::shared_ptr<LocalPair>> local_pairs_;
     std::unordered_map<std::uint64_t, std::shared_ptr<RemotePair>> remote_pairs_;
-    bool started_ = false;
     bool stopped_ = false;
 };
 

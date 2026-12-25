@@ -5,6 +5,8 @@
 #include <asio/any_io_executor.hpp>
 #include <asio/as_tuple.hpp>
 #include <asio/awaitable.hpp>
+#include <asio/cancel_after.hpp>
+#include <chrono>
 #include <asio/experimental/channel.hpp>
 #include <asio/use_awaitable.hpp>
 #include <list>
@@ -56,15 +58,21 @@ class AsyncEvent
     AsyncEvent(AsyncEvent &&) = delete;
     AsyncEvent &operator=(AsyncEvent &&) = delete;
 
-    // true: notified (including before this wait); false: this wait was cancelled.
-    asio::awaitable<bool> wait()
+    // A timeout only cancels this waiter. Zero waits indefinitely.
+    asio::awaitable<bool> wait(std::chrono::steady_clock::duration timeout = {})
     {
         if (notified_)
         {
             co_return true;
         }
         Waiter waiter(*this);
-        auto [error] = co_await waiter.notification.async_receive(asio::as_tuple(asio::use_awaitable));
+        constexpr auto token = asio::as_tuple(asio::use_awaitable);
+        if (timeout > timeout.zero())
+        {
+            auto [error] = co_await waiter.notification.async_receive(asio::cancel_after(timeout, token));
+            co_return !error;
+        }
+        auto [error] = co_await waiter.notification.async_receive(token);
         co_return !error;
     }
 

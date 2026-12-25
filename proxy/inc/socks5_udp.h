@@ -3,7 +3,12 @@
 
 #include "asio.hpp"
 #include "lru_cache.h"
+#include "proxy_request.h"
+#include "proxy_resolver.h"
+#include <deque>
+#include <span>
 #include <string>
+#include <vector>
 
 struct ProxyConfig;
 
@@ -19,18 +24,18 @@ class Socks5UdpAssociation
     /**
      * @brief Prepare an association without opening sockets.
      * @param control Borrowed negotiated TCP connection, valid through run().
+     * @param resolver Server-wide address lookup cache.
      * @param config Proxy limits, copied where needed during construction.
      */
-    Socks5UdpAssociation(asio::ip::tcp::socket &control, const ProxyConfig &config);
+    Socks5UdpAssociation(asio::ip::tcp::socket &control, const ProxyConfig &config, ProxyResolver &resolver);
     /**
      * @brief Validate the expected client endpoint and bind UDP relay sockets.
-     * @param host Client UDP address from UDP ASSOCIATE; an unspecified address permits the TCP peer.
-     * @param port Expected client UDP port, or zero to learn it from the first valid datagram.
+     * @param target Expected client address and port. Zero permits the TCP peer or learns its UDP port.
      * @return SOCKS reply code; zero indicates that endpoint() is ready.
      */
-    asio::awaitable<std::uint8_t> open(std::string host, std::uint16_t port);
+    asio::awaitable<std::uint8_t> open(const ProxyTarget &target);
     /** @brief Read the relay address advertised to the client. @return Bound UDP endpoint. */
-    asio::ip::udp::endpoint endpoint() const;
+    asio::ip::udp::endpoint endpoint() const { return bound_; }
     /**
      * @brief Run independent TCP lifetime, client receive and target receive chains, draining siblings on exit.
      * @pre Called on the Proxy executor after open() succeeds; the owner remains alive until completion.
@@ -44,20 +49,49 @@ class Socks5UdpAssociation
     asio::awaitable<void> watch_control();
     /** @brief Validate client datagrams, resolve destinations and send their payloads. */
     asio::awaitable<void> receive_client();
+    /** @brief Own one address family socket and wake its receiver after a successful bind. */
+    struct Outbound
+    {
+        explicit Outbound(asio::any_io_executor executor)
+            : socket(executor), ready(executor, asio::steady_timer::time_point::max()) {}
+        asio::ip::udp::socket socket;
+        asio::steady_timer ready;
+        bool attempted = false;
+        bool open(asio::ip::udp family);
+    };
+    asio::awaitable<void> receive_target(Outbound &outbound);
+
+    asio::awaitable<void> send_target(asio::ip::udp::endpoint destination, std::span<const std::uint8_t> payload);
+    /** @brief Copy cache misses within both packet and byte limits. */
+    void queue_lookup(const ProxyTarget &target, std::span<const std::uint8_t> payload);
     /**
-     * @brief Encapsulate replies from previously contacted targets.
-     * @param socket Association-owned IPv4 or IPv6 outbound socket, valid through run().
+     * @brief Resolve queued packets by host across ports while the relay is open.
+     * @details Timer cancellation also signals new work. Recheck the queue after each suspended send.
      */
-    asio::awaitable<void> receive_target(asio::ip::udp::socket &socket);
+    asio::awaitable<void> resolve_pending();
+
+    /** @brief Retain a DNS cache miss and its original deadline while queued. */
+    struct PendingPacket
+    {
+        std::string domain;
+        std::uint16_t port;
+        std::vector<std::uint8_t> payload;
+        std::chrono::steady_clock::time_point deadline;
+    };
 
     asio::ip::tcp::socket &control_;
     asio::ip::udp::socket relay_;
-    asio::ip::udp::socket outbound_v4_;
-    asio::ip::udp::socket outbound_v6_;
-    asio::ip::udp::resolver resolver_;
+    asio::ip::udp::endpoint bound_;
+    asio::ip::address peer_address_;
+    Outbound outbound_v4_;
+    Outbound outbound_v6_;
+    ProxyResolver &resolver_;
+    asio::steady_timer wake_resolver_;
+    std::deque<PendingPacket> pending_;
+    std::size_t queued_bytes_ = 0;
     asio::ip::udp::endpoint client_;
     std::chrono::steady_clock::duration resolve_timeout_;
-    LRUCache<std::string, asio::ip::udp::endpoint> resolved_;
+    LRUCache<std::string, asio::ip::address> resolved_;
     LRUCache<asio::ip::udp::endpoint, bool> targets_;
 };
 

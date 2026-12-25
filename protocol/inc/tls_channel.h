@@ -53,12 +53,18 @@ class PeerBlacklist
     static constexpr std::uint16_t initial_rounds = 30;
     static constexpr std::uint16_t maximum_rounds = 720;
     static constexpr std::size_t capacity = 16384;
+    enum class Result { None, Banned, Full };
 
     /**
      * @brief Initialize the listener's common aging clock without starting a timer.
      * @param listener Listener name copied for ban and capacity diagnostics.
      */
     explicit PeerBlacklist(std::string_view listener);
+
+    std::string_view listener() const noexcept
+    {
+        return listener_;
+    }
 
     /**
      * @brief Age all entries, then reject and extend an active ban by one round, capped at 720.
@@ -72,9 +78,10 @@ class PeerBlacklist
      * @brief Record one connection ending before authentication or authorization, banning on the fifth this round.
      * @param address IPv4 source captured before transferring ownership of the accepted socket.
      * @param reason Diagnostic reason used only when a new ban is installed.
+     * @return Banned on a new ban, Full on the first capacity failure per round, otherwise None.
      * @pre Call at most once per failed connection, on this listener's executor.
      */
-    void record_failure(asio::ip::address_v4 address, std::string_view reason);
+    Result record_failure(asio::ip::address_v4 address, std::string_view reason);
 
   private:
     struct Entry
@@ -159,15 +166,24 @@ class TLSChannel : public std::enable_shared_from_this<TLSChannel>
     };
 
   public:
+    /**
+     * @brief Adopt a connected socket and borrow immutable settings for all channel operations.
+     * @param socket Connected TCP socket transferred to the channel.
+     * @param ssl_context TLS context used to initialize the stream.
+     * @param role Client or server side of the TLS handshake.
+     * @param config Settings that must stay alive and unchanged until the channel and its tasks are gone.
+     */
     TLSChannel(tcp::socket &&socket, asio::ssl::context &ssl_context, TLSChannelRole role,
-               TLSChannelConfig config = {});
-    ~TLSChannel();
+               const TLSChannelConfig &config);
+    TLSChannel(tcp::socket &&, asio::ssl::context &, TLSChannelRole, const TLSChannelConfig &&) = delete;
+    TLSChannel(const TLSChannel &) = delete;
+    TLSChannel &operator=(const TLSChannel &) = delete;
+    TLSChannel(TLSChannel &&) = delete;
+    TLSChannel &operator=(TLSChannel &&) = delete;
 
     asio::awaitable<void> start(std::string verify_host, std::optional<std::string> sni_name = std::nullopt);
-    // Request closure without starting a waiter; the connection owner drains it.
+    /** @brief Request closure. The channel retains itself through TLS shutdown on its executor. */
     void disconnect();
-    asio::awaitable<void> async_disconnect();
-    asio::awaitable<void> async_wait_closed();
     asio::awaitable<CtrlMessage> async_receive(
         std::chrono::steady_clock::duration timeout = std::chrono::steady_clock::duration::max());
     void send(CtrlMessage message);
@@ -190,11 +206,10 @@ class TLSChannel : public std::enable_shared_from_this<TLSChannel>
     asio::any_io_executor executor_;
     TLSStream stream_;
     TLSChannelRole role_;
-    TLSChannelConfig config_;
+    const TLSChannelConfig &config_;
     write_channel write_channel_;
     receive_channel receive_channel_;
     signal_channel close_channel_;
-    signal_channel run_done_channel_;
     std::string log_context_;
 
     State state_ = State::Created;

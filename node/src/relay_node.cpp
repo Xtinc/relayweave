@@ -1,28 +1,21 @@
 #include "relay_node.h"
-#include "node_control.h"
 #include <algorithm>
-#include <cassert>
 #include <future>
 #include <tuple>
 
 RelayNode::RelayNode(asio::io_context &control_io, asio::io_context &transfer_tcp_io, asio::io_context &transfer_udp_io,
                      asio::io_context &cluster_data_io, asio::ssl::context &ssl_context, NodeConfig config)
-    : control_executor_(control_io.get_executor()), transfer_tcp_executor_(transfer_tcp_io.get_executor()),
-      transfer_udp_executor_(transfer_udp_io.get_executor()), cluster_data_executor_(cluster_data_io.get_executor()),
-      config_(std::move(config)), ssl_context_(ssl_context), control_acceptor_(control_executor_),
-      control_sessions_done_(control_executor_), relays_done_(control_executor_),
-      registry_(config_.control.max_connections, config_.control.max_services,
-                config_.control.max_services_per_session, &journal_),
-      relay_id_allocator_(std::make_shared<RelayIdAllocator>()),
-      tcp_pipeline_(std::make_shared<StreamPipeline>(
-          transfer_tcp_executor_, relay_id_allocator_, config_.tcp.address, config_.tcp.port,
-          config_.tcp.max_setup_connections, config_.tcp.max_relays, config_.tcp.setup_timeout, config_.tcp.traffic)),
-      datagram_mgr_(std::make_shared<DatagramMgr>(
-          transfer_udp_executor_, relay_id_allocator_,
-          asio::ip::udp::endpoint(asio::ip::make_address(config_.datagram.address), config_.datagram.port),
-          config_.datagram.max_relays, config_.datagram.traffic))
+    : control_executor_(control_io.get_executor()), config_(std::move(config)), ssl_context_(ssl_context),
+      control_acceptor_(control_executor_), relays_done_(control_executor_), journal_(control_executor_),
+      registry_(config_.control, journal_),
+      tcp_pipeline_(transfer_tcp_io.get_executor(), journal_, relay_id_allocator_, config_.tcp),
+      datagram_mgr_(transfer_udp_io.get_executor(), relay_id_allocator_, config_.datagram),
+      cluster_mgr_(*this, control_executor_, cluster_context_, config_),
+      metrics_(control_executor_, tcp_pipeline_.executor(), datagram_mgr_.executor(), registry_, config_.bandwidth_mbps),
+      topology_(control_io, config_.cluster, cluster_mgr_, metrics_, journal_),
+      nodelink_mgr_(control_executor_, cluster_data_io.get_executor(), config_, cluster_mgr_, topology_, journal_),
+      control_(registry_, cluster_mgr_, topology_, metrics_, relay_sessions_, config_.cluster, journal_)
 {
-    control_sessions_done_.expires_at(std::chrono::steady_clock::time_point::max());
     if (&control_io == &transfer_tcp_io || &control_io == &transfer_udp_io || &transfer_tcp_io == &transfer_udp_io ||
         &cluster_data_io == &control_io || &cluster_data_io == &transfer_tcp_io || &cluster_data_io == &transfer_udp_io)
     {
@@ -40,22 +33,7 @@ RelayNode::RelayNode(asio::io_context &control_io, asio::io_context &transfer_tc
         throw std::invalid_argument("Cluster certificate and private key do not match");
     }
     cluster_context_.load_verify_file(config_.server_ca_file.string());
-
-    cluster_mgr_ = std::make_shared<ClusterMgr>(*this, control_executor_, cluster_context_, config_.cluster,
-                                                config_.channel, config_.control.max_connections);
-    metrics_ = std::make_shared<NodeMetrics>(control_executor_, transfer_tcp_executor_, transfer_udp_executor_,
-                                             registry_, config_.bandwidth_mbps);
-    topology_ =
-        std::make_unique<Topology>(control_io, config_.cluster.node_id,
-                                   config_.cluster.role == ClusterConfig::Role::Master, *cluster_mgr_, *metrics_, &journal_);
-    nodelink_mgr_ =
-        std::make_unique<NodeLinkMgr>(control_executor_, cluster_data_executor_, config_.cluster, config_.tcp.address,
-                                      config_.datagram.address, *cluster_mgr_, *topology_);
-    control_ = std::make_unique<NodeControl>(registry_, *cluster_mgr_, *topology_, *metrics_, relay_sessions_,
-                                             config_.cluster.node_id, config_.cluster.network_ports, journal_);
 }
-
-RelayNode::~RelayNode() = default;
 
 void RelayNode::start(std::function<void(std::string)> failure_handler)
 {
@@ -75,21 +53,19 @@ void RelayNode::start(std::function<void(std::string)> failure_handler)
     control_acceptor_.set_option(asio::socket_base::reuse_address(true));
     control_acceptor_.bind(endpoint);
     control_acceptor_.listen();
-    tcp_pipeline_->start();
-    datagram_mgr_->start();
-    nodelink_mgr_->start();
-    metrics_->start(nodelink_mgr_->protocol(), std::chrono::steady_clock::now());
-    cluster_mgr_->start();
-    topology_->start();
-    nodelink_mgr_->activate();
+    tcp_pipeline_.start();
+    datagram_mgr_.start();
+    nodelink_mgr_.start();
+    metrics_.start(nodelink_mgr_.protocol());
+    cluster_mgr_.start();
+    topology_.start();
+    nodelink_mgr_.activate();
     state_.store(State::Running);
-    asio::co_spawn(
-        control_executor_, [self = shared_from_this()] { return self->control_accept_loop(); }, asio::detached);
-    metrics_->activate();
+    asio::co_spawn(control_executor_, control_accept_loop(), asio::detached);
     rollback.dismiss();
 
     journal_.record(NodeJournal::Level::Info, "node.started",
-                    {topology_->is_master() ? "Master listening" : "Slave listening"});
+                    {topology_.is_master() ? "Master listening" : "Slave listening"});
     PROXY_INFO_PRINT("Node listening control=%s:%u data=%s:%u udp=%s:%u", config_.control.address.c_str(),
                      static_cast<unsigned int>(config_.control.port), config_.tcp.address.c_str(),
                      static_cast<unsigned int>(config_.tcp.port), config_.datagram.address.c_str(),
@@ -106,20 +82,17 @@ bool RelayNode::stop()
     if (state != State::Created)
     {
         state_.store(State::Stopping);
-        auto self = shared_from_this();
-        const bool control_ok = asio::co_spawn(control_executor_, stop_control(), asio::use_future).get();
-        stop_ok_ = control_ok && stop_ok_;
+        stop_ok_ = asio::co_spawn(control_executor_, stop_control(), asio::use_future).get();
 
-        asio::post(transfer_tcp_executor_, asio::use_future([self] {
-                       self->metrics_->stop_tcp();
-                       self->tcp_pipeline_->stop();
+        asio::post(tcp_pipeline_.executor(), asio::use_future([this] {
+                       metrics_.stop_tcp();
+                       tcp_pipeline_.stop();
                    }))
             .get();
-        tcp_pipeline_->wait_for_setup_tasks();
 
-        asio::post(transfer_udp_executor_, asio::use_future([self] {
-                       self->metrics_->stop_udp();
-                       self->datagram_mgr_->stop();
+        asio::post(datagram_mgr_.executor(), asio::use_future([this] {
+                       metrics_.stop_udp();
+                       datagram_mgr_.stop();
                    }))
             .get();
     }
@@ -131,7 +104,7 @@ bool RelayNode::stop()
 
 asio::awaitable<bool> RelayNode::stop_control()
 {
-    metrics_->stop_control();
+    metrics_.stop_control();
     asio::error_code error;
     control_acceptor_.close(error);
     if (error)
@@ -141,13 +114,9 @@ asio::awaitable<bool> RelayNode::stop_control()
     registry_.stop();
 
     co_await stop_relays();
-    const bool links_ok = co_await nodelink_mgr_->stop();
-    co_await topology_->close();
-    const bool cluster_ok = co_await cluster_mgr_->async_stop();
-    if (active_control_sessions_ != 0)
-    {
-        co_await control_sessions_done_.async_wait(use_nothrow_awaitable);
-    }
+    const bool links_ok = co_await nodelink_mgr_.stop();
+    topology_.stop();
+    const bool cluster_ok = cluster_mgr_.stop();
     co_return !error && links_ok && cluster_ok;
 }
 
@@ -184,17 +153,9 @@ asio::awaitable<void> RelayNode::control_accept_loop()
         auto session =
             std::make_shared<ControlSession>(std::move(socket), ssl_context_, TLSChannelRole::S, config_.channel);
         const auto session_id = registry_.add(session);
-        ++active_control_sessions_;
-        ScopeGuard task_rollback([this, session_id]() noexcept {
-            registry_.remove(session_id);
-            --active_control_sessions_;
-        });
-        asio::co_spawn(
-            control_executor_,
-            [self = shared_from_this(), session_id, session, address = source.address().to_v4()] {
-                return self->run_control_session(session_id, session, address);
-            },
-            asio::detached);
+        ScopeGuard task_rollback([this, session_id]() noexcept { registry_.remove(session_id); });
+        asio::co_spawn(control_executor_, run_control_session(session_id, std::move(session), source.address().to_v4()),
+                       asio::detached);
         task_rollback.dismiss();
     }
 }
@@ -202,20 +163,6 @@ asio::awaitable<void> RelayNode::control_accept_loop()
 asio::awaitable<void> RelayNode::run_control_session(SessionId id, ControlSessionPtr session,
                                                      asio::ip::address_v4 source)
 {
-    ScopeGuard session_done([this]() noexcept {
-        assert(active_control_sessions_ != 0);
-        --active_control_sessions_;
-        if (state_.load() == State::Stopping && active_control_sessions_ == 0)
-        {
-            try
-            {
-                control_sessions_done_.cancel();
-            }
-            catch (...)
-            {
-            }
-        }
-    });
     std::string failure;
     bool connected = false;
     try
@@ -252,12 +199,13 @@ asio::awaitable<void> RelayNode::run_control_session(SessionId id, ControlSessio
 
     if (!connected && state_.load() == State::Running)
     {
-        control_blacklist_.record_failure(source, "control authentication incomplete");
+        const auto result = control_blacklist_.record_failure(source, "control authentication incomplete");
+        journal_.record_blacklist(control_blacklist_.listener(), source, result);
     }
     if (connected)
         detach({"", id, {}});
     registry_.remove(id);
-    co_await session->async_disconnect();
+    session->disconnect();
     if (!failure.empty() && state_.load() == State::Running)
     {
         journal_.record(NodeJournal::Level::Warn, connected ? "control.failed" : "control.handshake_failed",
@@ -277,8 +225,8 @@ void RelayNode::detach(const AgentPeer &peer)
 {
     for (const auto &relay : relay_sessions_)
         relay->control_disconnected(peer);
-    if (peer.node.empty() && state_.load() == State::Running && topology_->members().size() > 1)
-        cluster_mgr_->broadcast(CtrlMessage(CtrlCommand::RelayDetach, njson{{"agent_session_id", peer.session_id}}));
+    if (peer.node.empty() && state_.load() == State::Running && topology_.members().size() > 1)
+        cluster_mgr_.broadcast(CtrlMessage(CtrlCommand::RelayDetach, njson{{"agent_session_id", peer.session_id}}));
 }
 
 void RelayNode::cluster_failed(std::string reason)
@@ -290,7 +238,7 @@ void RelayNode::cluster_failed(std::string reason)
     }
     state_.store(State::Stopping);
     // Wake Flow cleanup before stop_control() waits for the relay tasks to exit.
-    nodelink_mgr_->control_failed(reason);
+    nodelink_mgr_.control_failed(reason);
     invalidate_relays(reason);
     journal_.record(NodeJournal::Level::Error, "cluster.failed", {"Fatal cluster control failure"});
     PROXY_ERROR_PRINT("Node failed reason=%s", reason.c_str());
@@ -313,7 +261,7 @@ void RelayNode::handle_cluster_message(CtrlCommand command, CtrlMessage message)
     {
         if (state_.load() == State::Running || command != CtrlCommand::FlowOpen)
         {
-            nodelink_mgr_->handle(command, std::move(message));
+            nodelink_mgr_.handle(command, std::move(message));
         }
         return;
     }
@@ -329,14 +277,14 @@ void RelayNode::handle_cluster_message(CtrlCommand command, CtrlMessage message)
     switch (command)
     {
     case CtrlCommand::TopologyMembers:
-        if (topology_->update_members(config::message_params(message)) && state_.load() == State::Running)
+        if (topology_.update_members(config::message_params(message)) && state_.load() == State::Running)
         {
-            nodelink_mgr_->members_changed();
+            nodelink_mgr_.members_changed();
             invalidate_relays();
         }
         break;
     case CtrlCommand::TopologyReport:
-        topology_->update_report(config::message_params(message));
+        topology_.update_report(config::message_params(message));
         break;
     case CtrlCommand::ClusterError: {
         auto reason = config::message_params(message).value("reason", "");
@@ -345,12 +293,12 @@ void RelayNode::handle_cluster_message(CtrlCommand command, CtrlMessage message)
             reason = "cluster control failed";
         }
         journal_.record(NodeJournal::Level::Error, "cluster.disconnected", {"Master control unavailable"});
-        nodelink_mgr_->control_failed(reason);
+        nodelink_mgr_.control_failed(reason);
         invalidate_relays(reason);
         break;
     }
     default:
-        control_->handle_cluster(command, std::move(message));
+        control_.handle_cluster(command, std::move(message));
         break;
     }
 }
@@ -374,7 +322,7 @@ void RelayNode::handle_control_message(SessionId id, const ControlSessionPtr &se
             {
                 values["accessor"] = std::string(session->peer());
             }
-            if (cluster_mgr_->send(target, CtrlMessage(command, std::move(values))) !=
+            if (cluster_mgr_.send(target, CtrlMessage(command, std::move(values))) !=
                     ClusterMgr::SendResult::Submitted &&
                 command == CtrlCommand::RelayOpen)
             {
@@ -389,7 +337,7 @@ void RelayNode::handle_control_message(SessionId id, const ControlSessionPtr &se
         }
         return;
     default:
-        if (!control_->handle_client(id, session, command, params))
+        if (!control_.handle_client(id, session, command, params))
         {
             throw std::invalid_argument("Unknown control command: " + message.command);
         }
@@ -491,15 +439,15 @@ void RelayNode::start_relay(std::unique_ptr<NodeSession> relay)
     auto &session = **position;
     asio::co_spawn(control_executor_, session.run(),
                    asio::bind_cancellation_slot(
-                       session.cancellation_slot(), [self = shared_from_this(), position](std::exception_ptr error) {
+                       session.cancellation_slot(), [this, position](std::exception_ptr error) {
                            if (error)
                            {
                                PROXY_ERROR_PRINT("Relay task failed reason=%s", exception_description(error).c_str());
                            }
-                           self->remove_relay(position);
-                           if (self->relay_sessions_.empty())
+                           remove_relay(position);
+                           if (relay_sessions_.empty() && state_.load() == State::Stopping)
                            {
-                               self->relays_done_.cancel();
+                               relays_done_.notify_all();
                            }
                        }));
     rollback.dismiss();
@@ -569,7 +517,7 @@ void RelayNode::handle_relay(CtrlCommand command, const AgentPeer &session, cons
                 values.epoch = config::require_unsigned(params, "epoch", true);
                 const auto &path = values.path;
                 if (path.size() < 2 || path.front() != config_.cluster.node_id ||
-                    values.epoch != topology_->epoch())
+                    values.epoch != topology_.epoch())
                 {
                     throw std::invalid_argument("invalid path or stale epoch");
                 }
@@ -588,7 +536,7 @@ void RelayNode::handle_relay(CtrlCommand command, const AgentPeer &session, cons
                 auto producer = registry_.find_service(service);
                 if (!producer || producer->protocol != protocol)
                 {
-                    throw std::runtime_error(!producer ? relay_reason::service_unavailable : relay_reason::protocol_mismatch);
+                    throw std::runtime_error(!producer ? relay_service_unavailable : relay_protocol_mismatch);
                 }
                 start_relay(std::make_unique<SingleSession>(*this, session, producer->peer, std::move(values),
                                                             std::move(producer->traffic)));
@@ -598,7 +546,7 @@ void RelayNode::handle_relay(CtrlCommand command, const AgentPeer &session, cons
         {
             const std::string_view reason = error.what();
             journal_.record(NodeJournal::Level::Warn, "relay.rejected",
-                            {reason == relay_reason::service_unavailable || reason == relay_reason::protocol_mismatch
+                            {reason == relay_service_unavailable || reason == relay_protocol_mismatch
                                  ? reason : "Relay admission failed",
                              " · ", service, "/", relay_protocol_name(protocol)});
             send_relay_error(session, request, service, protocol, error.what(), multi ? "validate" : "");
@@ -636,7 +584,7 @@ void RelayNode::handle_relay_peer(CtrlCommand command, const CtrlMessage &messag
     try
     {
         const auto protocol = config::message_protocol(params);
-        if (!nodelink_mgr_->egress_ready(event.epoch, event.flow_id, event.source,
+        if (!nodelink_mgr_.egress_ready(event.epoch, event.flow_id, event.source,
                                          protocol == RelayProtocol::Udp ? RelayProtocol::Udp : RelayProtocol::Tcp))
         {
             throw std::runtime_error("flow unavailable or wrong endpoint");
@@ -645,7 +593,7 @@ void RelayNode::handle_relay_peer(CtrlCommand command, const CtrlMessage &messag
         auto service = registry_.find_service(service_name);
         if (!service || service->protocol != protocol)
         {
-            throw std::runtime_error(!service ? relay_reason::service_unavailable : relay_reason::protocol_mismatch);
+            throw std::runtime_error(!service ? relay_service_unavailable : relay_protocol_mismatch);
         }
         RelayRequest request{service_name, protocol};
         request.epoch = event.epoch;
@@ -658,7 +606,7 @@ void RelayNode::handle_relay_peer(CtrlCommand command, const CtrlMessage &messag
     catch (const std::exception &error)
     {
         PROXY_DEBUG_PRINT("Relay peer command=%s reason=%s", message.command.c_str(), error.what());
-        cluster_mgr_->send(event.source, CtrlMessage(CtrlCommand::RelayPeerClose, njson{{"epoch", event.epoch},
+        cluster_mgr_.send(event.source, CtrlMessage(CtrlCommand::RelayPeerClose, njson{{"epoch", event.epoch},
                                                                                         {"flow_id", event.flow_id},
                                                                                         {"stage", "bind"},
                                                                                         {"reason", error.what()}}));
@@ -669,7 +617,7 @@ void RelayNode::invalidate_relays(std::string reason)
 {
     for (const auto &relay : relay_sessions_)
     {
-        relay->invalidate(topology_->epoch(), reason);
+        relay->invalidate(topology_.epoch(), reason);
     }
 }
 
@@ -679,10 +627,9 @@ asio::awaitable<void> RelayNode::stop_relays()
     {
         relay->cancel("control", "node stopping");
     }
-    while (!relay_sessions_.empty())
+    if (!relay_sessions_.empty())
     {
-        relays_done_.expires_at(std::chrono::steady_clock::time_point::max());
-        co_await relays_done_.async_wait(use_nothrow_awaitable);
+        co_await relays_done_.wait();
     }
 }
 
@@ -695,7 +642,7 @@ void RelayNode::send_relay_error(const AgentPeer &route, std::uint64_t request, 
     {
         values["stage"] = stage;
     }
-    if (reason == relay_reason::service_unavailable || reason == relay_reason::protocol_mismatch)
+    if (reason == relay_service_unavailable || reason == relay_protocol_mismatch)
     {
         values["service"] = service;
         values["protocol"] = relay_protocol_name(protocol);
@@ -727,7 +674,7 @@ bool RelayNode::send_relay(const AgentPeer &route, CtrlMessage message)
         return true;
     }
     params["agent_session_id"] = route.session_id;
-    return cluster_mgr_->send(route.node, std::move(message)) == ClusterMgr::SendResult::Submitted;
+    return cluster_mgr_.send(route.node, std::move(message)) == ClusterMgr::SendResult::Submitted;
 }
 
 void RelayNode::handle_cluster_relay(CtrlCommand command, CtrlMessage message)

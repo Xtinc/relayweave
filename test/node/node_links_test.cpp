@@ -2,6 +2,8 @@
 #include "failing_payload_pool.h"
 #include "tls_channel.h"
 #include "node_fixture.h"
+#include <deque>
+#include <functional>
 #include "flow_test_io.h"
 #include <future>
 #include <iostream>
@@ -52,7 +54,9 @@ void integration()
     const auto cp = tcp_port(control);
     const auto tp = tcp_port(data);
     const auto up = udp_port(data);
-    std::vector<std::shared_ptr<RelayNode>> nodes;
+    // Keep replaced nodes alive until the shared workers have drained.
+    std::deque<RelayNode> owners;
+    std::vector<std::reference_wrapper<RelayNode>> nodes;
     std::vector<NodeConfig> configurations;
     for (int i = 0; i < 3; ++i)
     {
@@ -70,8 +74,8 @@ void integration()
                           up};
         config.cluster.network_ports = test_node_address(address);
         config.channel.disconnect_timeout = 100ms;
-        auto node = std::make_shared<RelayNode>(control, transfer, datagram, data, ssl, config);
-        node->start();
+        auto &node = owners.emplace_back(control, transfer, datagram, data, ssl, config);
+        node.start();
         nodes.push_back(node);
         configurations.push_back(config);
     }
@@ -153,7 +157,7 @@ void integration()
             require(bool(alive) && alive.id == live_id, "TCP keepalive lost a healthy channel");
         };
         asio::co_spawn(control, scenario(), asio::use_future).get();
-        nodes[2]->stop();
+        nodes[2].get().stop();
         auto offline = [&]() -> asio::awaitable<void> {
             for (int tries = 0; tries < 100; ++tries)
             {
@@ -167,9 +171,9 @@ void integration()
             throw std::runtime_error("offline member retained a Ready link");
         };
         asio::co_spawn(control, offline(), asio::use_future).get();
-        nodes[0]->stop();
-        nodes[0] = std::make_shared<RelayNode>(control, transfer, datagram, data, ssl, configurations[0]);
-        nodes[0]->start();
+        nodes[0].get().stop();
+        nodes[0] = owners.emplace_back(control, transfer, datagram, data, ssl, configurations[0]);
+        nodes[0].get().start();
         auto new_epoch = [&]() -> asio::awaitable<void> {
             test_node::LinkResult result;
             for (int tries = 0; tries < 350; ++tries)
@@ -185,8 +189,8 @@ void integration()
             // Port mismatch is a prepare error; no data connect should be attempted.
             auto bad = configurations[2];
             bad.cluster.tcp_port = tcp_port(data);
-            nodes[2] = std::make_shared<RelayNode>(control, transfer, datagram, data, ssl, bad);
-            nodes[2]->start();
+            nodes[2] = owners.emplace_back(control, transfer, datagram, data, ssl, bad);
+            nodes[2].get().start();
             test_node::LinkResult mismatch;
             for (int tries = 0; tries < 100; ++tries)
             {
@@ -204,7 +208,7 @@ void integration()
         asio::co_spawn(control, new_epoch(), asio::use_future).get();
         auto in_flight =
             asio::co_spawn(control, test_node::ensure_link(nodes[0], "master", "a", RelayProtocol::Udp), asio::use_future);
-        nodes[0]->stop();
+        nodes[0].get().stop();
         const auto stopped_result = in_flight.get();
         require(bool(stopped_result) || stopped_result.stage == "stop" || stopped_result.stage == "ensure",
                 "stop left an in-flight ensure unresolved");
@@ -215,17 +219,17 @@ void integration()
     }
     for (auto it = nodes.rbegin(); it != nodes.rend(); ++it)
     {
-        (*it)->stop();
+        it->get().stop();
     }
-    work.reset();
     tcp_work.reset();
     udp_work.reset();
     data_work.reset();
     std::cout << "joining executors" << std::endl;
-    c.join();
     t.join();
     u.join();
     d.join();
+    work.reset();
+    c.join();
     std::cout << "integration completed" << std::endl;
     require(control.stopped() && transfer.stopped() && datagram.stopped() && data.stopped(),
             "executor retained tasks after stop");
@@ -241,9 +245,11 @@ void data_failures()
     std::vector<CtrlMessage> events;
     const auto tp = tcp_port(io);
     const auto up = udp_port(io);
-    auto module = std::make_shared<FlowProtocol>(io.get_executor(), io.get_executor(), "a", "127.0.0.1", tp, "127.0.0.1", up);
-    module->links().start();
-    module->activate();
+    NodeJournal journal(io.get_executor());
+    FlowProtocol module(io.get_executor(), io.get_executor(), "a", "127.0.0.1", tp,
+                        "127.0.0.1", up, journal);
+    module.links().start();
+    module.activate();
     auto observe = [&]() -> asio::awaitable<void> {
         try
         {
@@ -296,21 +302,26 @@ void data_failures()
             std::cout << "testing refusal" << std::endl;
             auto refused = parameters(1, "tcp", "127.0.0.1");
             test_flow::prepare_link(module, refused);
-            module->links().connect(1);
-            module->links().connect(1);
+            module.links().connect(1);
+            module.links().connect(1);
             co_await until_error(1);
             std::cout << "testing DNS" << std::endl;
             auto bad_dns = parameters(2, "tcp", "invalid host name !");
             test_flow::prepare_link(module, bad_dns);
-            module->links().connect(2);
+            module.links().connect(2);
             co_await until_error(2);
             require(events.back().params->at("stage") == "resolve", "DNS failure phase lost");
+            require(std::ranges::none_of(events, [](const auto &m) { return m.type() == CtrlCommand::LinkClosed; }),
+                    "failed Link emitted both LinkError and LinkClosed");
 
             // Close before the independently spawned UDP resolver has started.
             auto cancelled = parameters(11, "udp", "invalid host name !");
             test_flow::prepare_link(module, cancelled);
-            module->links().close(11);
+            module.links().close(11);
             co_await pause(20ms);
+            require(std::ranges::count_if(events, [](const auto &m) {
+                        return m.type() == CtrlCommand::LinkClosed && m.params->at("id") == 11;
+                    }) == 1, "ordinary Link close lost or repeated its notification");
             require(std::ranges::none_of(events,
                                          [](const auto &m) {
                                              return m.type() == CtrlCommand::LinkError && m.params->at("id") == 11;
@@ -324,8 +335,8 @@ void data_failures()
             auto missing_ack = parameters(3, "udp", "127.0.0.2");
             test_flow::prepare_link(module, missing_ack);
             co_await pause(100ms);
-            module->links().connect(3);
-            module->links().connect(3);
+            module.links().connect(3);
+            module.links().connect(3);
             std::array<std::uint8_t, 8192> bytes{};
             udp::endpoint source;
             auto size = co_await peer.async_receive_from(asio::buffer(bytes), source, asio::use_awaitable);
@@ -342,7 +353,7 @@ void data_failures()
             wrong["id"] = std::uint64_t(4);
             test_flow::prepare_link(module, wrong);
             co_await pause(100ms);
-            module->links().connect(4);
+            module.links().connect(4);
             size = co_await peer.async_receive_from(asio::buffer(bytes), source, asio::use_awaitable);
             auto attach = decode_ctrl_datagram(
                 std::span(bytes).subspan(8 + LnkFrameHeader::length, size - 8 - LnkFrameHeader::length));
@@ -396,7 +407,7 @@ void data_failures()
                            {"transport", "udp"},
                            {"ttl_ms", 10000U}};
             test_flow::prepare(module, udp_flow);
-            module->commit_flow(24);
+            module.commit_flow(24);
             const auto udp_link_header = DatagramHeader::encode(4);
             // A physically oversized packet cannot be sent: a maximum frame already fills UDP.
             // Exercise both an invalid declared body length and a mismatched wire length instead.
@@ -419,7 +430,7 @@ void data_failures()
             };
             const std::array<std::uint8_t, 1> valid_payload{42};
             co_await send_payload(valid_payload);
-            auto port = std::get<std::shared_ptr<lnk::FlowDatagram>>(co_await test_flow::port(module, 7, 24));
+            auto port = std::get<std::shared_ptr<FlowDatagram>>(co_await test_flow::port(module, 7, 24));
             auto udp_received = co_await port->receive();
             require(std::ranges::equal(udp_received.bytes(), valid_payload),
                     "malformed maximum-size UDP frame entered the flow");
@@ -436,9 +447,9 @@ void data_failures()
                         "reusing the UDP receive array overwrote an earlier delivery");
             }
             // Fail payload allocation, then use an empty packet as a receive-order barrier.
-            const auto original_pool = test_access::FlowProtocol_payload_pool_(*module);
+            const auto original_pool = test_access::FlowProtocol_payload_pool_(module);
             auto failing_pool = std::make_shared<FailingPayloadPool>();
-            test_access::FlowProtocol_payload_pool_(*module) = failing_pool;
+            test_access::FlowProtocol_payload_pool_(module) = failing_pool;
             failing_pool->fail_allocations = true;
             co_await send_payload(valid_payload);
             co_await send_payload({});
@@ -449,8 +460,8 @@ void data_failures()
             auto recovered = co_await port->receive();
             require(std::ranges::equal(recovered.bytes(), valid_payload),
                     "UDP receiver did not recover after payload allocation failure");
-            test_access::FlowProtocol_payload_pool_(*module) = original_pool;
-            module->close_flow(24);
+            test_access::FlowProtocol_payload_pool_(module) = original_pool;
+            module.close_flow(24);
             // Delay Pong 1 until Ping 2 has been sent. An older, unacknowledged Ping
             // still proves liveness; duplicate and unsent sequences must not renew it.
             auto receive_ping = [&]() -> asio::awaitable<LnkFrameHeader> {
@@ -486,7 +497,7 @@ void data_failures()
                         events,
                         [](const auto &m) { return m.type() == CtrlCommand::LinkError && m.params->at("id") == 4; }),
                     "duplicate or unsent Pong renewed the link, or keepalive expiration was missed");
-            module->links().close(4);
+            module.links().close(4);
 
             // Queued datagrams must neither retain a closed link nor target a replacement epoch.
             while (peer.available())
@@ -498,7 +509,7 @@ void data_failures()
                 auto queued_link = parameters(id, "udp", "127.0.0.2");
                 test_flow::prepare_link(module, queued_link);
                 co_await pause(100ms);
-                module->links().connect(id);
+                module.links().connect(id);
                 size = co_await peer.async_receive_from(
                     asio::buffer(bytes), source, asio::cancel_after(1s, asio::use_awaitable));
                 auto identity = *decode_ctrl_datagram(
@@ -516,14 +527,14 @@ void data_failures()
                 queued_flow["request_id"] = id + 20;
                 queued_flow["links"] = std::vector<std::uint64_t>{id};
                 test_flow::prepare(module, queued_flow);
-                module->commit_flow(id + 20);
+                module.commit_flow(id + 20);
                 // No yield between queueing and close: even a directly handed-off send item is still pending.
                 for (int i = 0; i < 3; ++i)
                 {
                     require(test_flow::try_send_data(module, id + 20, true, {43}),
                             "could not queue UDP frame before close");
                 }
-                module->links().close(id);
+                module.links().close(id);
                 if (id == 10)
                 {
                     queued_link["epoch"] = 8;
@@ -538,7 +549,7 @@ void data_failures()
                                                         message.params->at("epoch") == 8;
                                              }),
                         "stale queued UDP frame failed the replacement epoch");
-                module->links().close(id);
+                module.links().close(id);
             }
 
             // A peer can process its connect command before the local command arrives.
@@ -557,8 +568,8 @@ void data_failures()
             require(LnkFrameHeader::decode(std::span(bytes).subspan<8, LnkFrameHeader::length>()).kind ==
                         LnkFrType::Attached,
                     "peer Attach before local connect was not acknowledged");
-            module->links().connect(12);
-            module->links().connect(12);
+            module.links().connect(12);
+            module.links().connect(12);
             size = co_await peer.async_receive_from(asio::buffer(bytes), source,
                                                     asio::cancel_after(1s, asio::use_awaitable));
             require(LnkFrameHeader::decode(std::span(bytes).subspan<8, LnkFrameHeader::length>()).kind ==
@@ -571,7 +582,7 @@ void data_failures()
                                               return m.type() == CtrlCommand::LinkReady && m.params->at("id") == 12;
                                           }) == 1 && peer.available() == 0,
                     "early peer Attach lost progress or duplicate connect resent bootstrap");
-            module->links().close(12);
+            module.links().close(12);
 
             auto inbound = parameters(6, "tcp", "127.0.0.1");
             inbound["left"] = "0";
@@ -605,11 +616,11 @@ void data_failures()
                     "connection refusal automatically retried");
             // The refused target becomes available only for a fresh outer attempt.
             tcp::acceptor target(io, {asio::ip::address_v4::loopback(), refused.at("tcp_port").get<std::uint16_t>()});
-            module->links().connect(1);
+            module.links().connect(1);
             auto fresh_tcp = refused;
             fresh_tcp["id"] = std::uint64_t(8);
             test_flow::prepare_link(module, fresh_tcp);
-            module->links().connect(8);
+            module.links().connect(8);
             auto socket = co_await target.async_accept(asio::use_awaitable);
             auto first_frame = co_await read_ctrl_frame(socket, std::chrono::steady_clock::now() + 1s);
             require(first_frame.params->at("id") == 8, "TCP failure was retried instead of fresh attempt");
@@ -637,7 +648,7 @@ void data_failures()
                        {"transport", "tcp"},
                        {"ttl_ms", unsigned(10000)}};
             test_flow::prepare(module, flow);
-            module->commit_flow(21);
+            module.commit_flow(21);
             auto send = [&](std::uint64_t epoch, std::uint64_t id, bool reverse,
                             BytesBuf body) -> asio::awaitable<void> {
                 const auto header =
@@ -653,15 +664,15 @@ void data_failures()
             auto received = co_await test_flow::receive(module, 7, 21);
             require(received == payload,
                     "wrong direction, unknown identity or stale epoch entered the business flow");
-            module->close_flow(21);
+            module.close_flow(21);
             co_await send(7, 21, false, {96});
             test_flow::prepare(module, flow);
-            module->commit_flow(21);
+            module.commit_flow(21);
             require(co_await test_flow::throws<std::runtime_error>(test_flow::port(module, 7, 21, true)),
                     "retired identity was revived");
             flow["flow_id"] = flow["request_id"] = std::uint64_t(22);
             test_flow::prepare(module, flow);
-            module->commit_flow(22);
+            module.commit_flow(22);
             co_await send(7, 22, false, {42});
             received = co_await test_flow::receive(module, 7, 22);
             require(received == BytesBuf{42}, "late data reached a new flow");
@@ -680,7 +691,7 @@ void data_failures()
             failure = std::current_exception();
         }
         std::cout << "stopping data module" << std::endl;
-        require(co_await module->stop(), "data shutdown failed");
+        require(co_await module.stop(), "data shutdown failed");
         std::cout << "data module stopped" << std::endl;
         if (failure)
         {
@@ -696,13 +707,12 @@ void data_failures()
     require(io.stopped(), "data shutdown left tasks");
     // UDP bind failure must roll back the TCP listener opened immediately before it.
     const auto rollback_port = tcp_port(io);
-    auto failed =
-        std::make_shared<FlowProtocol>(io.get_executor(), io.get_executor(), "rollback", "127.0.0.1", rollback_port,
-                                     "127.0.0.1", up);
+    FlowProtocol failed(io.get_executor(), io.get_executor(), "rollback", "127.0.0.1", rollback_port,
+                        "127.0.0.1", up, journal);
     bool rejected = false;
     try
     {
-        failed->links().start();
+        failed.links().start();
     }
     catch (const asio::system_error &)
     {
@@ -718,30 +728,29 @@ void pending_accept_ownership()
     asio::io_context io(1);
     const auto tp = tcp_port(io);
     const auto up = udp_port(io);
-    auto module = std::make_shared<FlowProtocol>(io.get_executor(), io.get_executor(), "pending", "127.0.0.1", tp,
-                                               "127.0.0.1", up);
-    module->links().start();
-    module->activate();
+    NodeJournal journal(io.get_executor());
+    FlowProtocol module(io.get_executor(), io.get_executor(), "pending", "127.0.0.1", tp,
+                        "127.0.0.1", up, journal);
+    module.links().start();
+    module.activate();
     tcp::socket peer(io);
     const auto scenario = [&]() -> asio::awaitable<void> {
         co_await peer.async_connect({asio::ip::address_v4::loopback(), tp}, asio::use_awaitable);
-        auto &pending = test_access::LnkChannel_accepting_(module->links());
+        auto &pending = test_access::LnkChannel_accepting_(module.links());
         const auto deadline = std::chrono::steady_clock::now() + 1s;
         while (pending.empty() && std::chrono::steady_clock::now() < deadline)
         {
             co_await pause(1ms);
         }
         const bool indexed = pending.size() == 1;
-        const bool stopped = co_await module->stop();
+        const bool stopped = co_await module.stop();
         require(indexed, "unauthenticated socket was not indexed");
         require(stopped && pending.empty(), "bootstrap shutdown retained a borrowed socket");
     };
     auto result = asio::co_spawn(io, scenario(), asio::use_future);
     io.run();
     result.get();
-    const std::weak_ptr<FlowProtocol> lifetime = module;
-    module.reset();
-    require(lifetime.expired() && io.stopped(), "bootstrap task retained its protocol after stop");
+    require(io.stopped(), "bootstrap shutdown left work on the data executor");
 }
 
 // A delayed activation must not revive data tasks after shutdown has completed.
@@ -750,14 +759,15 @@ void delayed_activation()
     asio::io_context io(1);
     const auto tp = tcp_port(io);
     const auto up = udp_port(io);
-    auto module = std::make_shared<FlowProtocol>(io.get_executor(), io.get_executor(), "delayed", "127.0.0.1", tp,
-                                             "127.0.0.1", up);
-    module->links().start();
-    auto stopped = asio::co_spawn(io, module->stop(), asio::use_future);
+    NodeJournal journal(io.get_executor());
+    FlowProtocol module(io.get_executor(), io.get_executor(), "delayed", "127.0.0.1", tp,
+                        "127.0.0.1", up, journal);
+    module.links().start();
+    auto stopped = asio::co_spawn(io, module.stop(), asio::use_future);
     io.run();
     stopped.get();
     io.restart();
-    module->activate();
+    module.activate();
     io.run();
     require(io.stopped(), "late activation retained tasks after shutdown");
     tcp::acceptor rebound(io, {asio::ip::address_v4::loopback(), tp});
@@ -769,27 +779,28 @@ void concurrent_stop()
     asio::io_context io(1);
     const auto tp = tcp_port(io);
     const auto up = udp_port(io);
-    auto module = std::make_shared<FlowProtocol>(io.get_executor(), io.get_executor(), "stopping", "127.0.0.1", tp,
-                                             "127.0.0.1", up);
-    module->links().start();
-    module->activate();
-    module->activate();
+    NodeJournal journal(io.get_executor());
+    FlowProtocol module(io.get_executor(), io.get_executor(), "stopping", "127.0.0.1", tp,
+                        "127.0.0.1", up, journal);
+    module.links().start();
+    module.activate();
+    module.activate();
     asio::cancellation_signal cancellation;
     auto stop_with_cancellation = [&]() -> asio::awaitable<void> {
         // Queue cancellation before stop queues the completion of its pending data operations.
         asio::post(io, [&] { cancellation.emit(asio::cancellation_type::all); });
-        require(co_await module->stop(), "cancelled stop reported a shutdown error");
+        require(co_await module.stop(), "cancelled stop reported a shutdown error");
     };
     auto cancelled = asio::co_spawn(io, stop_with_cancellation(),
                                     asio::bind_cancellation_slot(cancellation.slot(), asio::use_future));
-    auto concurrent = asio::co_spawn(io, module->stop(), asio::use_future);
+    auto concurrent = asio::co_spawn(io, module.stop(), asio::use_future);
     io.run();
     cancelled.get();
     require(concurrent.get(), "concurrent stop reported a shutdown error");
     require(io.stopped(), "concurrent or cancelled stop retained data tasks");
 
     io.restart();
-    auto repeated = asio::co_spawn(io, module->stop(), asio::use_future);
+    auto repeated = asio::co_spawn(io, module.stop(), asio::use_future);
     io.run();
     require(repeated.get(), "repeated stop changed its shutdown result");
     tcp::acceptor rebound(io, {asio::ip::address_v4::loopback(), tp});
@@ -799,7 +810,9 @@ void concurrent_stop()
 void notification_overflow()
 {
     asio::io_context io(1);
-    auto module = std::make_shared<FlowProtocol>(io.get_executor(), io.get_executor(), "a", "127.0.0.1", 1, "127.0.0.1", 1);
+    NodeJournal journal(io.get_executor());
+    FlowProtocol module(io.get_executor(), io.get_executor(), "a", "127.0.0.1", 1,
+                        "127.0.0.1", 1, journal);
     for (std::uint64_t id = 1; id <= 4097; ++id)
     {
         test_flow::prepare(module, njson{{"epoch", std::uint64_t(7)},
@@ -821,7 +834,7 @@ void notification_overflow()
             rejected = std::string(e.what()) == "Node control event queue capacity exceeded";
         }
         require(rejected, "control notification overload was silently discarded");
-        co_await module->stop();
+        co_await module.stop();
     };
     auto result = asio::co_spawn(io, scenario(), asio::use_future);
     io.run();

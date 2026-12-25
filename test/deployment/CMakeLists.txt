@@ -9,6 +9,10 @@ endif()
 
 # OpenSSL selection/configuration also applies to native Windows builds.
 if(Python3_Interpreter_FOUND AND WIN32 AND MSVC)
+    add_test(NAME windows_zip COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/windows_zip_test.py")
+    set_tests_properties(windows_zip PROPERTIES TIMEOUT 200 LABELS "deployment;integration"
+        ENVIRONMENT "CMAKE_GENERATOR=${CMAKE_GENERATOR}")
     add_test(NAME openssl_build COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/openssl_build_test.py")
     set_tests_properties(openssl_build PROPERTIES TIMEOUT 300 LABELS "build;unit"

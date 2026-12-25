@@ -1,69 +1,39 @@
 #include "probe_set.h"
 
-#include "message.h"
+#include "tls_channel.h"
 #include <algorithm>
 
-ProbeSet::ProbeSet(asio::io_context &io) : io_(io), resolver_(io), finished_wait_(io)
+ProbeSet::ProbeSet(asio::io_context &io) : io_(io), resolver_(io)
 {
-    finished_wait_.expires_at(ICMP::Clock::time_point::max());
 }
 
-void ProbeSet::set_targets(Targets targets)
+bool ProbeSet::set_targets(Targets targets)
 {
-    if (targets != targets_)
+    if (targets == targets_)
+        return false;
+
+    // Hide removed or changed identities immediately, while DNS is still pending.
+    // Keep the IP keys so an identity-only update can reuse the running probes.
+    for (auto &[_, ids] : resolved_)
     {
-        // Hide removed or changed identities immediately, while DNS is still pending.
-        // Keep the IP keys so an identity-only update can reuse the running probes.
-        for (auto &[_, ids] : resolved_)
-        {
-            std::erase_if(ids, [&](const std::string &id) {
-                const auto previous = targets_.find(id);
-                const auto next = targets.find(id);
-                if (previous != targets_.end() && next != targets.end() && previous->second == next->second)
-                {
-                    return false;
-                }
-                addresses_.erase(id);
-                return true;
-            });
-        }
-        targets_ = std::move(targets);
-        ++revision_;
+        std::erase_if(ids, [&](const std::string &id) {
+            const auto previous = targets_.find(id);
+            const auto next = targets.find(id);
+            if (previous != targets_.end() && next != targets.end() && previous->second == next->second)
+                return false;
+            addresses_.erase(id);
+            return true;
+        });
     }
+    targets_ = std::move(targets);
+    ++revision_;
+    return true;
 }
 
 asio::awaitable<bool> ProbeSet::refresh()
 {
-    return asio::co_spawn(io_, refresh_on_executor(), asio::use_awaitable);
-}
-
-asio::awaitable<bool> ProbeSet::refresh_on_executor()
-{
-    if (refreshing_)
-    {
-        throw std::logic_error("ProbeSet refresh must not overlap another refresh");
-    }
-    refreshing_ = true;
-    bool result;
-    try
-    {
-        result = co_await refresh_targets();
-    }
-    catch (...)
-    {
-        refreshing_ = false;
-        notify_finished();
-        throw;
-    }
-    refreshing_ = false;
-    notify_finished();
-    co_return result;
-}
-
-asio::awaitable<bool> ProbeSet::refresh_targets()
-{
     using namespace std::chrono_literals;
-    if (state_ != State::Open)
+    if (stopped_)
     {
         co_return true;
     }
@@ -71,6 +41,11 @@ asio::awaitable<bool> ProbeSet::refresh_targets()
     {
         co_return true;
     }
+    if (refreshing_)
+        throw std::logic_error("ProbeSet refresh must not overlap another refresh");
+    refreshing_ = true;
+    ScopeGuard finish([this] { refreshing_ = false; });
+
     const auto revision = revision_;
     const auto targets = targets_; // DNS may suspend while set_targets replaces the input.
     std::map<asio::ip::address_v4, std::vector<std::string>> resolved;
@@ -84,9 +59,9 @@ asio::awaitable<bool> ProbeSet::refresh_targets()
         {
             const auto [resolve_error, endpoints] = co_await resolver_.async_resolve(
                 asio::ip::tcp::v4(), host, "0", asio::cancel_after(1s, asio::as_tuple(asio::use_awaitable)));
-            if (state_ != State::Open || revision != revision_)
+            if (stopped_ || revision != revision_)
             {
-                co_return state_ != State::Open;
+                co_return stopped_;
             }
             if (resolve_error || endpoints.empty())
             {
@@ -118,24 +93,22 @@ asio::awaitable<bool> ProbeSet::refresh_targets()
             history_ = icmp_->history();
             icmp_.reset();
         }
-        if (state_ != State::Open || revision != revision_)
+        if (stopped_ || revision != revision_)
         {
-            co_return state_ != State::Open;
+            co_return stopped_;
         }
         std::erase_if(history_, [&](const auto &entry) { return !resolved.contains(entry.first); });
         if (!resolved.empty())
         {
-            std::vector<asio::ip::address_v4> addresses;
+            std::vector<asio::ip::address_v4> destinations;
+            destinations.reserve(resolved.size());
             for (const auto &[address, _] : resolved)
-            {
-                addresses.push_back(address);
-            }
+                destinations.push_back(address);
             icmp_.emplace(io_, 1s, LinkQuality::scoring_timeout);
-            bool started = false;
             try
             {
-                icmp_->run(std::move(addresses), history_);
-                started = true;
+                icmp_->run(std::move(destinations), history_);
+                history_.clear();
             }
             catch (const std::exception &exception)
             {
@@ -145,16 +118,7 @@ asio::awaitable<bool> ProbeSet::refresh_targets()
                     PROXY_DEBUG_PRINT("Probe unavailable ICMP reason=%s retry=next poll", exception.what());
                 else
                     PROXY_ERROR_PRINT("Probe failed ICMP reason=%s retry=next poll", exception.what());
-            }
-            if (!started)
-            {
-                // run may have started some coroutines; always drain before destroying their owner.
-                co_await icmp_->close();
                 icmp_.reset();
-            }
-            else
-            {
-                history_.clear();
             }
         }
     }
@@ -162,13 +126,13 @@ asio::awaitable<bool> ProbeSet::refresh_targets()
     addresses_ = std::move(addresses);
     applied_revision_ = revision;
     retry_resolution_ = retry;
-    co_return state_ != State::Open || revision == revision_;
+    co_return true;
 }
 
 std::vector<ProbeSet::Metric> ProbeSet::metrics() const
 {
     std::vector<Metric> result;
-    if (state_ != State::Open || !icmp_)
+    if (stopped_ || !icmp_)
     {
         return result;
     }
@@ -190,7 +154,7 @@ std::vector<ProbeSet::Metric> ProbeSet::metrics() const
 std::optional<ICMP::Metrics> ProbeSet::metric(const std::string &node) const
 {
     const auto found = addresses_.find(node);
-    if (state_ != State::Open || !icmp_ || found == addresses_.end())
+    if (stopped_ || !icmp_ || found == addresses_.end())
     {
         return std::nullopt;
     }
@@ -199,65 +163,10 @@ std::optional<ICMP::Metrics> ProbeSet::metric(const std::string &node) const
 
 void ProbeSet::stop()
 {
-    if (state_ == State::Open)
-    {
-        state_ = State::Stopping;
-    }
+    if (stopped_)
+        return;
+    stopped_ = true;
     resolver_.cancel();
-}
-
-asio::awaitable<void> ProbeSet::close()
-{
-    // Owner destruction must wait for the drain even if the caller is cancelled.
-    co_await asio::this_coro::reset_cancellation_state(asio::disable_cancellation());
-    co_await asio::co_spawn(io_, close_on_executor(), asio::use_awaitable);
-}
-
-asio::awaitable<void> ProbeSet::close_on_executor()
-{
-    if (state_ == State::Closed)
-    {
-        co_return;
-    }
-    if (state_ == State::Closing)
-    {
-        while (state_ == State::Closing)
-        {
-            const auto [error] = co_await finished_wait_.async_wait(asio::as_tuple(asio::use_awaitable));
-            if (error && error != asio::error::operation_aborted)
-            {
-                throw asio::system_error(error, "ProbeSet close wait failed");
-            }
-        }
-        co_return;
-    }
-    stop();
-    state_ = State::Closing;
-    while (refreshing_)
-    {
-        const auto [error] = co_await finished_wait_.async_wait(asio::as_tuple(asio::use_awaitable));
-        if (error && error != asio::error::operation_aborted)
-        {
-            throw asio::system_error(error, "ProbeSet refresh shutdown wait failed");
-        }
-    }
     if (icmp_)
-    {
-        co_await icmp_->close();
-        icmp_.reset();
-    }
-    history_.clear();
-    state_ = State::Closed;
-    notify_finished();
-}
-
-void ProbeSet::notify_finished() noexcept
-{
-    try
-    {
-        finished_wait_.cancel();
-    }
-    catch (...)
-    {
-    }
+        icmp_->stop();
 }

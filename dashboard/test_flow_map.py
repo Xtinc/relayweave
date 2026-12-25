@@ -192,6 +192,7 @@ class FlowMapTest(unittest.TestCase):
                         "c": [half("egress", 1)]}).snapshot(True)
         renderer = FlowMapRenderer()
         topology = self.diagnostic_topology()
+        topology["links"][0]["mtu"] = 1300
         result = renderer.render(view, topology=topology)
         self.assertEqual(result["flow_count"], 1)
         self.assertEqual(len(result["links"]), 3)
@@ -202,6 +203,8 @@ class FlowMapTest(unittest.TestCase):
         self.assertEqual(by_pair["c", "a"]["route_ids"], [])
         self.assertEqual(by_pair["a", "b"]["route_ids"], [])
         self.assertEqual(by_pair["a", "c"]["rtt_ms"], 25)
+        self.assertEqual(by_pair["a", "c"]["mtu"], 1300)
+        self.assertIsNone(by_pair["c", "a"].get("mtu"))
         self.assertEqual(by_pair["a", "c"]["loss_rate"], .02)
         ns = {"s": "http://www.w3.org/2000/svg"}
         svg = ET.fromstring(result["svg"])
@@ -384,6 +387,21 @@ class FlowMapTest(unittest.TestCase):
         changed = renderer.render(view)
         self.assertIs(renderer._geometry, geometry)
         self.assertTrue(all(track["width"] == 4 for track in changed["shared_tracks"]))
+
+    def test_browser_centerlines_keep_lane_inputs_and_skip_replaced_paths(self):
+        view = collect({"a": [single(1), single(2, protocol="udp")]}).snapshot(True)
+        renderer = FlowMapRenderer()
+        full = renderer.render(view)
+        browser = renderer.render(view, centerlines=True)
+        self.assertEqual(browser["shared_tracks"], full["shared_tracks"])
+        svg = ET.fromstring(full["svg"])
+        # Removing only the paths drawn by the browser must yield the same SVG.
+        for group in svg.iter():
+            for child in list(group):
+                if child.get("class") in {"flow-track", "flow-band", "flow-focus-path"}:
+                    group.remove(child)
+        self.assertEqual(ET.tostring(svg), ET.tostring(ET.fromstring(browser["svg"])))
+        self.assertEqual(renderer.render(view)["svg"], full["svg"])
 
     def test_overlapping_tracks_are_merged_instead_of_drawn_on_top_of_each_other(self):
         ingress_a = half("ingress", 1, path=["aliyun-1", "awsyun-1"])
@@ -606,7 +624,8 @@ class FlowMapTest(unittest.TestCase):
 
     def test_metro_tracks_are_orthogonal_with_every_turn_rounded(self):
         for start, end in (((0, 0), (300, 0)), ((100, 100), (100, 400)), ((50, 60), (400, 350))):
-            path, points = _metro_path(start, end, [])
+            points = _metro_path(start, end, [], [])
+            path = _rounded_path(points)
             self.assertNotIn(" C", path)
             self.assertEqual(path.count(" Q"), len(points) - 2)
             self.assertTrue(all(a[0] == b[0] or a[1] == b[1] for a, b in zip(points, points[1:])))
@@ -623,7 +642,7 @@ class FlowMapTest(unittest.TestCase):
         self.assertEqual(_rounded_path(clean).count(" Q"), 1)
 
     def test_metro_tracks_pass_around_unrelated_node_symbols(self):
-        _, points = _metro_path((0, 0), (300, 0), [(150, 0, 36)])
+        points = _metro_path((0, 0), (300, 0), [(150, 0, 36)], [])
         for a, b in zip(points, points[1:]):
             x = max(min(150, max(a[0], b[0])), min(a[0], b[0]))
             y = max(min(0, max(a[1], b[1])), min(a[1], b[1]))

@@ -69,10 +69,11 @@ include(cmake/Packaging.cmake)
                         ['dpkg-deb', '-f', str(package), 'Depends'], text=True).strip()
                     names = {item.strip().split()[0] for item in dependencies.split(',')}
                     if component == 'dashboard':
-                        self.assertEqual(names, {'systemd', 'adduser', 'python3', 'python3-flask',
+                        self.assertEqual(names, {'systemd', 'unzip', 'adduser', 'python3', 'python3-flask',
                                                  'python3-cbor2', 'python3-waitress'})
                     else:
-                        self.assertEqual(names, {'systemd', 'libc6'})
+                        self.assertEqual(names, {'systemd', 'libc6'} if component == 'proxy'
+                                         else {'systemd', 'libc6', 'unzip'})
                     contents = subprocess.check_output(['dpkg-deb', '--contents', str(package)], text=True)
                     self.assertNotIn('/usr/share/doc/', contents)
                     self.assertNotIn('requirements.txt', contents)
@@ -173,13 +174,12 @@ fi
             ])
         return calls
 
-    def test_first_install_enables_without_starting(self):
+    def test_first_install_does_not_enable_or_start(self):
         for role in ('node', 'agent', 'proxy', 'dashboard'):
             with self.subTest(role=role):
                 result, calls = self.configure(role)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(calls, self.expected_reload_calls(role) +
-                                 [f'enable relayweave-{role}.service'])
+                self.assertEqual(calls, self.expected_reload_calls(role))
 
     def test_upgrade_and_reinstall_preserve_service_state(self):
         for role in ('node', 'agent', 'proxy', 'dashboard'):

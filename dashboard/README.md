@@ -17,7 +17,9 @@ browser dashboard.
 | `history_store.py`  | SQLite persistence and time-range/downsampled chart queries. |
 | `ip_location.py`    | Background public-IP geolocation, UNECE UN/LOCODE matching, and persistent caches. |
 | `dashboard.py`      | Single-process Waitress/Flask service: serves the page and `/api/snapshot`. |
-| `templates/dashboard.html` | Single-page dashboard: service traffic table, Node health metrics, queue-delay and per-service bandwidth charts. |
+| `templates/dashboard.html` | Page markup and initial theme selection. Flask includes the stylesheet and scripts in the same response. |
+| `templates/dashboard.css`, `templates/dashboard.js` | Page styles, polling, charts and interactive views. |
+| `templates/flow_lanes.js` | Parallel route geometry shared by the browser and lane tests. |
 
 Browser responses negotiate gzip through the standard `Accept-Encoding`
 header.  The first `/api/snapshot` request returns the selected history
@@ -49,15 +51,16 @@ schema detection or migration. New history survives normal restarts.
 - **Transport**: TCP → mutual TLS. The server runs
   `verify_peer | verify_fail_if_no_peer_cert`, so the client **must** present a
   certificate signed by the server's `client-ca.pem`. The client verifies the
-  server against `server-ca.pem`, and verifies its identity against
-  `server.host`. SNI is controlled separately by `certificate.server_name`.
+  server against `server-ca.pem`. The Dashboard passes `certificate.server_name`
+  to Python TLS for identity verification, falling back to `server.host` when
+  the setting is empty or omitted. The C++ Agent always verifies `server.host`.
 - **Frame**: `struct { uint32_be length; uint8_t payload[length]; }`, length in
   `[1, 64 KiB]`.
 - **Payload**: CBOR object `{"command": str, "params": obj?}` (nlohmann::json
   `to_cbor`).
-- **Heartbeat**: the server sends `ping` every `heartbeat_interval_ms` (5s) and
-  drops the channel after `heartbeat_timeout_ms` (20s) of silence. The client
-  replies `pong` to each `ping`.
+- **Heartbeat**: the Node sends `ping` every `heartbeat_interval_ms` (5s by default).
+  Each complete inbound frame refreshes its `heartbeat_timeout_ms` deadline
+  (30s by default, 20s in the example). The client replies `pong` to each `ping`.
 - **Commands used here**:
   - `server.identify {}` → `server.identified {node_id, network_ports}`. This handshake is
     completed before cluster polling starts.
@@ -94,16 +97,18 @@ Dashboard must be upgraded together; the former business pagination fields are r
 
 The Cluster Master publishes the current member list. Every Node probes the
 other advertised IPv4 endpoints once per second, maintains RTT, jitter, and
-loss EMA locally, and reports only that summary plus the existing control,
-TCP, and UDP executor queue delays every five seconds. The Master replaces a
-complete versioned snapshot after membership or report changes; raw ICMP
-samples are not centralized.
+loss EMA locally, and reports link summaries, estimated IPv4 path MTU,
+available bandwidth fraction and control, TCP and UDP queue delays every
+five seconds. Membership and report changes invalidate the snapshot.
+The Master builds the next version on demand when a query arrives.
 
 Overview shows cluster status, current alerts, the flow map and history charts.
 Topology expands the map. Analytics groups
 the charts, a directed link matrix and the five largest traffic contributors.
-The matrix supports RTT, jitter, loss and quality score. Its cell colors always
-reflect overall link health. Select a cell to open both link directions.
+The matrix supports RTT, jitter, loss, PMTU and quality score. Deeper blue means
+a higher value of the selected metric within the current snapshot. The legend
+shows the measured range. Amber, red and gray dots mark warning, critical and
+unknown link health independently of that metric. Select a cell to open both link directions.
 Services lists all registrations and Events provides the searchable journal.
 The Node picker belongs to the queue chart; the header identifies the collection
 entry. The map shows established TCP/TLS/UDP businesses, independently of the
@@ -116,10 +121,19 @@ Snapshot and source-report ages must remain below 15 seconds, and link age below
 
 ## Node event journal
 
-Each RelayNode owns a [NodeJournal](../node/inc/node_journal.h) on its control
+Each RelayNode owns a [NodeJournal](../protocol/inc/node_journal.h) on its control
 executor. Its fixed 256-entry memory ring is independent of the normal log level.
 It records startup, cluster connection and membership changes, service registration,
 rejection and removal, control failures, relay admission and execution errors.
+All four TCP listeners report new bans as `blacklist.ban` (warning), with the
+listener name, source IP, failure count and initial number of one-minute rounds.
+Repeated blocked connections extend the ban without creating more events.
+When a listener cannot track a new IP because its blacklist is full, it reports
+`blacklist.full` (error) once per round with the listener name and capacity.
+Agent data and NodeLink TCP post blacklist events directly to the journal's
+control executor. These events do not consume Link or Flow notification slots.
+Each registration batch with failures produces one `service.rejected` event for the
+first rejection encountered. The Agent receives every failure in `service.result`.
 Local topology reports sample bandwidth, queue and ICMP health every five seconds.
 These metrics generate events when severity changes, including recovery.
 Routine transfers and polling generate no journal entries.
@@ -264,9 +278,10 @@ SVG. [`test_flow_map.py`](test_flow_map.py) checks the following contracts:
 
 #### Interactive route lanes
 
-The browser uses the server's centerlines and route IDs to lay out parallel
-lanes in [dashboard.html](templates/dashboard.html). The widths and shares in
-steps 5 and 6 describe the original SVG and remain available in the API.
+The browser requests `flow_centerlines=1` and uses the server's centerlines and
+route IDs to lay out parallel lanes in [flow_lanes.js](templates/flow_lanes.js).
+This skips server rendering of color bands and selection paths. The default
+API response still includes the full SVG with the widths and shares in steps 5 and 6.
 
 - Join matching routes on the same axis at all vertices, including interior
   branches and stations. Each route keeps one transverse coordinate for the
@@ -355,7 +370,7 @@ ICMP probing by Nodes and Agents requires `CAP_NET_RAW`. Their packaged services
 retain it in both AmbientCapabilities and CapabilityBoundingSet, and installation
 and provisioning check the effective capability. The Dashboard itself needs no raw
 socket capability. Quality and route design is documented in
-[RelayWeave 设计](../docs/RelayWeave设计.md#4-路由面测量拓扑与路径决策).
+[RelayWeave 设计](../docs/RelayWeave设计.md#4-路由面链路测量与路径决策).
 
 ## 独立服务部署
 
@@ -386,7 +401,7 @@ sudo apt install ./build-package/packages/relayweave-dashboard_*_all.deb
 cpack --config build/CPackConfig.cmake -G DEB -D CPACK_COMPONENTS_ALL=dashboard
 ```
 
-此包安装 `relayweave-dashboard.service`、专用系统用户 `relayweave-dashboard` 和 Python 代码，运行时使用系统的 `/usr/bin/python3` 和发行版提供的 Flask、cbor2、Waitress，不绑定构建机器上的 Python 版本；不安装或修改 Node/Agent 配置。首次安装会启用开机启动，但不会立即启动；先完成配置和证书准备。升级或重复安装不启动或重启看板服务，也不改变原有开机启动设置。软件文件在安装时更新；需要加载新程序时执行 `sudo systemctl restart relayweave-dashboard`，或等待下次开机启动服务。
+此包安装 `relayweave-dashboard.service`、专用系统用户 `relayweave-dashboard` 和 Python 代码，运行时使用系统的 `/usr/bin/python3` 和发行版提供的 Flask、cbor2、Waitress，不绑定构建机器上的 Python 版本；不安装或修改 Node/Agent 配置。首次安装不启用开机启动，也不启动服务。先完成配置和证书准备。升级或重复安装不启动或重启看板服务，也不改变原有开机启动设置。软件文件在安装时更新；需要加载新程序时执行 `sudo systemctl restart relayweave-dashboard`，或等待下次开机启动服务。
 
 | 内容 | 路径 |
 |---|---|
@@ -401,18 +416,18 @@ cpack --config build/CPackConfig.cmake -G DEB -D CPACK_COMPONENTS_ALL=dashboard
 
 采集连接和 TLS 握手超时均默认为 5 秒，示例省略对应字段。证书用于采集连接的 mTLS 认证，即使连接同机 Node 也需要保留。
 
-Dashboard 与 Node、Agent 共用 `scripts/provision_relayweave.sh`，Deb 将同一脚本安装为 `relayweave-provision-dashboard`，不增加专用脚本或证书格式。直接复用签发脚本生成的 `client.tar.gz`，包内仅含 `server-ca.pem`、`shared-client.pem`、`shared-client.key`，不需要解压或额外提供 `client-ca.pem`。也可安装由同一 Client CA 签发、采用相同三文件格式的专用客户端证书包；Dashboard 只建立控制 mTLS 采集连接，无需与发布网页的 Agent 使用相同私钥。
+Dashboard 与 Node、Agent 共用 `scripts/provision_relayweave.sh`，Deb 将同一脚本安装为 `relayweave-provision-dashboard`，不增加专用脚本或证书格式。与 Agent 共用签发脚本生成的 `deploy/client.zip`（兼容旧版 `client.tar.gz`），包内仅含 `server-ca.pem`、`shared-client.pem`、`shared-client.key`，不需要解压或额外提供 `client-ca.pem`。也可安装由同一 Client CA 签发、采用相同三文件格式的专用客户端证书包；Dashboard 只建立控制 mTLS 采集连接，无需与发布网页的 Agent 使用相同私钥。
 
 与其他 Deb 随附的部署工具一致，必须通过参数指定操作，不读取交互输入或请求确认。缺少操作参数时显示用法并退出，`--help` 查看参数。校验并安装证书，然后手动启动服务：
 
 ```bash
-relayweave-provision-dashboard --install-certs ./client.tar.gz --dry-run
-sudo relayweave-provision-dashboard --install-certs ./client.tar.gz
-sudo systemctl start relayweave-dashboard
+relayweave-provision-dashboard --install-certs ./client.zip --dry-run
+sudo relayweave-provision-dashboard --install-certs ./client.zip
+sudo systemctl enable --now relayweave-dashboard
 curl http://127.0.0.1:5000/api/health
 ```
 
-安装和更新使用同一条命令；更新后执行 `sudo systemctl restart relayweave-dashboard` 加载。证书操作不修改 JSON，也不启动、停止或重启服务。`--remove-certs` 备份并移除证书，`--cert-dir DEST` 可自定义目标目录，配置中的路径须同步调整。默认安装到独立的 `/etc/relayweave/dashboard-certs/`，目录为 `root:relayweave-dashboard`、`0750`，公钥证书为 `0644`，私钥为 `0640`。同机 Agent 仍使用自己的证书目录和权限。
+安装和更新使用同一条命令；更新后执行 `sudo systemctl restart relayweave-dashboard` 加载。证书操作不修改 JSON，也不启动、停止或重启服务。`--remove-certs` 备份并移除证书，`--cert-dir DEST` 可自定义目标目录，配置中的路径须同步调整。默认安装到独立的 `/etc/relayweave/dashboard-certs/`，目录为 `root:relayweave-dashboard`、`0750`，公钥证书为 `0644`，私钥为 `0640`。同机 Agent 仍使用自己的证书目录和权限。示例 JSON 中的 `dashboard-certs/` 相对于 `dashboard.json` 所在目录，原有绝对路径也可使用。
 
 工具默认只检查文件清单、非空和目标路径，不依赖系统 `openssl`；客户端证书内容由签发端验证。显式添加 `--verify-certs` 可使用系统 `openssl` 检查有效期、用途和私钥匹配，与 Agent 一致。覆盖或移除前备份到 `/var/backups/relayweave/dashboard-<UTC时间>-<随机后缀>/`，失败时尝试恢复。源码中用 `bash scripts/provision_relayweave.sh dashboard ...` 调用相同流程；新参数需使用更新后的脚本或 Deb。`--dry-run` 不修改文件或服务，也不检查安装后的权限和采集连接。
 
@@ -558,12 +573,10 @@ The backend returns every topology member with its queue history even before a
 service report arrives. Uptime is unknown and the service list is empty until
 that report is received; the frontend uses this complete Node view directly.
 
-The dashboard uses a categorical palette, thin 2px lines, 8px end-markers,
-hairline gridlines, a crosshair tooltip, a legend for ≥2 series, a table
-view, and light/dark/auto themes. The realtime bandwidth chart uses palette
-slots 5 (blue = RX) and 6 (purple = TX). A
-per-service dropdown picks which service's history to plot, and the same
-RX/TX color pairing carries to the service table's rate columns so identity
-stays consistent across the table and the chart.
+The dashboard supports light, dark and automatic themes. Charts use smooth
+curves bounded by adjacent sample values. The crosshair and tooltip show the
+nearest recorded sample. Blue identifies RX and slate identifies TX across
+the bandwidth chart, traffic ranking and service table. In the ranking,
+diagonal stripes also distinguish TX.
 
 Topology Node 地址宣告使用 `network_ports` 数组，Dashboard 校验报文结构并显示 `default` 地址，地址有效性由 Node 校验。升级时须同步升级 Node/Agent；不接受旧单地址宣告。

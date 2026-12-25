@@ -11,6 +11,7 @@
 #include <stdexcept>
 
 TEST_MEMBER(ProbeSet, targets_)
+TEST_MEMBER(AgentRouting, path_cache_)
 TEST_MEMBER(AgentRouting, path_available)
 TEST_MEMBER(AgentRouting, snapshot_)
 
@@ -46,10 +47,10 @@ Json node(std::string id, std::string address)
 {
     return {{"node_id", std::move(id)}, {"network_ports", test_node_address(std::move(address)).to_params().at("network_ports")}, {"report_age_ms", 0u}};
 }
-std::optional<RouteGraph::Path> calculate_path(test_routing::Fixture &routing, std::string_view destination,
+std::optional<RouteGraph::Path> calculate_path(asio::io_context &io, AgentRouting &routing, std::string_view destination,
                                      std::span<const RouteGraph::Entry> access, AgentRouting::Clock::time_point now)
 {
-    test_routing::set_measurements(routing, routing.io, access);
+    test_routing::set_measurements(routing, io, access);
     return test_access::AgentRouting_best_path(routing, std::string(destination), now);
 }
 
@@ -69,7 +70,8 @@ template <typename Fn> void rejects(Fn function, const char *reason)
 
 void test_network_selection(asio::io_context &io)
 {
-    test_routing::Fixture routing(io, 4, "vpc-a");
+    const AgentConfig config{.network_label = "vpc-a"};
+    AgentRouting routing(io, config);
     const auto now = AgentRouting::Clock::now();
     auto a = node("A", "192.0.2.1");
     a.update(test_node_address({{"default", "192.0.2.1"}, {"vpc-a", "192.168.1.1"}}).to_params());
@@ -79,26 +81,26 @@ void test_network_selection(asio::io_context &io)
     topology["created_age_ms"] = 0u;
     routing.set_required_targets({{"A", "192.0.2.99"}});
     routing.begin_request(1, now);
-    auto changes = routing.accept_snapshot(topology, now, "A");
-    require(changes && changes->targets && changes->sessions,
+    auto actions = routing.accept_snapshot(topology, now, "A");
+    require(actions && actions->refresh_probes && actions->revalidate_sessions,
             "First snapshot missed probe or session work");
     const auto &targets = test_access::ProbeSet_targets_(test_access::AgentRouting_probes_(routing));
     require(targets.at("A") == "192.168.1.1" && targets.at("B") == "192.168.1.2",
             "Stale discovery or primary host overrode selected topology addresses");
     const std::vector<RouteGraph::Entry> initial{{"A", 1.0}};
-    test_routing::set_measurements(routing, routing.io, initial);
+    test_routing::set_measurements(routing, io, initial);
     const ServiceKey service{"network-test", RelayProtocol::Tcp};
     require(routing.select_path(service, "B", {}) == std::vector<std::string>({"A", "B"}), "Initial path not cached");
     topology["request_id"] = 2u;
     topology["snapshot_version"] = 2u;
     topology["nodes"][1]["network_ports"][1]["address"] = "192.168.1.3";
     routing.begin_request(2, now);
-    changes = routing.accept_snapshot(topology, now, "A");
-    require(changes && changes->targets && !changes->sessions &&
+    actions = routing.accept_snapshot(topology, now, "A");
+    require(actions && actions->refresh_probes && !actions->revalidate_sessions &&
                 targets.at("B") == "192.168.1.3",
             "Selected address update did not replace the probe target");
     const std::vector<RouteGraph::Entry> changed{{"A", 1.0}, {"B", 0.1}};
-    test_routing::set_measurements(routing, routing.io, changed);
+    test_routing::set_measurements(routing, io, changed);
     require(routing.select_path(service, "B", {}) == std::vector<std::string>({"B"}),
             "Selected address change retained the old cached path");
     topology["request_id"] = 3u;
@@ -108,46 +110,65 @@ void test_network_selection(asio::io_context &io)
     require(routing.accept_snapshot(topology, now, "A") && targets.at("B") == "192.0.2.2",
             "Missing Agent label did not fall back to default");
 
-    const auto update = [&](unsigned version) {
+    const auto update = [&](unsigned version, std::string_view primary = "A") {
         const auto request = topology["request_id"].get<unsigned>() + 1;
         topology["request_id"] = request;
         topology["snapshot_version"] = version;
         routing.begin_request(request, now);
-        changes = routing.accept_snapshot(topology, now, "A");
-        require(changes.has_value(), "Snapshot update rejected");
+        actions = routing.accept_snapshot(topology, now, primary);
+        require(actions.has_value(), "Snapshot update rejected");
     };
     topology["links"][0]["age_ms"] = 500u;
     update(4);
-    require(!changes->targets && !changes->sessions, "Metric update scheduled probe or session work");
+    require(!actions->refresh_probes && !actions->revalidate_sessions, "Metric update scheduled probe or session work");
     topology["epoch"] = 12u;
     update(4);
-    require(!changes->targets && changes->sessions, "Epoch change missed session revalidation");
+    require(!actions->refresh_probes && actions->revalidate_sessions, "Epoch change missed session revalidation");
     topology["nodes"].push_back(node("C", "192.0.2.3"));
     update(5);
-    require(changes->targets && !changes->sessions, "Node addition needlessly invalidated sessions");
+    require(actions->refresh_probes && !actions->revalidate_sessions, "Node addition needlessly invalidated sessions");
     topology["nodes"].erase(2);
     update(6);
-    require(changes->targets && changes->sessions, "Node removal missed session revalidation");
+    require(actions->refresh_probes && actions->revalidate_sessions, "Node removal missed session revalidation");
     routing.set_required_targets({{"late-service", "192.0.2.9"}});
     update(6);
-    require(changes->targets && changes->sessions && !targets.contains("late-service"),
+    require(actions->refresh_probes && actions->revalidate_sessions && !targets.contains("late-service"),
             "Missing late discovery survived target reconciliation");
     update(6);
-    require(!changes->targets && !changes->sessions, "Pruned location triggered repeated reconciliation");
+    require(!actions->refresh_probes && !actions->revalidate_sessions,
+            "Pruned location triggered repeated reconciliation");
     routing.set_required_targets({{"primary", "192.0.2.5"}, {"B", "192.0.2.2"}});
     topology["nodes"].erase(1);
     topology["links"] = Json::array();
-    topology["request_id"] = 100u;
-    topology["snapshot_version"] = 100u;
-    routing.begin_request(100, now);
-    changes = routing.accept_snapshot(topology, now, "primary");
-    require(changes && changes->targets && changes->sessions &&
+    update(7, "primary");
+    require(actions->refresh_probes && actions->revalidate_sessions &&
                 targets.contains("primary") && !targets.contains("B"), "Removal lost primary or retained stale service");
+
+    // The connected primary remains a target whether or not it appears in the snapshot.
+    topology["nodes"].push_back(node("primary", "192.0.2.5"));
+    update(8, "primary");
+    require(!actions->refresh_probes && !actions->revalidate_sessions, "Known primary triggered redundant work");
+    auto &cache = test_access::AgentRouting_path_cache_(routing);
+    cache.put("A", {"A"}, now);
+    require(!routing.set_required_targets({{"primary", "192.0.2.5"}, {"A", "192.0.2.99"}}),
+            "A discovery address masked by the snapshot triggered a probe refresh");
+    require(cache.get("A", now), "A masked discovery address cleared the path cache");
+    require(!routing.set_required_targets({{"primary", "192.0.2.5"}}) && cache.get("A", now),
+            "Removing a masked discovery address invalidated the route");
+    topology["nodes"].erase(1);
+    update(9, "primary");
+    require(!actions->refresh_probes && actions->revalidate_sessions && targets.contains("primary"),
+            "Unchanged probe targets suppressed session revalidation");
+    require(!cache.get("A", now), "Node removal retained cached routes");
+    cache.put("A", {"A"}, now);
+    require(routing.set_required_targets({{"primary", "192.0.2.6"}}) && !cache.get("A", now),
+            "A change to the effective probe address retained cached routes");
 }
 
 void test_bandwidth(asio::io_context &io)
 {
-    test_routing::Fixture routing(io, 4);
+    const AgentConfig defaults;
+    AgentRouting routing(io, defaults);
     auto topology = snapshot(1,
         Json::array({node("A", "192.0.2.1"), node("B", "192.0.2.2"),
                      node("C", "192.0.2.3"), node("D", "192.0.2.4")}),
@@ -164,14 +185,14 @@ void test_bandwidth(asio::io_context &io)
     };
     const std::vector<RouteGraph::Entry> access{{"A", 3.0}, {"D", 50.0}};
     apply();
-    require(calculate_path(routing, "D", access, at(0))->cost == 9.0, "Idle bandwidth changed route cost");
+    require(calculate_path(io, routing, "D", access, at(0))->cost == 9.0, "Idle bandwidth changed route cost");
     topology["nodes"][1]["available"] = 0.5;
     apply();
-    require(calculate_path(routing, "D", access, at(0))->nodes == std::vector<std::string>({"A", "C", "D"}),
+    require(calculate_path(io, routing, "D", access, at(0))->nodes == std::vector<std::string>({"A", "C", "D"}),
             "Destination bandwidth did not affect search within the same ingress");
     topology["nodes"][0]["available"] = 0.1;
     apply();
-    require(calculate_path(routing, "D", access, at(0))->nodes == std::vector<std::string>({"D"}),
+    require(calculate_path(io, routing, "D", access, at(0))->nodes == std::vector<std::string>({"D"}),
             "Congested ingress did not lose to direct access");
 
     topology["links"] = Json::array({edge("A", "B", 1.0), edge("B", "D", 1.0)});
@@ -179,19 +200,19 @@ void test_bandwidth(asio::io_context &io)
     topology["nodes"][1]["available"] = 0.25;
     topology["nodes"][3]["available"] = 0.2;
     apply();
-    const auto best = calculate_path(routing, "D", access, at(0));
+    const auto best = calculate_path(io, routing, "D", access, at(0));
     require(best && std::abs(best->cost - 89.0) < 1e-9, "Bandwidth was omitted or counted twice");
 
     topology["nodes"][3]["report_age_ms"] = 15000u;
     apply();
-    const auto stale = calculate_path(routing, "D", access, at(0));
+    const auto stale = calculate_path(io, routing, "D", access, at(0));
     require(stale && stale->nodes == best->nodes && std::abs(stale->cost - 49.0) < 1e-9,
             "A stale destination changed the winning route or retained its penalty");
     topology["nodes"][3]["report_age_ms"] = 0u;
     apply();
 
     const auto direct_cost = [&](int seconds = 0) {
-        return calculate_path(routing, "D", std::span(access).subspan(1), at(seconds))->cost;
+        return calculate_path(io, routing, "D", std::span(access).subspan(1), at(seconds))->cost;
     };
     require(std::abs(direct_cost() - 90.0) < 1e-9, "Direct endpoint bandwidth was counted incorrectly");
     for (const auto &[available, penalty] : std::vector<std::pair<double, double>>{
@@ -232,7 +253,8 @@ void test_bandwidth(asio::io_context &io)
 
 void test_configured_paths(asio::io_context &io)
 {
-    test_routing::Fixture routing(io, 4);
+    const AgentConfig defaults;
+    AgentRouting routing(io, defaults);
     const auto now = AgentRouting::Clock::now();
     auto topology = snapshot(1, Json::array({node("A", "192.0.2.1"), node("X", "192.0.2.2"),
                                            node("Y", "192.0.2.3"), node("D", "192.0.2.4")}),
@@ -248,7 +270,7 @@ void test_configured_paths(asio::io_context &io)
     };
     update();
     const std::vector<RouteGraph::Entry> entries{{"A", 1.0}, {"D", 50.0}};
-    test_routing::set_measurements(routing, routing.io, entries);
+    test_routing::set_measurements(routing, io, entries);
     const ServiceKey service{"shared", RelayProtocol::Tcp};
     const std::vector<std::string> automatic{"A", "D"};
     const std::vector<std::string> via_x{"A", "X", "D"};
@@ -285,10 +307,11 @@ void test_configured_paths(asio::io_context &io)
     require(routing.select_path(service, "Y", via_x) == std::vector<std::string>({"A", "Y"}),
             "Service relocation did not reject the old configured destination");
 
-    test_routing::Fixture limited(io, 2);
+    const AgentConfig two_nodes{.routing_max_nodes = 2};
+    AgentRouting limited(io, two_nodes);
     limited.begin_request(sequence, AgentRouting::Clock::now());
     require(limited.accept_snapshot(topology, AgentRouting::Clock::now(), {}).has_value(), "Limited-route snapshot rejected");
-    test_routing::set_measurements(limited, limited.io, entries);
+    test_routing::set_measurements(limited, io, entries);
     require(limited.select_path(service, "D", via_x) == automatic, "Configured path bypassed max_nodes");
 
     const auto original = topology;
@@ -307,18 +330,18 @@ void test_configured_paths(asio::io_context &io)
     topology = original;
     routing.invalidate_snapshot();
     update();
-    test_routing::set_measurements(routing, routing.io, entries);
+    test_routing::set_measurements(routing, io, entries);
     require(routing.select_path(service, "D", {}) == automatic, "Fresh snapshot did not restore route");
-    test_routing::set_measurements(routing, routing.io, std::span(&entries[1], 1));
+    test_routing::set_measurements(routing, io, std::span(&entries[1], 1));
     require(routing.select_path(service, "D", via_x) == std::vector<std::string>{"D"},
             "Unmeasured ingress survived configured and cached route checks");
-    test_routing::set_measurements(routing, routing.io, entries);
+    test_routing::set_measurements(routing, io, entries);
     topology["nodes"].erase(1);
     topology["links"].erase(topology["links"].begin() + 1, topology["links"].begin() + 3);
     update();
     require(routing.select_path(service, "D", via_x) == automatic, "Offline Node did not trigger automatic fallback");
 
-    test_routing::Fixture empty(io, 4);
+    AgentRouting empty(io, defaults);
     require(empty.select_path(service, "D", via_x).empty(), "No-topology fallback changed direct behavior");
 }
 }
@@ -343,6 +366,16 @@ int main()
         const auto write_settings = [&] { std::ofstream file(temporary); file << settings; };
         write_settings();
         require(load_agent_config(temporary).network_label == "default", "Missing Agent network label did not default");
+        for (std::size_t i = 0; i < max_registration_services; ++i)
+            settings["services"].push_back(Json{{"name", "service-" + std::to_string(i)}, {"protocol", "tcp"},
+                                                {"target_host", "127.0.0.1"}, {"target_port", 80}});
+        write_settings();
+        require(load_agent_config(temporary).services.size() == max_registration_services, "Full batch rejected");
+        settings["services"].push_back(Json{{"name", "extra"}, {"protocol", "tcp"},
+                                            {"target_host", "127.0.0.1"}, {"target_port", 80}});
+        write_settings();
+        rejects([&] { load_agent_config(temporary); }, "Oversized registration batch accepted");
+        settings.erase("services");
         settings["network_label"] = "lo:host-a";
         write_settings();
         require(load_agent_config(temporary).network_label == "lo:host-a", "Agent network label was not parsed");
@@ -411,9 +444,8 @@ int main()
         require(defaults.udp_idle_timeout == std::chrono::seconds(60),
                 "UDP lifecycle defaults changed");
 
-        rejects([&] { AgentRouting invalid(io, 9, "default"); }, "Nine-node Agent budget accepted");
-        rejects([&] { AgentRouting invalid(io, 0, "default"); }, "Zero-node Agent budget accepted");
-        test_routing::Fixture eight(io, 8);
+        const AgentConfig eight_nodes{.routing_max_nodes = 8};
+        AgentRouting eight(io, eight_nodes);
         Json chain_nodes = Json::array();
         Json chain_links = Json::array();
         for (unsigned index = 0; index < 8; ++index)
@@ -427,15 +459,15 @@ int main()
         eight.begin_request(1, at(0));
         eight.accept_snapshot(snapshot(1, chain_nodes, chain_links), at(0), {});
         const std::vector<RouteGraph::Entry> ingress{{"0", 1.0}};
-        const auto whole = calculate_path(eight, "7", ingress, at(0));
+        const auto whole = calculate_path(io, eight, "7", ingress, at(0));
         require(whole && whole->nodes.size() == 8 && whole->nodes.front() == "0" && whole->nodes.back() == "7",
                 "Agent or endpoints incorrectly counted against eight-node budget");
-        test_routing::Fixture four(io, 4);
+        AgentRouting four(io, defaults);
         four.begin_request(1, at(0));
         four.accept_snapshot(snapshot(1, chain_nodes, chain_links), at(0), {});
-        require(calculate_path(four, "3", ingress, at(0)).has_value() && !calculate_path(four, "4", ingress, at(0)),
+        require(calculate_path(io, four, "3", ingress, at(0)).has_value() && !calculate_path(io, four, "4", ingress, at(0)),
                 "Configured four-node limit omitted endpoints");
-        test_routing::Fixture routing(io, 4);
+        AgentRouting routing(io, defaults);
         const auto first = snapshot(1, Json::array({node("A", "192.0.2.1"), node("D", "192.0.2.2")}),
                                     Json::array({edge("A", "D", 5.0)}));
         routing.begin_request(1, at(0));
@@ -443,18 +475,18 @@ int main()
         require(!routing.accept_snapshot(first, at(0), {}), "Duplicate snapshot was applied");
         const std::vector<RouteGraph::Entry> access{{"A", 3.0}, {"D", 50.0}};
         require(!test_access::AgentRouting_best_path(routing, "D", at(0)), "Unmeasured ingress invented candidate routes");
-        auto path = calculate_path(routing, "D", access, at(0));
+        auto path = calculate_path(io, routing, "D", access, at(0));
         require(path && path->nodes == std::vector<std::string>({"A", "D"}), "Best entry was not selected");
         require(std::abs(path->cost - 10.0) < 1e-9, "Access edge/hop penalty was omitted");
-        require(!calculate_path(routing, "D", {}, at(0)), "Empty measurements invented a route");
+        require(!calculate_path(io, routing, "D", {}, at(0)), "Empty measurements invented a route");
         const std::vector<RouteGraph::Entry> tied_access{{"D", 10.0}, {"A", 3.0}};
-        const auto tied = calculate_path(routing, "D", tied_access, at(0));
+        const auto tied = calculate_path(io, routing, "D", tied_access, at(0));
         require(tied && tied->nodes == path->nodes && tied->cost == path->cost,
                 "Equal-cost entries lost the deterministic path tie break");
         const std::vector<RouteGraph::Entry> only_a{access.front()};
-        require(!calculate_path(routing, "D", only_a, at(15)), "Expired snapshot remained routable");
-        require(!calculate_path(routing, "A", std::span(access).subspan(1), at(0)), "Reverse edge was invented");
-        const auto direct = calculate_path(routing, "D", access, at(15));
+        require(!calculate_path(io, routing, "D", only_a, at(15)), "Expired snapshot remained routable");
+        require(!calculate_path(io, routing, "A", std::span(access).subspan(1), at(0)), "Reverse edge was invented");
+        const auto direct = calculate_path(io, routing, "D", access, at(15));
         require(direct && direct->nodes == std::vector<std::string>({"D"}), "Local direct path needs stale topology");
         require(direct->cost == 50.0, "Direct access applied an expired remote cost");
 
@@ -462,7 +494,7 @@ int main()
         const auto invalid_nodes = snapshot(2, Json::array({node("A", "192.0.2.1"), node("A", "192.0.2.3")}),
                                             Json::array(), 2);
         rejects([&] { routing.accept_snapshot(invalid_nodes, at(1), {}); }, "Duplicate node was accepted");
-        require(calculate_path(routing, "D", only_a, at(1)).has_value(), "Invalid response erased last good snapshot");
+        require(calculate_path(io, routing, "D", only_a, at(1)).has_value(), "Invalid response erased last good snapshot");
         require(!routing.accept_snapshot(snapshot(2, Json::array(), Json::array()), at(11), {}), "Timed-out response applied");
         routing.begin_request(3, at(1));
         rejects([&] { routing.accept_snapshot(snapshot(3, Json::array({node("A", "192.0.2.1")}),
@@ -487,16 +519,17 @@ int main()
         duplicate_links["epoch"] = 12u;
         duplicate_links["nodes"][1]["available"] = 0.1;
         rejects([&] { routing.accept_snapshot(duplicate_links, at(1), {}); }, "Duplicate directed link was accepted");
-        const auto retained = calculate_path(routing, "D", only_a, at(1));
+        const auto retained = calculate_path(io, routing, "D", only_a, at(1));
         require(retained && retained->cost == path->cost && retained->nodes == path->nodes && routing.epoch() == 11u,
                 "Late snapshot failure replaced the previous topology, availability or epoch");
         require(!routing.request_pending(at(1)), "Invalid links did not terminate the snapshot request");
 
-        test_routing::Fixture one_hop(io, 1);
+        const AgentConfig one_node{.routing_max_nodes = 1};
+        AgentRouting one_hop(io, one_node);
         one_hop.begin_request(1, at(0));
         one_hop.accept_snapshot(first, at(0), {});
-        require(!calculate_path(one_hop, "D", only_a, at(0)), "Virtual Agent consumed or bypassed Node budget");
-        test_routing::Fixture producer(io, 4);
+        require(!calculate_path(io, one_hop, "D", only_a, at(0)), "Virtual Agent consumed or bypassed Node budget");
+        AgentRouting producer(io, defaults);
         require(producer.set_required_targets({{"entry", "127.0.0.1"}}), "New required targets were not detected");
         require(!producer.set_required_targets({{"entry", "127.0.0.1"}}), "Identical targets appeared changed");
         require(producer.set_required_targets({{"entry", "127.0.0.2"}}), "Changed target host was not detected");
@@ -504,12 +537,12 @@ int main()
         require(!producer.set_required_targets({}), "Repeated empty targets appeared changed");
         producer.begin_request(1, at(0));
         producer.accept_snapshot(first, at(0), {});
-        require(!calculate_path(producer, "@agent", {}, at(0)), "Virtual source invented a zero-hop service route");
+        require(!calculate_path(io, producer, "@agent", {}, at(0)), "Virtual source invented a zero-hop service route");
 
         routing.begin_request(5, at(0));
         routing.accept_snapshot(snapshot(5, Json::array({node("A", "192.0.2.1"), node("D", "192.0.2.2")}),
                                  Json::array({edge("A", "D", 1.0, 44900)}), 2), at(0), {});
-        require(!calculate_path(routing, "D", only_a, at(0)), "Snapshot creation age was not added to edge age");
+        require(!calculate_path(io, routing, "D", only_a, at(0)), "Snapshot creation age was not added to edge age");
         // A fresh snapshot must not extend the life of an old source report.
         routing.begin_request(6, at(0));
         auto aged_report = snapshot(6, Json::array({node("A", "192.0.2.1"), node("D", "192.0.2.2")}),
@@ -517,10 +550,10 @@ int main()
         aged_report["created_age_ms"] = 0u;
         aged_report["nodes"][0]["report_age_ms"] = 14000u;
         routing.accept_snapshot(aged_report, at(0), {});
-        require(calculate_path(routing, "D", only_a, at(0)).has_value(), "Fresh source report was rejected");
-        require(!calculate_path(routing, "D", only_a, at(1)), "Source report remained usable at exactly 15 seconds");
-        require(!calculate_path(routing, "D", only_a, at(2)), "16-second source report was masked by a fresh snapshot");
-        require(calculate_path(routing, "D", access, at(2))->nodes == std::vector<std::string>({"D"}),
+        require(calculate_path(io, routing, "D", only_a, at(0)).has_value(), "Fresh source report was rejected");
+        require(!calculate_path(io, routing, "D", only_a, at(1)), "Source report remained usable at exactly 15 seconds");
+        require(!calculate_path(io, routing, "D", only_a, at(2)), "16-second source report was masked by a fresh snapshot");
+        require(calculate_path(io, routing, "D", access, at(2))->nodes == std::vector<std::string>({"D"}),
                 "Stale remote report disabled valid direct access");
 
         routing.begin_request(7, at(0));
@@ -528,15 +561,16 @@ int main()
                           Json::array({edge("A", "D", 5.0)}), 4);
         fresh["created_age_ms"] = 0u;
         routing.accept_snapshot(fresh, at(0), {});
-        require(!calculate_path(routing, "D", only_a, at(-1)), "Snapshot was used before its creation time");
+        require(!calculate_path(io, routing, "D", only_a, at(-1)), "Snapshot was used before its creation time");
         fresh["request_id"] = 70u;
         fresh["links"][0]["quality"]["cost"] = 200.0;
         routing.begin_request(70, at(10));
         const auto repeated = routing.accept_snapshot(fresh, at(10), {});
-        const auto reused = calculate_path(routing, "D", only_a, at(10));
-        require(repeated && !repeated->sessions && !repeated->targets && !routing.request_pending(at(10)) &&
-                    reused && reused->cost == 10.0, "Same version replaced immutable measurements");
-        require(!calculate_path(routing, "D", only_a, at(15)), "Repeated version extended snapshot lifetime");
+        const auto reused = calculate_path(io, routing, "D", only_a, at(10));
+        require(repeated && !repeated->revalidate_sessions && !repeated->refresh_probes &&
+                    !routing.request_pending(at(10)) && reused && reused->cost == 10.0,
+                "Same version replaced immutable measurements");
+        require(!calculate_path(io, routing, "D", only_a, at(15)), "Repeated version extended snapshot lifetime");
 
         routing.begin_request(8, at(0));
         auto bad = snapshot(8, Json::array({node("A", "192.0.2.1"), node("A", "192.0.2.3")}), Json::array(), 5);
@@ -550,18 +584,18 @@ int main()
             Json::array({edge("A", "D", 5.0)}), 6);
         competition["created_age_ms"] = 0u;
         routing.accept_snapshot(competition, at(0), {});
-        require(calculate_path(routing, "D", access, at(0))->nodes == std::vector<std::string>({"A", "D"}),
+        require(calculate_path(io, routing, "D", access, at(0))->nodes == std::vector<std::string>({"A", "D"}),
                 "Good remote quality did not win over direct access");
         routing.begin_request(10, at(0));
         competition["request_id"] = 10u;
         competition["snapshot_version"] = 7u;
         competition["links"][0]["quality"]["cost"] = 60.0;
         routing.accept_snapshot(competition, at(0), {});
-        require(calculate_path(routing, "D", access, at(0))->nodes == std::vector<std::string>({"D"}),
+        require(calculate_path(io, routing, "D", access, at(0))->nodes == std::vector<std::string>({"D"}),
                 "Degraded quality did not change the recommendation");
 
         routing.invalidate_snapshot();
-        require(!calculate_path(routing, "D", only_a, at(0)), "Disconnected topology remained routable");
+        require(!calculate_path(io, routing, "D", only_a, at(0)), "Disconnected topology remained routable");
 
         routing.begin_request(1, at(0));
         rejects([&] { routing.accept_snapshot(Json{{"request_id", "invalid"}}, at(0), {}); },
@@ -569,7 +603,7 @@ int main()
         require(routing.request_pending(at(0)), "Unrelated malformed response aborted the active request");
         require(routing.accept_snapshot(first, at(0), {}).has_value(), "Active request did not survive an unrelated malformed response");
 
-        test_routing::Fixture many_ingresses(io, 4);
+        AgentRouting many_ingresses(io, defaults);
         many_ingresses.begin_request(1, at(0));
         many_ingresses.accept_snapshot(snapshot(1,
             Json::array({node("A", "127.0.0.1"), node("B", "127.0.0.2"), node("C", "127.0.0.3"),
@@ -577,7 +611,7 @@ int main()
             Json::array({edge("A", "D", 5.0), edge("B", "D", 5.0), edge("C", "D", 5.0), edge("E", "D", 5.0)})),
             at(0), {});
         const std::vector<RouteGraph::Entry> all_ingresses{{"A", 1.0}, {"B", 2.0}, {"C", 3.0}, {"E", 4.0}, {"D", 50.0}};
-        const auto cheapest = calculate_path(many_ingresses, "D", all_ingresses, at(0));
+        const auto cheapest = calculate_path(io, many_ingresses, "D", all_ingresses, at(0));
         require(cheapest && cheapest->nodes == std::vector<std::string>({"A", "D"}) && cheapest->cost == 8.0,
                 "Multi-source routing did not select the cheapest of five entries");
         std::cout << "[PASS] Agent complete snapshots and service paths\n";

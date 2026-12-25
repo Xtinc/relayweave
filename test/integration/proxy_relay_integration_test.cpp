@@ -1,4 +1,5 @@
 #include "test_data.h"
+#include "tls_test_config.h"
 #include "node_test_config.h"
 #include "proxy_server.h"
 #include "relay_agent.h"
@@ -68,16 +69,6 @@ void configure_client(asio::ssl::context &context)
     context.use_certificate_chain_file((data / "tls_channel_test_client.pem").string());
     context.use_private_key_file((data / "tls_channel_test_client.key").string(), asio::ssl::context::pem);
     require(SSL_CTX_check_private_key(context.native_handle()) == 1, "Client certificate and key do not match");
-}
-
-TLSChannelConfig channel_config()
-{
-    TLSChannelConfig config;
-    config.handshake_timeout = 2s;
-    config.disconnect_timeout = 2s;
-    config.heartbeat_interval = 100ms;
-    config.heartbeat_timeout = 2s;
-    return config;
 }
 
 asio::awaitable<void> http_origin_session(tcp::socket socket)
@@ -226,7 +217,7 @@ int main()
         asio::io_context transfer_tcp_io(1);
         asio::io_context transfer_udp_io(1);
         TestClusterDataIO cluster_data;
-        asio::io_context proxy_io(1);
+        asio::io_context proxy_io{asio::config_from_string{proxy_io_config}};
         const auto control_port = unused_port(control_io);
         const auto tcp_port = unique_port(transfer_tcp_io, {control_port});
         const auto proxy_socks_port = unique_port(proxy_io, {control_port, tcp_port});
@@ -257,10 +248,10 @@ int main()
 
         node_config.datagram.address = "127.0.0.1";
         node_config.datagram.port = tcp_port;
-        node_config.channel = channel_config();
-        auto node = std::make_shared<RelayNode>(control_io, transfer_tcp_io, transfer_udp_io, cluster_data.io, server_context,
-                                                std::move(node_config));
-        node->start();
+        node_config.channel = test_tls::fast;
+        RelayNode node(control_io, transfer_tcp_io, transfer_udp_io, cluster_data.io, server_context,
+                       std::move(node_config));
+        node.start();
 
         AgentConfig producer_config;
         producer_config.host = "127.0.0.1";
@@ -268,13 +259,12 @@ int main()
         producer_config.connect_timeout = 1s;
         producer_config.reconnect_initial_delay = 50ms;
         producer_config.reconnect_max_delay = 200ms;
-        producer_config.channel = channel_config();
+        producer_config.channel = test_tls::fast;
         producer_config.services = {
             {"proxy-http", "127.0.0.1", proxy_http_port, RelayProtocol::Tls},
             {"proxy-socks5", "127.0.0.1", proxy_socks_port, RelayProtocol::Tls},
         };
-        auto producer =
-            std::make_shared<RelayAgent>(control_io, transfer_tcp_io, producer_context, std::move(producer_config));
+        RelayAgent producer(control_io, transfer_tcp_io, producer_context, std::move(producer_config));
 
         AgentConfig consumer_config;
         consumer_config.host = "127.0.0.1";
@@ -283,25 +273,26 @@ int main()
         consumer_config.reconnect_initial_delay = 50ms;
         consumer_config.reconnect_max_delay = 200ms;
         consumer_config.relay_open_timeout = 2s;
-        consumer_config.channel = channel_config();
+        consumer_config.channel = test_tls::fast;
         consumer_config.forwards = {
             {"proxy-http", "127.0.0.1", local_http_port, RelayProtocol::Tls},
             {"proxy-socks5", "127.0.0.1", local_socks_port, RelayProtocol::Tls},
         };
-        auto consumer =
-            std::make_shared<RelayAgent>(control_io, transfer_tcp_io, consumer_context, std::move(consumer_config));
+        RelayAgent consumer(control_io, transfer_tcp_io, consumer_context, std::move(consumer_config));
 
-        producer->start();
-        consumer->start();
+        producer.start();
+        consumer.start();
+        auto control_work = asio::make_work_guard(control_io);
+        auto transfer_work = asio::make_work_guard(transfer_tcp_io);
         std::thread control_thread([&]() { control_io.run(); });
         std::thread transfer_tcp_thread([&]() { transfer_tcp_io.run(); });
         std::thread transfer_udp_thread([&]() { transfer_udp_io.run(); });
         std::thread proxy_thread([&]() { proxy_io.run(); });
 
         auto cleanup = [&]() noexcept {
-            consumer->stop();
-            producer->stop();
-            node->stop();
+            consumer.stop();
+            producer.stop();
+            node.stop();
             std::promise<void> proxy_stopped;
             auto proxy_stopped_result = proxy_stopped.get_future();
             asio::post(proxy_io, [&]() {
@@ -312,9 +303,12 @@ int main()
                 proxy_stopped.set_value();
             });
             proxy_stopped_result.wait();
-            control_thread.join();
+            transfer_work.reset();
             transfer_tcp_thread.join();
             transfer_udp_thread.join();
+            cluster_data.join();
+            control_work.reset();
+            control_thread.join();
             proxy_thread.join();
         };
         ScopeGuard cleanup_guard([&cleanup]() noexcept { cleanup(); });

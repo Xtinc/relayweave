@@ -11,6 +11,7 @@ namespace
 {
 using namespace std::chrono_literals;
 using Clock = PeerBlacklist::Clock;
+using Result = PeerBlacklist::Result;
 const auto address = asio::ip::make_address_v4("192.0.2.1");
 const auto other = asio::ip::make_address_v4("192.0.2.2");
 
@@ -27,7 +28,8 @@ void ban(PeerBlacklist &list, asio::ip::address_v4 ip)
     for (int i = 0; i < 5; ++i)
     {
         require(!list.blocked(ip), "Banned before threshold");
-        list.record_failure(ip, "test");
+        require(list.record_failure(ip, "test") == (i == 4 ? Result::Banned : Result::None),
+                "Only the threshold failure should return Banned");
     }
     require(test_access::PeerBlacklist_entries_(list).at(ip.to_uint()).rounds == 30,
             "Fifth failure did not install the initial ban");
@@ -53,7 +55,7 @@ void rounds_and_expiry()
     advance(32min);
     require(!list.blocked(address), "Rejected access did not extend the ban by exactly one round");
     ban(list, address);
-    list.record_failure(address, "late failure");
+    require(list.record_failure(address, "late failure") == Result::None, "Late failure reported another ban");
     advance(62min);
     require(!list.blocked(address), "Late failure renewed a ban");
     ban(list, address);
@@ -69,7 +71,7 @@ void loopback_exemption()
         const auto ip = asio::ip::make_address_v4(text);
         for (int i = 0; i < 20; ++i)
         {
-            list.record_failure(ip, "loopback failure");
+            require(list.record_failure(ip, "loopback failure") == Result::None, "Reported loopback failure");
             require(!list.blocked(ip), "Loopback address was blocked");
         }
     }
@@ -112,7 +114,8 @@ void capacity_and_isolation()
     for (std::uint32_t i = 1; i < PeerBlacklist::capacity; ++i)
         first.record_failure(asio::ip::address_v4(i), "test");
     for (int i = 0; i < 5; ++i)
-        first.record_failure(other, "test");
+        require(first.record_failure(other, "test") == (i == 0 ? Result::Full : Result::None),
+                "Only the first capacity failure in a round should return Full");
     require(first.blocked(address), "Capacity pressure evicted a ban");
     require(!first.blocked(other), "Capacity limit admitted another record");
     test_access::PeerBlacklist_age(first, start + 1min);

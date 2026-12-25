@@ -189,6 +189,9 @@ class DashboardConfigTest(unittest.TestCase):
             config = _load_agent_config(path)
             self.assertEqual(config["host"], "entry.example")
             self.assertEqual(config["port"], 18443)
+            self.assertEqual(config["ca_file"], str(path.parent / "ca.pem"))
+            self.assertEqual(config["cert_file"], str(path.parent / "client.pem"))
+            self.assertEqual(config["key_file"], str(path.parent / "client.key"))
             self.assertNotIn("expected_node_id", config)
 
     def test_endpoint_formatting_is_unambiguous(self) -> None:
@@ -283,6 +286,14 @@ class DashboardConfigTest(unittest.TestCase):
         self.assertLess(len(compressed.data), len(plain.data))
         disabled = client.get("/", headers={"Accept-Encoding": "gzip;q=0"})
         self.assertNotIn("Content-Encoding", disabled.headers)
+
+    def test_dashboard_page_inlines_assets_without_jinja_parsing(self) -> None:
+        client = dashboard_module.app.test_client()
+        marker = "/* {{ literal }} {% if %} {# comment #} */"
+        with patch.object(dashboard_module, "_template_asset", return_value=dashboard_module.Markup(marker)):
+            response = client.get("/")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data.decode("utf-8").count(marker), 3)
 
     def test_invalid_flow_filters_are_rejected_before_snapshot(self) -> None:
         with patch.object(dashboard_module, "_client") as collector:
@@ -392,6 +403,7 @@ class ClusterPollingTest(unittest.TestCase):
                 self.assertEqual(changed["events"][0]["seq"], "265")
                 collect(8, list(range(1, 257)))
                 self.assertEqual(len(http.get(url).json["events"]), 512)
+            client._history_store.close()
 
     def test_invalid_journal_does_not_discard_status(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -407,6 +419,7 @@ class ClusterPollingTest(unittest.TestCase):
             self.assertTrue(snap.nodes["node-a"].connected)
             self.assertIsNone(snap.nodes["node-a"].journal_cursor)
             self.assertFalse(snap.journal)
+            client._history_store.close()
 
     def test_one_round_accepts_multiple_nodes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

@@ -183,10 +183,10 @@ template <template <class, class, class> class Queue> static void verify()
     movable.pop();
     require(*value == 17 && movable.empty(), "move-only data was not transferred");
 
-    Queue<int, lnk::Frame, std::hash<int>> frames;
+    Queue<int, LnkFrame, std::hash<int>> frames;
     auto pool = std::make_shared<std::pmr::synchronized_pool_resource>();
     const std::weak_ptr<std::pmr::synchronized_pool_resource> lifetime = pool;
-    frames.push(1, lnk::Frame{{LnkFrType::Data}, lnk::PooledBuffer(pool, 16)});
+    frames.push(1, LnkFrame{{LnkFrType::Data}, PooledBuffer(pool, 16)});
     pool.reset();
     require(!lifetime.expired(), "queued payload lost its allocator");
     auto frame = std::move(frames.front());
@@ -196,7 +196,7 @@ template <template <class, class, class> class Queue> static void verify()
     require(lifetime.expired(), "completed payload retained its allocator");
     pool = std::make_shared<std::pmr::synchronized_pool_resource>();
     const std::weak_ptr<std::pmr::synchronized_pool_resource> erased = pool;
-    frames.push(1, lnk::Frame{{LnkFrType::Data}, lnk::PooledBuffer(pool, 16)});
+    frames.push(1, LnkFrame{{LnkFrType::Data}, PooledBuffer(pool, 16)});
     pool.reset();
     frames.erase(1);
     require(erased.expired(), "erase retained payload ownership");
@@ -288,14 +288,14 @@ static void progress_model()
 static void flow_identity()
 {
     asio::io_context io(1);
-    auto first = std::make_shared<lnk::FlowState>(io.get_executor(), lnk::FlowSpec{1, 7, RelayProtocol::Tcp});
-    auto second = std::make_shared<lnk::FlowState>(io.get_executor(), lnk::FlowSpec{1, 7, RelayProtocol::Tcp});
-    const std::weak_ptr<lnk::FlowState> first_lifetime = first;
-    const std::weak_ptr<lnk::FlowState> second_lifetime = second;
-    FairQueue<lnk::FlowWriteTag, lnk::Frame, lnk::FlowWriteHash> queue;
-    queue.push({first.get(), false}, lnk::Frame{{LnkFrType::Data, false, 0, 7, 1}, {}, first});
-    queue.push({first.get(), true}, lnk::Frame{{LnkFrType::Fin, true, 0, 7, 1}, {}, first});
-    queue.push({second.get(), false}, lnk::Frame{{LnkFrType::Data, false, 0, 7, 1}, {}, second});
+    auto first = std::make_shared<FlowState>(io.get_executor(), FlowSpec{1, 7, RelayProtocol::Tcp});
+    auto second = std::make_shared<FlowState>(io.get_executor(), FlowSpec{1, 7, RelayProtocol::Tcp});
+    const std::weak_ptr<FlowState> first_lifetime = first;
+    const std::weak_ptr<FlowState> second_lifetime = second;
+    FairQueue<FlowWriteTag, LnkFrame, FlowWriteHash> queue;
+    queue.push({first.get(), false}, LnkFrame{{LnkFrType::Data, false, 0, 7, 1}, {}, first});
+    queue.push({first.get(), true}, LnkFrame{{LnkFrType::Fin, true, 0, 7, 1}, {}, first});
+    queue.push({second.get(), false}, LnkFrame{{LnkFrType::Data, false, 0, 7, 1}, {}, second});
     queue.erase({first.get(), false});
     require(!queue.empty(), "Erasing a direction removed all frames");
     auto in_flight = std::move(queue.front());

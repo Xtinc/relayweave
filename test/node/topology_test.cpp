@@ -1,6 +1,7 @@
 #include "node_address_fixture.h"
-#include "node_test_config.h"
+#include "node_fixture.h"
 #include "topology.h"
+#include "node_journal.h"
 #include "node_control.h"
 #include "member_access.h"
 
@@ -59,6 +60,7 @@ int main()
         asio::io_context udp_io(1);
         TestClusterDataIO cluster_data;
         auto settings = make_test_node_config();
+        settings.cluster.node_id = "master";
         settings.control.address = settings.tcp.address = settings.datagram.address =
             "127.0.0.1";
         asio::ssl::context context(asio::ssl::context::tls);
@@ -67,14 +69,12 @@ int main()
         context.load_verify_file(settings.server_ca_file.string());
 
         stage = "construct RelayNode";
-        auto owner = std::make_shared<RelayNode>(control_io, tcp_io, udp_io, cluster_data.io, context, settings);
+        RelayNode owner(control_io, tcp_io, udp_io, cluster_data.io, context, settings);
         stage = "construct topology";
-        auto cluster = std::make_shared<ClusterMgr>(*owner, control_io.get_executor(), context, settings.cluster,
-                                                    settings.channel, 16);
-        RegistryMgr registry(16, 16, 16);
-        NodeMetrics metrics(control_io.get_executor(), tcp_io.get_executor(), udp_io.get_executor(), registry, 100);
-        NodeJournal journal;
-        Topology topology(control_io, "master", true, *cluster, metrics, &journal);
+        auto &cluster = test_node::cluster(owner);
+        auto &metrics = test_node::metrics(owner);
+        NodeJournal journal(control_io.get_executor());
+        Topology topology(control_io, settings.cluster, cluster, metrics, journal);
 
         stage = "journal severity transitions";
         ProbeSet::Metric probe{"slave", 20, {}};
@@ -201,7 +201,7 @@ int main()
                     d.address_for(test_node_address("192.0.2.5")) == d.address_for("default"),
                 "Cross-label or default members did not select public addresses");
         require(NodeAddress::from_params(a.to_params(), "test") == a, "Member metadata did not round-trip");
-        Topology labeled(control_io, "master", true, *cluster, metrics);
+        Topology labeled(control_io, settings.cluster, cluster, metrics, journal);
         njson labeled_members = njson::array();
         for (const auto &[id, member] : std::vector<std::pair<std::string, NodeAddress>>{
                  {"master", a}, {"slave", b}, {"other", c}, {"public", d}})
@@ -240,6 +240,23 @@ int main()
         catch (const std::exception &) { rejected_legacy = true; }
         require(rejected_legacy && labeled.members().at("slave").address_for("vpc-b") == "10.20.0.2",
                 "Legacy membership was accepted or partially applied");
+
+        stage = "stop during topology refresh";
+        Topology stopping(control_io, settings.cluster, cluster, metrics, journal);
+        stopping.update_members(njson{{"source", "master"}, {"master", "master"}, {"epoch", 301U},
+                                      {"version", 1U},
+                                      {"members", njson::array({test_node_member("master", "127.0.0.1"),
+                                                                test_node_member("slave", "localhost")})}});
+        stopping.start();
+        // Run after the first refresh starts, before its DNS continuation can publish a report.
+        asio::post(control_io, [&] {
+            stopping.stop();
+            stopping.stop();
+        });
+        control_io.run();
+        const auto stopped = stopping.snapshot_message(59);
+        require(stopped && stopped->params->at("nodes").at(0).at("report_age_ms").is_null(),
+                "Topology published a report after stop");
 
         std::cout << "[PASS] topology aggregation, label selection, probes and public snapshots\n";
         return 0;

@@ -10,7 +10,7 @@
 
 // Owns address resolution and probe reconstruction for a single control io_context.
 // An empty ID is allowed for the configured Agent ingress before server.identify completes.
-// set_targets and metrics are executor-confined; close drains refresh before destroying ICMP.
+// Call all methods on that executor and retain the owner until the executor drains.
 class ProbeSet
 {
   public:
@@ -24,25 +24,19 @@ class ProbeSet
     };
 
     explicit ProbeSet(asio::io_context &io);
-    void set_targets(Targets targets);
+    // Return true only when the node-to-host mapping changed.
+    bool set_targets(Targets targets);
     // False means targets changed during an await; refresh again immediately.
     asio::awaitable<bool> refresh();
     std::vector<Metric> metrics() const;
     /** @brief Assess one resolved target on the probe executor. Returns empty for an unknown target. */
     std::optional<ICMP::Metrics> metric(const std::string &node) const;
+    /** @brief Cancel DNS and periodic ICMP sampling. Outstanding handlers finish on control_io. */
     void stop();
-    asio::awaitable<void> close();
 
   private:
-    enum class State { Open, Stopping, Closing, Closed };
-    asio::awaitable<bool> refresh_on_executor();
-    asio::awaitable<void> close_on_executor();
-    asio::awaitable<bool> refresh_targets();
-    void notify_finished() noexcept;
-
     asio::io_context &io_;
     asio::ip::tcp::resolver resolver_;
-    asio::steady_timer finished_wait_;
     Targets targets_;
     std::map<asio::ip::address_v4, std::vector<std::string>> resolved_;
     std::map<std::string, asio::ip::address_v4> addresses_;
@@ -52,7 +46,7 @@ class ProbeSet
     std::uint64_t applied_revision_ = 0;
     bool retry_resolution_ = false;
     bool refreshing_ = false;
-    State state_ = State::Open;
+    bool stopped_ = false;
 };
 
 #endif

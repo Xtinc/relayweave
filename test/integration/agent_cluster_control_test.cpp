@@ -1,3 +1,5 @@
+#include "service_registration.h"
+#include "tls_test_config.h"
 #include "node_address_fixture.h"
 #include "stream_attach.h"
 #include "agent_network_check.h"
@@ -9,9 +11,10 @@
 #include "node_session.h"
 #include "xfr_channel.h"
 
-#include <array>
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <deque>
 #include <filesystem>
 #include <future>
 #include <iostream>
@@ -84,16 +87,6 @@ std::uint16_t unused_udp_port(asio::io_context &io, std::set<std::uint16_t> &use
     }
 }
 
-TLSChannelConfig channel_config()
-{
-    TLSChannelConfig config;
-    config.handshake_timeout = 1s;
-    config.disconnect_timeout = 200ms;
-    config.heartbeat_interval = 100ms;
-    config.heartbeat_timeout = 2s;
-    return config;
-}
-
 NodeConfig server_config(std::string node_id, ClusterConfig::Role role, std::uint16_t cluster_port,
                            std::uint16_t control_port, std::uint16_t transfer_port, std::uint16_t datagram_port,
                            std::set<std::uint16_t> &used)
@@ -114,7 +107,7 @@ NodeConfig server_config(std::string node_id, ClusterConfig::Role role, std::uin
     config.tcp.setup_timeout = 1s;
     config.datagram.address = "127.0.0.1";
     config.datagram.port = datagram_port;
-    config.channel = channel_config();
+    config.channel = test_tls::cluster;
     return config;
 }
 
@@ -127,7 +120,7 @@ AgentConfig client_config(std::uint16_t control_port)
     config.reconnect_initial_delay = 50ms;
     config.reconnect_max_delay = 200ms;
     config.relay_open_timeout = 2s;
-    config.channel = channel_config();
+    config.channel = test_tls::cluster;
     return config;
 }
 
@@ -171,7 +164,7 @@ asio::awaitable<void> round_trip(tcp::socket &socket, std::string payload)
     require(received == payload, "Cluster relay payload mismatch");
 }
 
-asio::awaitable<void> verify_entries(RelayAgent &consumer, const std::vector<std::shared_ptr<RelayNode>> &nodes,
+asio::awaitable<void> verify_entries(RelayAgent &consumer, std::deque<RelayNode> &nodes,
                                       const std::vector<std::uint16_t> &ports,
                                       std::vector<tcp::socket> &clients)
 {
@@ -196,11 +189,11 @@ asio::awaitable<void> verify_entries(RelayAgent &consumer, const std::vector<std
         co_await clients.back().async_connect({asio::ip::address_v4::loopback(), ports[i]}, asio::use_awaitable);
         co_await round_trip(clients.back(), "entry-" + std::to_string(i));
     }
-    require(test_access::RelayNode_registry_(*nodes.front()).session_count() == 1,
+    require(test_access::RelayNode_registry_(nodes.front()).session_count() == 1,
             "Consumer opened more than one primary control connection");
     for (std::size_t i = 1; i < nodes.size(); ++i)
     {
-        require(test_access::RelayNode_registry_(*nodes[i]).session_count() == 1,
+        require(test_access::RelayNode_registry_(nodes[i]).session_count() == 1,
                 "Consumer opened an extra entrance control connection");
     }
     for (auto &client : clients)
@@ -232,12 +225,12 @@ asio::awaitable<void> verify_primary_reconnect(RelayAgent &consumer, std::vector
     }
 }
 
-asio::awaitable<void> wait_empty(const std::vector<std::shared_ptr<RelayNode>> &nodes)
+asio::awaitable<void> wait_empty(const std::deque<RelayNode> &nodes)
 {
     const auto deadline = std::chrono::steady_clock::now() + 1s;
     for (;;)
     {
-        if (std::ranges::all_of(nodes, [](const auto &node) { return test_access::RelayNode_relay_sessions_(*node).empty(); }))
+        if (std::ranges::all_of(nodes, [](const auto &node) { return test_access::RelayNode_relay_sessions_(node).empty(); }))
         {
             co_return;
         }
@@ -248,11 +241,11 @@ asio::awaitable<void> wait_empty(const std::vector<std::shared_ptr<RelayNode>> &
 }
 
 asio::awaitable<void> verify_detach(asio::ssl::context &context, std::uint16_t port,
-                                   const std::vector<std::shared_ptr<RelayNode>> &nodes)
+                                   const std::deque<RelayNode> &nodes)
 {
     tcp::socket socket(co_await asio::this_coro::executor);
     co_await socket.async_connect({asio::ip::address_v4::loopback(), port}, asio::use_awaitable);
-    auto channel = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::C, channel_config());
+    auto channel = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::C, test_tls::cluster);
     co_await channel->start("127.0.0.1");
     channel->send(CtrlMessage{CtrlCommand::RelayOpen, njson{{"request_id", 1}, {"service", "service-0"},
         {"protocol", "tcp"}, {"node_id", "entry-0"}}});
@@ -260,7 +253,7 @@ asio::awaitable<void> verify_detach(asio::ssl::context &context, std::uint16_t p
     require(reply.type() == CtrlCommand::RelayOpened, "Remote request was not opened");
     require(!reply.params->contains("agent_session_id") && !reply.params->contains("source"), "Cluster routing fields leaked to Agent");
     // No data attach: only the primary session departure can release this pending remote relay promptly.
-    co_await channel->async_disconnect();
+    channel->disconnect();
     co_await wait_empty(nodes);
 }
 asio::awaitable<void> echo_datagrams(udp::socket &socket)
@@ -279,7 +272,7 @@ asio::awaitable<void> echo_datagrams(udp::socket &socket)
 }
 
 asio::awaitable<void> verify_unavailable(RelayAgent &consumer, const std::vector<std::uint16_t> &ports,
-                                       const std::vector<std::shared_ptr<RelayNode>> &nodes)
+                                       const std::deque<RelayNode> &nodes)
 {
     const auto executor = co_await asio::this_coro::executor;
     const auto deadline = std::chrono::steady_clock::now() + 2s;
@@ -303,7 +296,7 @@ asio::awaitable<void> verify_unavailable(RelayAgent &consumer, const std::vector
         const auto [error, size] = co_await socket.async_read_some(asio::buffer(data),
             asio::cancel_after(500ms, use_nothrow_awaitable));
         require(error == asio::error::eof && size == 0, "Unavailable TCP service changed its existing close behavior");
-        require(test_access::RelayNode_relay_sessions_(*nodes[index + 1]).empty(), "Offline service allocated a relay");
+        require(test_access::RelayNode_relay_sessions_(nodes[index + 1]).empty(), "Offline service allocated a relay");
     }
     require(locations.at({"late-udp", RelayProtocol::Udp}).node.empty(), "Offline UDP service became available");
 }
@@ -318,7 +311,7 @@ asio::awaitable<void> verify_late_udp(RelayAgent &agent, std::uint16_t forward_p
         const auto location = locations.find({"late-udp", RelayProtocol::Udp});
         if (location != locations.end() && !location->second.node.empty())
         {
-            co_await asio::co_spawn(test_access::RelayAgent_forwarder_(agent)->executor(),
+            co_await asio::co_spawn(test_access::RelayAgent_forwarder_(agent).executor(),
                 []() -> asio::awaitable<void> { co_return; }, asio::use_awaitable);
             break;
         }
@@ -339,7 +332,7 @@ asio::awaitable<std::shared_ptr<TLSChannel>> connect_control(asio::ssl::context 
 {
     tcp::socket socket(co_await asio::this_coro::executor);
     co_await socket.async_connect({asio::ip::address_v4::loopback(), port}, asio::use_awaitable);
-    auto channel = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::C, channel_config());
+    auto channel = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::C, test_tls::cluster);
     co_await channel->start("127.0.0.1");
     co_return channel;
 }
@@ -358,13 +351,11 @@ asio::awaitable<tcp::socket> attach_stream(const std::shared_ptr<TLSChannel> &co
 
 asio::awaitable<void> verify_attach_wait(asio::ssl::context &context, std::uint16_t primary_port,
                                         std::uint16_t producer_port,
-                                        const std::vector<std::shared_ptr<RelayNode>> &nodes)
+                                        const std::deque<RelayNode> &nodes)
 {
     auto consumer = co_await connect_control(context, primary_port);
     auto producer = co_await connect_control(context, producer_port);
-    producer->send(CtrlMessage{CtrlCommand::ServiceRegister, njson{{"request_id", 1},
-        {"service", "delayed-attach"}, {"protocol", "tcp"}}});
-    require((co_await producer->async_receive(1s)).type() == CtrlCommand::ServiceOk, "Delayed producer was not registered");
+    co_await test_service::register_one(*producer, 1, "delayed-attach", "tcp");
     // Complete a delayed attach, time out a missing half, then cancel an attaching request.
     for (unsigned request = 1; request <= 3; ++request)
     {
@@ -418,8 +409,8 @@ asio::awaitable<void> verify_attach_wait(asio::ssl::context &context, std::uint1
         }
         co_await wait_empty(nodes);
     }
-    co_await producer->async_disconnect();
-    co_await consumer->async_disconnect();
+    producer->disconnect();
+    consumer->disconnect();
 }
 } // namespace
 
@@ -448,14 +439,14 @@ int main()
         asio::co_spawn(transfer_io, echo_datagrams(udp_echo), asio::detached);
         udp::socket forward_reservation(transfer_io, {asio::ip::address_v4::loopback(), 0});
         const auto udp_forward = forward_reservation.local_endpoint().port();
-        std::vector<std::shared_ptr<RelayNode>> nodes;
-        std::vector<std::shared_ptr<RelayAgent>> agents;
+        std::deque<RelayNode> nodes;
+        std::deque<RelayAgent> agents;
         std::vector<std::uint16_t> forwards;
         std::vector<std::uint16_t> entry_ports;
         std::vector<tcp::socket> clients;
-        nodes.push_back(std::make_shared<RelayNode>(control_io, transfer_io, udp_io, cluster_data.io, server_context,
+        nodes.emplace_back(control_io, transfer_io, udp_io, cluster_data.io, server_context,
             server_config("master", ClusterConfig::Role::Master, cluster_port, primary_port,
-                          unused_port(transfer_io, used), unused_udp_port(udp_io, used), used)));
+                          unused_port(transfer_io, used), unused_udp_port(udp_io, used), used));
         auto consumer_config = client_config(primary_port);
         consumer_config.routing_max_nodes = 1;
         consumer_config.network_label = "unmatched-label";
@@ -464,9 +455,9 @@ int main()
             const auto control_port = unused_port(control_io, used);
             entry_ports.push_back(control_port);
             const auto service = "service-" + std::to_string(i);
-            nodes.push_back(std::make_shared<RelayNode>(control_io, transfer_io, udp_io, cluster_data.io, server_context,
+            nodes.emplace_back(control_io, transfer_io, udp_io, cluster_data.io, server_context,
                 server_config("entry-" + std::to_string(i), ClusterConfig::Role::Slave, cluster_port, control_port,
-                              unused_port(transfer_io, used), unused_udp_port(udp_io, used), used)));
+                              unused_port(transfer_io, used), unused_udp_port(udp_io, used), used));
             auto producer_config = client_config(control_port);
             producer_config.network_label = i == 8 ? "default" : "lo:entry-" + std::to_string(i);
             producer_config.services.push_back({service, "127.0.0.1", echo.local_endpoint().port(), RelayProtocol::Tcp});
@@ -474,55 +465,60 @@ int main()
             {
                 producer_config.services.push_back({"late-udp", "127.0.0.1", udp_echo.local_endpoint().port(), RelayProtocol::Udp});
             }
-            agents.push_back(std::make_shared<RelayAgent>(control_io, transfer_io, client_context, std::move(producer_config)));
+            agents.emplace_back(control_io, transfer_io, client_context, std::move(producer_config));
             forwards.push_back(unused_port(transfer_io, used));
             consumer_config.forwards.push_back({service, "127.0.0.1", forwards.back(), RelayProtocol::Tcp});
         }
         consumer_config.forwards.push_back({"late-udp", "127.0.0.1", udp_forward, RelayProtocol::Udp});
-        agents.push_back(std::make_shared<RelayAgent>(control_io, transfer_io, client_context, std::move(consumer_config)));
+        agents.emplace_back(control_io, transfer_io, client_context, std::move(consumer_config));
         for (std::size_t i = 0; i + 1 < nodes.size(); ++i)
         {
-            nodes[i]->start();
+            nodes[i].start();
         }
         forward_reservation.close();
-        agents.back()->start();
+        agents.back().start();
         for (std::size_t i = 0; i < 8; ++i)
         {
-            agents[i]->start();
+            agents[i].start();
         }
-        agents[9]->start();
+        agents[9].start();
         std::thread control_thread([&] { control_io.run(); });
         std::thread transfer_thread([&] { transfer_io.run(); });
         std::thread udp_thread([&] { udp_io.run(); });
         ScopeGuard cleanup([&]() noexcept {
-            for (const auto &agent : agents)
+            for (auto &agent : agents)
             {
-                agent->stop();
+                agent.stop();
             }
-            for (const auto &node : nodes)
+            for (auto &node : nodes)
             {
-                node->stop();
+                node.stop();
             }
             asio::post(control_io, [&] { clients.clear(); });
             asio::post(transfer_io, [&] { asio::error_code ignored; echo.close(ignored); udp_echo.close(ignored); });
-            control_work.reset(); transfer_work.reset(); udp_work.reset();
-            control_thread.join(); transfer_thread.join(); udp_thread.join();
+            transfer_work.reset();
+            udp_work.reset();
+            transfer_thread.join();
+            udp_thread.join();
+            cluster_data.join();
+            control_work.reset();
+            control_thread.join();
         });
-        asio::co_spawn(control_io, verify_unavailable(*agents.back(), forwards, nodes), asio::use_future).get();
+        asio::co_spawn(control_io, verify_unavailable(agents.back(), forwards, nodes), asio::use_future).get();
         asio::post(control_io, [&] {
-            agents[8]->start();
-            nodes.back()->start();
+            agents[8].start();
+            nodes.back().start();
         });
-        asio::co_spawn(control_io, verify_entries(*agents.back(), nodes, forwards, clients), asio::use_future).get();
-        asio::co_spawn(transfer_io, test_agent::check_network(*agents.back(), "127.0.0.1"), asio::use_future).get();
-        asio::co_spawn(transfer_io, test_agent::check_network(*agents[0], "127.0.0.2"), asio::use_future).get();
-        asio::co_spawn(control_io, verify_late_udp(*agents.back(), udp_forward), asio::use_future).get();
-        asio::co_spawn(control_io, verify_primary_reconnect(*agents.back(), clients), asio::use_future).get();
-        asio::co_spawn(control_io, verify_entries(*agents.back(), nodes, forwards, clients), asio::use_future).get();
-        asio::co_spawn(transfer_io, test_agent::check_network(*agents.back(), "127.0.0.1"), asio::use_future).get();
-        asio::co_spawn(transfer_io, test_agent::check_network(*agents[0], "127.0.0.2"), asio::use_future).get();
-        asio::co_spawn(control_io, verify_late_udp(*agents.back(), udp_forward), asio::use_future).get();
-        agents.back()->stop();
+        asio::co_spawn(control_io, verify_entries(agents.back(), nodes, forwards, clients), asio::use_future).get();
+        asio::co_spawn(transfer_io, test_agent::check_network(agents.back(), "127.0.0.1"), asio::use_future).get();
+        asio::co_spawn(transfer_io, test_agent::check_network(agents[0], "127.0.0.2"), asio::use_future).get();
+        asio::co_spawn(control_io, verify_late_udp(agents.back(), udp_forward), asio::use_future).get();
+        asio::co_spawn(control_io, verify_primary_reconnect(agents.back(), clients), asio::use_future).get();
+        asio::co_spawn(control_io, verify_entries(agents.back(), nodes, forwards, clients), asio::use_future).get();
+        asio::co_spawn(transfer_io, test_agent::check_network(agents.back(), "127.0.0.1"), asio::use_future).get();
+        asio::co_spawn(transfer_io, test_agent::check_network(agents[0], "127.0.0.2"), asio::use_future).get();
+        asio::co_spawn(control_io, verify_late_udp(agents.back(), udp_forward), asio::use_future).get();
+        agents.back().stop();
         asio::co_spawn(control_io, wait_empty(nodes), asio::use_future).get();
         asio::co_spawn(control_io, verify_detach(client_context, primary_port, nodes), asio::use_future).get();
         asio::co_spawn(control_io, verify_attach_wait(client_context, primary_port, entry_ports[0], nodes),

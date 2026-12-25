@@ -15,7 +15,7 @@ usage() {
     local prefix=$program_name
     [[ -n "$role" ]] || prefix+=" <node|agent|proxy|dashboard>"
     echo "Usage: $prefix <operation> [options]" >&2
-    echo "  --install-certs FILE [--cert-dir DEST] [--dry-run]  Install or update a certificate bundle" >&2
+    echo "  --install-certs FILE [--cert-dir DEST] [--dry-run]  Install or update a ZIP or legacy tar.gz bundle" >&2
     echo "  --remove-certs [--cert-dir DEST] [--dry-run]        Back up and remove certificates" >&2
     echo "  --config FILE [--cert-dir SOURCE] [--start|--restart] [--dry-run]" >&2
     echo "  --verify-certs [--verify-host HOST]...             Opt in to certificate validation using system openssl" >&2
@@ -172,18 +172,34 @@ destination_cert_dir=$(realpath -ms -- "$destination_cert_dir")
 reject_links "$destination_cert_dir"
 if [[ "$certificate_action" == install ]]; then
     [[ -f "$archive" ]] || die "Certificate bundle not found: $archive"
-    cp -- "$archive" "$work_dir/input.tar.gz"
-    archive=$work_dir/input.tar.gz
-    members=$(tar -tzf "$archive") || die "Cannot read certificate bundle."
+    cp -- "$archive" "$work_dir/input"
+    archive=$work_dir/input
+    if [[ "$(head -c 2 "$archive")" == PK ]]; then
+        command -v unzip >/dev/null || die "ZIP certificate bundles require unzip."
+        format=zip
+        members=$(unzip -Z -1 "$archive") || die "Cannot read certificate bundle."
+        types=$(unzip -Z -l "$archive" '*') || die "Cannot read certificate bundle."
+    else
+        format=tar
+        members=$(tar -tzf "$archive") || die "Cannot read certificate bundle."
+        types=$(tar -tvzf "$archive") || die "Cannot read certificate bundle."
+    fi
     [[ "$(printf '%s\n' "$members" | LC_ALL=C sort)" == "$(printf '%s\n' "${required_files[@]}" | LC_ALL=C sort)" ]] ||
         die "Unexpected bundle contents; only the certificates and private key required by $role are allowed."
-    types=$(tar -tvzf "$archive") || die "Cannot read certificate bundle."
     while IFS= read -r entry; do
         [[ "$entry" == -* ]] || die "Certificate bundle must contain only regular files."
     done <<< "$types"
-    mkdir "$work_dir/certs"
-    tar -xzf "$archive" -C "$work_dir/certs" --no-same-owner --no-same-permissions
     cert_dir=$work_dir/certs
+    mkdir "$cert_dir"
+    for file in "${required_files[@]}"; do
+        # Write only to fixed names, never to paths supplied by the archive.
+        if [[ "$format" == zip ]]; then
+            (ulimit -f 1024; unzip -p -P '' "$archive" "$file") > "$cert_dir/$file" ||
+                die "Cannot extract certificate file: $file"
+        else
+            tar -xOzf "$archive" -- "$file" > "$cert_dir/$file"
+        fi
+    done
 fi
 
 if [[ "$certificate_action" != remove && "$role" != proxy ]]; then

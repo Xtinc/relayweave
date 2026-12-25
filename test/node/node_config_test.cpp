@@ -1,5 +1,5 @@
 #include "test_data.h"
-#include "relay_node.h"
+#include "node_config.h"
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -215,6 +215,12 @@ void verify_server_config()
         auto candidate = baseline;
         candidate["cluster"].erase(field);
         require_rejected(std::move(candidate), "missing cluster field");
+    }
+    for (const auto *field : {"address", "node_id"})
+    {
+        auto candidate = baseline;
+        candidate["cluster"][field] = "";
+        require_rejected(std::move(candidate), std::string("empty cluster.") + field);
     }
     {
         auto candidate = baseline;

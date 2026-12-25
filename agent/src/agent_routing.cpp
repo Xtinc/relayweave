@@ -14,35 +14,31 @@ static std::chrono::milliseconds age(const nlohmann::json &value)
     return Milliseconds(std::min(value.get<std::uint64_t>(), std::uint64_t(Milliseconds::max().count())));
 }
 
-AgentRouting::AgentRouting(asio::io_context &io, std::size_t max_nodes, std::string network_label)
-    : max_nodes_(max_nodes), network_label_(std::move(network_label)), probes_(io)
+AgentRouting::AgentRouting(asio::io_context &io, const AgentConfig &config) : config_(config), probes_(io)
 {
-    if (max_nodes == 0 || max_nodes > MAX_PATH_NODES)
-    {
-        throw std::invalid_argument("routing.max_nodes must be between 1 and 8");
-    }
 }
 
 bool AgentRouting::set_required_targets(ProbeSet::Targets targets)
 {
     if (targets == required_targets_)
-    {
         return false;
-    }
-    path_cache_.clear();
+
     required_targets_ = std::move(targets);
-    update_targets();
+    if (!update_targets())
+        return false;
+
+    path_cache_.clear();
     return true;
 }
 
-void AgentRouting::update_targets()
+bool AgentRouting::update_targets()
 {
     auto targets = required_targets_;
     for (const auto &[id, node] : snapshot_.nodes)
     {
         targets.insert_or_assign(id, node.address);
     }
-    probes_.set_targets(std::move(targets));
+    return probes_.set_targets(std::move(targets));
 }
 
 void AgentRouting::begin_request(std::uint64_t request_id, Clock::time_point now)
@@ -55,7 +51,7 @@ bool AgentRouting::request_pending(Clock::time_point now) const noexcept
     return pending_.request_id != 0 && now >= pending_.started && now - pending_.started < REQUEST_TIMEOUT;
 }
 
-std::optional<AgentRouting::SnapshotChanges> AgentRouting::accept_snapshot(const nlohmann::json &snapshot,
+std::optional<AgentRouting::SnapshotActions> AgentRouting::accept_snapshot(const nlohmann::json &snapshot,
                                                                           Clock::time_point now,
                                                                           std::string_view primary)
 {
@@ -89,7 +85,8 @@ std::optional<AgentRouting::SnapshotChanges> AgentRouting::accept_snapshot(const
             throw std::invalid_argument("Topology exceeds Agent entry limit");
         }
 
-        SnapshotChanges changes;
+        const auto previous_size = snapshot_.nodes.size();
+        bool removed = false;
         bool address_changed = false;
         if (same_epoch && version == snapshot_.version)
         {
@@ -102,34 +99,29 @@ std::optional<AgentRouting::SnapshotChanges> AgentRouting::accept_snapshot(const
             next.epoch = epoch;
             next.version = version;
             next.created = created;
-            next.parse(nodes, links, network_label_);
-            bool removed = false;
+            next.parse(nodes, links, config_.network_label);
             for (const auto &[id, node] : snapshot_.nodes)
             {
                 const auto found = next.nodes.find(id);
                 if (found == next.nodes.end())
-                {
                     removed = true;
-                    break;
-                }
-                address_changed |= found->second.address != node.address;
+                else if (found->second.address != node.address)
+                    address_changed = true;
             }
-            changes.sessions = removed || !same_epoch;
-            changes.targets = removed || address_changed || snapshot_.nodes.size() != next.nodes.size();
             snapshot_ = std::move(next);
         }
 
         // Late discovery can add an obsolete target even between two identical snapshots.
-        if (std::erase_if(required_targets_, [&](const auto &entry) {
-                return entry.first != primary && !snapshot_.nodes.contains(entry.first);
-            }))
-            changes = {true, true};
-        if (changes.sessions || address_changed)
+        const bool pruned = std::erase_if(required_targets_, [&](const auto &entry) {
+            return entry.first != primary && !snapshot_.nodes.contains(entry.first);
+        }) != 0;
+        const bool lost_node = removed || pruned;
+        const bool merge_targets = lost_node || address_changed || previous_size != snapshot_.nodes.size();
+        if (!same_epoch || lost_node || address_changed)
             path_cache_.clear();
-        if (changes.targets)
-            update_targets();
+        const bool refresh_probes = merge_targets && update_targets();
         pending_ = Pending{};
-        return changes;
+        return SnapshotActions{.refresh_probes = refresh_probes, .revalidate_sessions = !same_epoch || lost_node};
     }
     catch (...)
     {
@@ -209,11 +201,6 @@ void AgentRouting::stop()
     probes_.stop();
 }
 
-asio::awaitable<void> AgentRouting::close()
-{
-    return probes_.close();
-}
-
 std::chrono::milliseconds AgentRouting::Link::current_age(std::chrono::milliseconds elapsed) const noexcept
 {
     return age + std::min(elapsed, std::chrono::milliseconds::max() - age);
@@ -235,21 +222,18 @@ std::optional<RouteGraph::Path> AgentRouting::best_path(const std::string &desti
         return std::nullopt;
 
     // Charge each departing Node on its outgoing edges. The destination is common to all candidates.
-    RouteGraph graph;
-    if (max_nodes_ > 1 && elapsed < SNAPSHOT_EXPIRY)
-    {
-        for (const auto &[source, node] : snapshot_.nodes)
+    const auto outgoing = [&](const std::string &source, auto visit) {
+        const auto it = snapshot_.nodes.find(source);
+        if (it == snapshot_.nodes.end() || !it->second.fresh(elapsed))
+            return;
+        const auto &node = it->second;
+        for (const auto &[target, link] : node.outgoing)
         {
-            if (!node.fresh(elapsed))
-                continue;
-            for (const auto &[target, link] : node.outgoing)
-            {
-                if (const auto cost = routing_cost(link.quality, link.current_age(elapsed)))
-                    graph.add_link(source, target, *cost + node.bandwidth_penalty);
-            }
+            if (const auto cost = routing_cost(link.quality, link.current_age(elapsed)))
+                visit(target, *cost + node.bandwidth_penalty);
         }
-    }
-    auto route = graph.shortest_path(entries, destination, max_nodes_);
+    };
+    auto route = RouteGraph::shortest_path(entries, destination, config_.routing_max_nodes, outgoing);
     if (route)
     {
         const auto terminal = snapshot_.nodes.find(destination);
@@ -263,7 +247,7 @@ bool AgentRouting::path_available(const std::vector<std::string> &path, const st
                                   Clock::time_point now, bool configured) const
 {
     const auto elapsed = snapshot_.elapsed(now);
-    if (elapsed >= SNAPSHOT_EXPIRY || (configured && (path.size() > max_nodes_ || path.back() != destination)))
+    if (elapsed >= SNAPSHOT_EXPIRY || (configured && (path.size() > config_.routing_max_nodes || path.back() != destination)))
         return false;
 
     // Automatic graph edges require a fresh source report. Configured paths also require the destination.
