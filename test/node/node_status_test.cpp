@@ -69,6 +69,60 @@ void verify_service_ownership()
             "Expired session was still discoverable");
 }
 
+void verify_revocation_broadcast()
+{
+    asio::io_context io;
+    asio::ssl::context ssl(asio::ssl::context::tls);
+    NodeJournal journal(io.get_executor());
+    const ControlNodeConfig limits{"127.0.0.1", 0, 512, 3, 2};
+    RegistryMgr registry(limits, journal);
+    auto peer = std::make_shared<const PeerIdentity>(PeerIdentity{
+        PeerRole::Agent, "online", {}, std::chrono::system_clock::now() + 1h});
+    std::vector<ControlSessionPtr> clients;
+    for (int i = 0; i < 500; ++i)
+    {
+        auto &client = clients.emplace_back(std::make_shared<TLSChannel>(
+            asio::ip::tcp::socket(io), ssl, TLSChannelRole::S, test_tls::defaults));
+        registry.authenticate(registry.add(client), peer);
+    }
+    auto dashboard = std::make_shared<TLSChannel>(
+        asio::ip::tcp::socket(io), ssl, TLSChannelRole::S, test_tls::defaults);
+    registry.authenticate(registry.add(dashboard), std::make_shared<const PeerIdentity>(
+        PeerIdentity{PeerRole::Dashboard, "monitor", {}, peer->expires_at}));
+
+    Revocations policy(std::filesystem::path{});
+    auto snapshot = policy.snapshot();
+    snapshot["version"] = UINT64_MAX;
+    // Both arrays need their largest CBOR length headers when each has at least 256 entries.
+    for (int i = 0; i < max_revocations / 2; ++i)
+    {
+        auto digits = std::to_string(i);
+        snapshot["disabled_ids"].push_back(std::string(64 - digits.size(), 'd') + digits);
+        snapshot["revoked_fingerprints"].push_back(std::string(64 - digits.size(), '0') + digits);
+    }
+    policy.apply(snapshot, {});
+    // Maximize the metadata and counters in each envelope, including failed edits.
+    njson metadata{{"node_id", std::string(256, 'n')}, {"network_ports", njson::array({
+        {{"label", "default"}, {"address", "127.0.0.1"}}, {{"label", "x"}, {"address", "10.0.0.1"}}})}};
+    metadata["network_ports"][1]["label"] = std::string(max_node_metadata - njson::to_cbor(metadata).size() - 1, 'x');
+    require(njson::to_cbor(metadata).size() == max_node_metadata, "Expected full identification metadata");
+    metadata["revocations"] = snapshot;
+    for (const auto &message : {CtrlMessage{CtrlCommand::ServerIdentified, metadata},
+                                CtrlMessage{CtrlCommand::ClusterJoined, njson{{"revocations", snapshot}}},
+                                CtrlMessage{CtrlCommand::RevocationResult, njson{{"request_id", UINT64_MAX},
+                                    {"error", "Revocation list exceeds 960 entries"}, {"policy", snapshot}}}})
+        require(WireMessage::pack(message).size() <= WireMessage::max_payload_length + WireMessage::header_length,
+                "Full policy response fragmented");
+    CtrlMessage message{CtrlCommand::RevocationSnapshot, njson{{"policy", std::move(snapshot)}}};
+    auto frame = std::make_shared<const BytesBuf>(WireMessage::pack(std::move(message)));
+    require(frame->size() <= WireMessage::max_payload_length + WireMessage::header_length, "Snapshot fragmented");
+    registry.publish_revocations(policy, frame);
+    // Before io runs, each recipient must hold the same bytes, not a private JSON or buffer.
+    require(frame.use_count() == 501, "Broadcast did not share its encoded snapshot");
+    io.run();
+    require(frame.use_count() == 1, "Closed channels retained a broadcast");
+}
+
 void verify_service_traffic_ema()
 {
     ServiceTraffic traffic;
@@ -141,6 +195,8 @@ void verify_status_fragmentation()
     njson base{{"request_id", maximum},
                {"node_id", "master-1"},
                {"uptime_ms", maximum}};
+    base["revocation_version"] = maximum;
+    base["agents"] = njson::array();
     base["services"] = services;
     base["relays"] = njson::array();
     for (std::size_t index = 0; index < 1000; ++index)
@@ -176,6 +232,7 @@ int main()
     try
     {
         verify_service_ownership();
+        verify_revocation_broadcast();
         verify_service_traffic_ema();
         verify_status_fragmentation();
         std::cout << "[PASS] Node traffic sampling, accessor lifetime and large status fragmentation\n";

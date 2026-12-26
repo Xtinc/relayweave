@@ -13,7 +13,7 @@ class RelayAgent;
 
 /**
  * @brief Own local forwards, business sessions, UDP associations, and idle expiry on transfer_io.
- * @details Borrows RelayAgent through shutdown and owns its business RPK context. Owns all listeners and session
+ * @details Borrows RelayAgent through shutdown and owns its business TLS contexts. Owns all listeners and session
  * associations. Task completion removes the session and its indices, including on exceptional exit.
  * stop() cancels work. The owner drains transfer_io before destroying this object.
  */
@@ -45,6 +45,8 @@ class Forwarder
      * @throws std::exception On setup failure; call stop() and drain transfer_io even on partial startup.
      */
     void start();
+    /** @brief Apply a new policy and close denied sessions on transfer_io. */
+    asio::awaitable<void> apply_revocations(const njson &policy);
     /**
      * @brief Publish service availability; a changed location cancels its old UDP associations.
      * @param service Service name and transport.
@@ -68,10 +70,10 @@ class Forwarder
     /**
      * @brief Match a business message or create its producer session on transfer_io.
      * @param route Primary control source and logical business Node.
-     * @param message Owned message, routed by source Node and either Consumer request ID or endpoint UUID.
-     * @pre AgentControl has validated that message parameters are an object before posting to transfer_io.
+     * @param command Decoded relay command.
+     * @param params Message parameters validated as an object before posting to transfer_io.
      */
-    void relay_message(ServerRoute route, CtrlMessage message);
+    void relay_message(const ServerRoute &route, CtrlCommand command, const njson &params);
     /** @brief Stop admission and cancel all listeners, idle expiry and sessions once on transfer_io. */
     void stop();
 
@@ -109,6 +111,8 @@ class Forwarder
         std::map<asio::ip::udp::endpoint, Relays::const_iterator> clients;
     };
 
+    /** @brief Resolve a new local consumer and bind its expected Producer on transfer_io. */
+    std::shared_ptr<AgentSession> make_consumer(const ServiceKey &service, const AgentForwardConfig &config);
     asio::awaitable<void> accept_stream(StreamForward &forward);
     asio::awaitable<void> receive_local_datagrams(DatagramForwardId forward_id);
     asio::awaitable<void> expire_datagrams();
@@ -123,8 +127,10 @@ class Forwarder
     static constexpr std::size_t udp_opening_capacity = 100;
     RelayAgent &agent_;
     asio::any_io_executor executor_;
-    asio::ssl::context business_context_{asio::ssl::context::tls};
+    std::optional<asio::ssl::context> tls_context_;
+    std::optional<asio::ssl::context> dtls_context_;
     const AgentConfig &config_;
+    Revocations revocations_;
     asio::steady_timer udp_idle_timer_;
     std::unordered_map<std::string_view, const AgentServiceConfig *> services_;
     std::vector<StreamForward> stream_forwards_;

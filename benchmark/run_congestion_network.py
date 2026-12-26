@@ -26,7 +26,7 @@ def wait_file(path, process, timeout=10):
 
 def arguments():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--benchmark", type=Path, default=Path("build-flow-perf/benchmark/benchmark_congestion"))
+    p.add_argument("--benchmark", type=Path, default=Path("build-flow-perf/benchmark/benchmark_flow"))
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--flows", type=int, choices=range(1, 101), default=100, metavar="1..100")
     p.add_argument("--nodes", type=int, choices=range(2, 9), default=3, metavar="2..8")

@@ -79,12 +79,17 @@ class RelayNode
     friend class SingleSession;
     friend class MultiSession;
 
+    njson manage_revocations(const PeerIdentity &peer, bool admin, CtrlCommand command, const njson &params);
+    void sync_revocations(const njson &policy);
+    void publish_revocations(const njson &policy);
     asio::awaitable<void> control_accept_loop();
     asio::awaitable<void> run_control_session(SessionId id, ControlSessionPtr session, asio::ip::address_v4 source);
     void handle_cluster_message(CtrlCommand command, CtrlMessage message);
     /** @brief Stop admission and invalidate business state before notifying the external owner. */
     void cluster_failed(std::string reason);
-    void handle_control_message(SessionId id, const ControlSessionPtr &session, const CtrlMessage &message);
+    /** @brief Authorize the authenticated sender before local handling or forwarding to another Node. */
+    void handle_control_message(SessionId id, const ControlSessionPtr &session, const PeerIdentity &peer,
+                                bool dashboard_admin, const CtrlMessage &message);
     void detach(const AgentPeer &peer);
 
     void handle_relay(CtrlCommand command, const AgentPeer &session, const CtrlMessage &message);
@@ -110,6 +115,7 @@ class RelayNode
     asio::io_context::executor_type control_executor_;
 
     const NodeConfig config_;
+    Revocations revocations_;
     asio::ssl::context &ssl_context_;
     asio::ssl::context cluster_context_{asio::ssl::context::tls};
 

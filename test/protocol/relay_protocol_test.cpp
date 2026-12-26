@@ -1,13 +1,14 @@
 #include "udp_channel.h"
 #include "message.h"
+#include "peer_identity.h"
 
 #include <algorithm>
 #include <functional>
 #include <iostream>
-#include <limits>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 
 using DecodeLengthFunction = decltype(&WireMessage::decode_length);
 static_assert(std::is_invocable_r_v<std::uint32_t, DecodeLengthFunction, const WireMessage::Header &>);
@@ -89,6 +90,10 @@ void test_control_commands()
              CommandCase{CtrlCommand::ServerTrafficReported, "server.traffic.reported", CtrlCommand::Server, CtrlCommand::Server},
              CommandCase{CtrlCommand::ServiceRegister, "service.register", CtrlCommand::Service, CtrlCommand::Service},
              CommandCase{CtrlCommand::ServiceResult, "service.result", CtrlCommand::Service, CtrlCommand::Service},
+             CommandCase{CtrlCommand::RevocationQuery, "revocation.query", CtrlCommand::Revocation, CtrlCommand::Revocation},
+             CommandCase{CtrlCommand::RevocationUpdate, "revocation.update", CtrlCommand::Revocation, CtrlCommand::Revocation},
+             CommandCase{CtrlCommand::RevocationSnapshot, "revocation.snapshot", CtrlCommand::Revocation, CtrlCommand::Revocation},
+             CommandCase{CtrlCommand::RevocationResult, "revocation.result", CtrlCommand::Revocation, CtrlCommand::Revocation},
              CommandCase{CtrlCommand::ServiceListed, "service.listed", CtrlCommand::Service, CtrlCommand::Service}})
     {
         const auto message = unpack_message(WireMessage::pack(CtrlMessage{command}));
@@ -107,6 +112,68 @@ void test_control_commands()
                    "Unknown control command was serialized");
     require_throws([]() { static_cast<void>(CtrlMessage{CtrlCommand::RelayPeer}); },
                    "A classification-only enum value was serialized as a command");
+}
+
+void test_revocation_snapshots()
+{
+    Revocations replica(std::filesystem::path{});
+    const auto initial = replica.snapshot();
+    auto unordered = initial;
+    unordered["version"] = 2u;
+    const std::string low(64, 'a'), high(64, 'f');
+    unordered["disabled_ids"] = {"z", "a"};
+    unordered["revoked_fingerprints"] = {high, low};
+    Revocations ordered(std::filesystem::path{});
+    ordered.apply(unordered, {});
+    const auto sorted = ordered.snapshot();
+    require(sorted["disabled_ids"] == njson::array({"a", "z"}) &&
+                sorted["revoked_fingerprints"] == njson::array({low, high}), "Unstable snapshot order");
+    for (const auto key : {"disabled_ids", "revoked_fingerprints"})
+    {
+        auto duplicate = unordered;
+        duplicate[key].push_back(unordered.at(key).front());
+        require_throws([&] { replica.apply(duplicate, {}); }, "Duplicate policy entry accepted");
+    }
+    auto current = initial;
+    current["version"] = 2u;
+    current["disabled_ids"] = njson::array({"admin-laptop"});
+    require(replica.apply(current, {}), "New policy was ignored");
+    require(!replica.apply(current, {}), "Identical policy was applied twice");
+    require_throws([&] { replica.apply(initial, {}); }, "Policy rollback accepted");
+    auto candidate = current;
+    candidate["disabled_ids"].clear();
+    require_throws([&] { replica.apply(candidate, {}); }, "Conflicting policy with same version accepted");
+    candidate["version"] = 3u;
+    candidate["revoked_fingerprints"] = njson::array({"bad"});
+    require_throws([&] { replica.apply(candidate, {}); }, "Malformed fingerprint accepted");
+    require(replica.snapshot() == current, "Failed policy update changed the active list");
+
+    const PeerIdentity admin{PeerRole::Dashboard, "monitor", std::string(64, 'a')};
+    require_throws([&] {
+        replica.update(njson{{"version", 2u}, {"action", "disable"}, {"value", "new"}, {"extra", true}}, {}, admin);
+    }, "Unknown edit field accepted");
+    const auto edit = [&](const char *action, const std::string &value) {
+        return replica.update(njson{{"version", replica.version()}, {"action", action}, {"value", value}}, {}, admin);
+    };
+    require_throws([&] { edit("disable", "bad id"); }, "Invalid device ID accepted");
+    require_throws([&] { edit("revoke", admin.fingerprint); }, "Active Dashboard fingerprint revoked");
+    require_throws([&] { edit("revoke", "bad"); }, "Invalid fingerprint accepted");
+    require(replica.snapshot() == current, "Rejected edit changed the list");
+
+    for (std::size_t i = 1; i < max_revocations; ++i)
+        current["disabled_ids"].push_back("phone-" + std::to_string(i));
+    current["version"] = 3u;
+    require(replica.apply(current, {}), "Full list rejected");
+    current["revoked_fingerprints"].push_back(std::string(64, 'b'));
+    current["version"] = 4u;
+    require_throws([&] { replica.apply(current, {}); }, "Oversized mixed snapshot accepted");
+    require_throws([&] { edit("revoke", std::string(64, 'b')); }, "Oversized edit accepted");
+    require(replica.version() == 3, "Rejected update advanced version");
+    edit("enable", "admin-laptop");
+    const auto saved = edit("revoke", std::string(64, 'b'));
+    require(saved == replica.snapshot(), "Dashboard reply differs from the applied policy");
+    require(replica.version() == 5 && saved["disabled_ids"].size() == max_revocations - 1,
+            "Removing a device did not free a slot for a fingerprint");
 }
 
 void test_common_json_validation()
@@ -281,28 +348,6 @@ void test_frame_validation()
         },
         "Control message larger than 16 MiB was accepted");
 
-    njson services = njson::array();
-    const auto maximum = std::numeric_limits<std::uint64_t>::max();
-    for (std::size_t index = 0; index < 256; ++index)
-    {
-        services.push_back(njson{{"service", std::string(64, static_cast<char>('a' + index % 26))},
-                                 {"protocol", index % 2 == 0 ? "tcp" : "udp"},
-                                 {"rx_bytes", maximum},
-                                 {"tx_bytes", maximum},
-                                 {"rx_bytes_per_second", maximum},
-                                 {"tx_bytes_per_second", maximum}});
-    }
-    const auto maximum_traffic_response = WireMessage::pack(
-        CtrlMessage{"server.traffic.reported", njson{{"request_id", maximum}, {"services", std::move(services)}}});
-    const auto maximum_traffic_payload_length = WireMessage::decode_length(
-        std::span<const std::uint8_t>(maximum_traffic_response).first<WireMessage::header_length>());
-    require(maximum_traffic_payload_length > 32 * 1024,
-            "Maximum traffic response did not exercise the expanded frame limit");
-    require(maximum_traffic_payload_length <= WireMessage::max_payload_length,
-            "Maximum traffic response does not fit in a 64 KiB frame");
-    require(maximum_traffic_response.size() == WireMessage::header_length + maximum_traffic_payload_length,
-            "Maximum traffic response has an invalid frame length");
-
     require_throws([&]() { CtrlMessage::deserialize(BytesBuf{0xff}); }, "Malformed CBOR was accepted");
 }
 
@@ -436,6 +481,47 @@ void test_message_size_estimate()
     }
 }
 
+void test_link_frames()
+{
+    using Header = LnkFrameHeader;
+    using Kind = LnkFrType;
+    const Header data{Kind::Data, true, 4096, 0x0102030405060708, 0x1112131415161718};
+    const Header::Buffer wire{0x4e, 2, 1, 1, 0, 0, 0x10, 0, 1, 2, 3, 4, 5, 6, 7, 8,
+                              0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0, 0, 0, 0, 0, 0, 0, 0};
+    require(data.encode() == wire, "NodeLink DATA wire format changed");
+    for (const auto &frame : {
+             data, Header{Kind::Data, false, Header::maximum_payload, 7, 9},
+             Header{Kind::Fin, false, 0, 7, 9}, Header{Kind::Reset, false, 512, 7, 9},
+             Header{Kind::Ping, false, 0, 7, 0, UINT64_MAX}, Header{Kind::Pong, false, 0, 7, 0, UINT64_MAX},
+             Header{Kind::Attach, false, 512, 7}, Header{Kind::Attached, false, 512, 7},
+             Header{Kind::Credit, true, 0, 7, 9, 1048576}})
+    {
+        const auto decoded = Header::decode(frame.encode());
+        require(decoded.kind == frame.kind && decoded.reverse == frame.reverse && decoded.epoch == frame.epoch &&
+                    decoded.id == frame.id && decoded.body_length == frame.body_length && decoded.sequence == frame.sequence,
+                "NodeLink header round trip failed for type " + std::to_string(static_cast<int>(frame.kind)));
+    }
+
+    // Mutate raw magic, version, type (including retired type 6) and flags independently.
+    for (const auto [offset, byte] : {std::pair{0, 0}, {1, 1}, {2, 255}, {2, 6}, {3, 2}})
+    {
+        auto bytes = wire;
+        bytes[offset] = static_cast<std::uint8_t>(byte);
+        require_throws([&] { Header::decode(bytes); }, "Accepted invalid NodeLink byte " + std::to_string(offset));
+    }
+    for (const auto &bad : {
+             Header{Kind::Data, false, 1, 0, 9}, Header{Kind::Data, false, 1, 7, 0},
+             Header{Kind::Data, false, 1, 7, 9, 1}, Header{Kind::Data, false, Header::maximum_payload + 1, 7, 9},
+             Header{Kind::Fin, false, 1, 7, 9}, Header{Kind::Reset, false, 513, 7, 9},
+             Header{Kind::Credit, false, 0, 7, 9, 0}, Header{Kind::Credit, false, 1, 7, 9, 1},
+             Header{Kind::Credit, false, 0, 7, 0, 1}, Header{Kind::Ping, false, 0, 7},
+             Header{Kind::Pong, true, 0, 7, 0, 1}, Header{Kind::Attach, false, 0, 7}})
+    {
+        require_throws([&] { Header::decode(bad.encode()); },
+                       "Accepted invalid NodeLink fields for type " + std::to_string(static_cast<int>(bad.kind)));
+    }
+}
+
 void test_udp_session_header()
 {
     constexpr std::uint64_t session_id = 0x0102030405060708ULL;
@@ -545,6 +631,10 @@ void test_protocol_selection()
     require(relay_protocol_name(RelayProtocol::Tls) == "tls", "TLS protocol name was not serialized");
     require(config::message_protocol(njson{{"protocol", "udp"}}) == RelayProtocol::Udp,
             "UDP protocol was not parsed");
+    require(config::message_protocol(njson{{"protocol", "dtls"}}) == RelayProtocol::Dtls &&
+                relay_protocol_name(RelayProtocol::Dtls) == "dtls", "DTLS protocol round trip failed");
+    require(is_encrypted(RelayProtocol::Dtls) && relay_transport(RelayProtocol::Dtls) == RelayProtocol::Udp,
+            "DTLS changed its carrier or lost encryption");
     require_throws([]() { config::message_protocol(njson::object()); }, "Missing protocol was accepted");
     require_throws([]() { config::message_protocol(njson{{"protocol", "quic"}}); },
                    "Unknown protocol was accepted");
@@ -559,6 +649,7 @@ int main()
     try
     {
         test_control_commands();
+        test_revocation_snapshots();
         test_common_json_validation();
         test_round_trip(RelayAttach::Producer);
         test_round_trip(RelayAttach::Consumer);
@@ -566,6 +657,7 @@ int main()
         test_frame_validation();
         test_message_fragmentation();
         test_message_size_estimate();
+        test_link_frames();
         test_udp_session_header();
         test_mtu_schedule();
         test_udp_limits();

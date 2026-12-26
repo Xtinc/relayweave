@@ -11,7 +11,7 @@ Mirrors the C++ definitions in protocol/inc/message.h and protocol/src/message.c
         server.cluster {request_id, journal_after?: {node_id: {instance, seq}}}
                         -> every cluster node replies with one complete server.status.reported message
                               {request_id, node_id, uptime_ms, relays, journal?: {instance, next_seq, dropped, entries},
-                              services:[{service, protocol, rx_bytes, tx_bytes,
+                              agents:[{id, peer, connected_at, expires_at}, ...], services:[{service, protocol, rx_bytes, tx_bytes,
                               rx_bytes_per_second, tx_bytes_per_second,
                               accessors:{client: connections, ...}}, ...]}
     Heartbeat: server sends `ping`, client must reply `pong`.
@@ -21,6 +21,7 @@ cbor2 is used for (de)serialization so byte output matches nlohmann::json::to_cb
 
 from __future__ import annotations
 
+import re
 import struct
 from dataclasses import dataclass
 from typing import Any
@@ -36,6 +37,21 @@ FRAGMENT_PAYLOAD_LENGTH = MAX_PAYLOAD_LENGTH - 64
 # Sentinel the server uses before its first 1-second queue probe completes
 # (see RelayNode::schedule_queue_probe -> invalid = uint32_max).
 QUEUE_DELAY_UNSET = 0xFFFFFFFF
+
+
+def valid_device_id(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", value) is not None
+
+
+def valid_fingerprint(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) is not None
+
+
+def frame_length(header: bytes) -> int:
+    length = int.from_bytes(header, "big")
+    if not 1 <= length <= MAX_PAYLOAD_LENGTH:
+        raise ValueError(f"Invalid payload length in frame: {length}")
+    return length
 
 
 @dataclass
@@ -99,6 +115,10 @@ class MessageReceiver:
         self._assembled = bytearray()
         self._next_page = 0
         self._page_count = 0
+
+    @property
+    def assembling(self) -> bool:
+        return bool(self._assembled)
 
     def receive(self, payload: bytes) -> CtrlMessage | None:
         if not 1 <= len(payload) <= MAX_PAYLOAD_LENGTH:

@@ -1,6 +1,6 @@
 # RelayWeave 系统架构与详细设计
 
-本文描述 RelayWeave 1.0.9 的进程分工、控制协议、选路与数据转发。生命周期与所有权核对日期为 2026-12-24。附录 A 列出控制命令和报文示例，附录 B 按执行域索引源码，附录 C 记录所有权与排空约束，附录 D、E 保留演进记录和历史测量。示例配置中的取值与省略字段时的默认值分别列出。
+本文描述 RelayWeave 1.1.0 的进程分工、控制协议、选路与数据转发。生命周期与所有权核对日期为 2026-12-24。附录 A 列出控制命令和报文示例，附录 B 按执行域索引源码，附录 C 记录所有权与排空约束，附录 D、E 保留演进记录和历史测量。示例配置中的取值与省略字段时的默认值分别列出。
 
 | 文档 | 职责范围 |
 |---|---|
@@ -18,7 +18,7 @@
 RelayWeave 在 Consumer Agent 的本地监听端口和 Producer Agent 的目标服务之间建立中继。两端可以接入同一个 Node，也可以借助最多 8 个 Node 组成的路径跨区域转发。Agent 可同时发布和消费服务。
 
 1. **控制与业务分离**。Agent 与 Node、节点与 Master 通过 mTLS 交换 CBOR 控制消息。NodeLink 在接入完成后使用 32 字节二进制帧头转发业务，复用载荷缓冲。
-2. **三种业务协议**。TCP 保留双向半关闭，TLS 在两端 Agent 之间加密，UDP 保留报文边界并支持按路径 MTU 协商分片。
+2. **四种业务协议**。TCP/TLS 保留双向半关闭，UDP/DTLS 保留报文边界并支持按路径 MTU 协商分片。TLS 和 DTLS 在两端 Agent 之间加密。
 3. **执行域与所有权**。项目使用独立版 Asio 和 C++20 协程。Node 有四个单线程执行域，Agent 有两个。跨域操作通过投递和有界通道协调，共享计数器与索引按访问方式使用原子操作或互斥锁。
 4. **路径选择**。Agent 为新会话优先检查配置路径，必要时按 ICMP 测量、带宽余量与中继惩罚选路。存量会话保持原路径。
 5. **流控与调度**。多跳 TCP/TLS 使用逐跳信用窗口和按流交错的公平队列。UDP 队列满时丢包，保留健康的 Flow。
@@ -59,7 +59,7 @@ flowchart TB
    - 同时具备普通 RelayNode 的全部数据面与业务接入承载能力。
 2. **RelayNode (Slave)**：
    - 业务边缘与核心骨干节点。主动向 Master 发起集群长连接并维持心跳。
-   - 暴露公共接入端口：向 Agent 提供控制连接、TCP/TLS/UDP 业务接入端口。
+   - 暴露公共接入端口：向 Agent 提供控制连接、TCP/TLS/UDP/DTLS 业务接入端口。
    - 建立并维护与相邻节点的共享数据传输管道（`NodeLink`），执行高性能二进制分帧转发、逐跳信用流控与 FairQueue 调度。
    - 由 `NodeSession` 提供公共状态和取消操作，`SingleSession`、`MultiSession` 各自运行完整的建立、转发和收尾流程。
 3. **RelayAgent (Consumer 客户端代理)**：
@@ -126,7 +126,7 @@ Agent 只缓存按自身标签选定的地址；Dashboard 只校验展示所需�
 
 NodeLink 与 Node 间探测从双方共同的非 `default` 标签中按字典序选取第一个，没有共同标签时使用 `default`。
 建链两端根据成员元数据复核选择结果。Agent 根级配置单个 `network_label`，缺省为 `default`，
-用同一标签选择每个 Node 的探测和 TCP/TLS/UDP 接入地址，服务方与访问方分别选择。
+用同一标签选择每个 Node 的探测和 TCP/TLS/UDP/DTLS 接入地址，服务方与访问方分别选择。
 内网连接失败不自动回退公网，也不迁移存量会话。
 UDP 沿用单一监听 socket 和系统的回包源地址选择；多地址部署需保证回包源地址与 Agent 选择的目的地址一致。
 同网段多个本地地址使用通配监听时，需相应配置监听地址或系统路由，标签组件不改变 UDP 源地址选择。
@@ -164,7 +164,7 @@ Agent 在所选地址变化时更新探测目标并清除路径缓存；已知�
    - Proxy、Agent 和 Node 的流式转发在首次转发 FIN 后开始计算空闲时间。反向数据转发会刷新期限，第二个 FIN 正常结束转发，连续 1 分钟无转发进展则取消并回收会话。
 5. **UDP 拥塞保护与端到端分片**：
    - UDP 业务在队列满时采取尾丢弃策略，丢包保护健康流而不主动关闭 Flow。
-   - 多跳 UDP 的 Flow 收发队列各容纳 131 包，NodeLink 共享 UDP 发送队列容纳 131 个业务包，另留 4 个控制帧位置。空队列能接住一次最大报文的全部分片（65,467 字节按每片 500 字节计算，共 131 片）。发送时不等待凑齐分片。
+   - 多跳 UDP 的 Flow 收发队列各容纳 132 包，NodeLink 共享 UDP 发送队列容纳 132 个业务包，另留 4 个控制帧位置。每片 500 字节时，65,467 字节的 UDP 报文需 131 片，DTLS 加密后四条记录各需 33 片。发送时不等待凑齐分片。
    - 单节点最大载荷 65,499 字节（`65507 - 8`），多节点最大载荷 65,467 字节（`65507 - 8 - 32`）。超出上限的数据报在入口直接丢弃。协商分片后，由发送 Agent 按方向切片，接收 Agent 重组。中继节点沿用已有数据报队列，逐片转发。
 
 
@@ -355,7 +355,7 @@ Consumer 提交 `relay.open` 后，AgentSession 每次被唤醒都检查端点�
 
 AgentSession 用 `optional<RelayEndpoint>` 表示尚未获得或已获得的接入端点。端点保存地址、端口、uuid 和 ticket。安装前校验可选的 `flow_id`，UDP 另校验 `session_id`，直接生成报文头并按是否经过多跳设置载荷上限。会话只保留转发需要的结果。Forwarder 使用端点完成消息分派和去重，ServiceKey 和 RelaySelection 保存服务协议、选路及 epoch。
 
-业务会话使用一个固定的 `relay.open_timeout_ms` 截止时间，覆盖选路、Node 信令、数据接入、TLS 认证和服务确认。阶段限制只用于 DNS/TCP 连接（`server.connect_timeout_ms`）和实际 TLS 握手（`channel.handshake_timeout_ms`），取其与剩余建立预算的较小值。读取连接编号、发送 UDP attach、TLS 服务名和确认字节均直接使用原始建立截止时间，不为每次协议收发重新套用 connect timeout；宣布业务 Ready 前统一检查取消与总期限。
+业务会话使用一个固定的 `relay.open_timeout_ms` 截止时间，覆盖选路、Node 信令、数据接入、TLS/DTLS 认证和服务确认。阶段限制只用于 DNS/TCP 连接（`server.connect_timeout_ms`）和实际 TLS/DTLS 握手（`channel.handshake_timeout_ms`），取其与剩余建立预算的较小值。读取连接编号、发送 UDP attach、TLS/DTLS 服务名和确认消息均直接使用原始建立截止时间，不为每次协议收发重新套用 connect timeout；宣布业务 Ready 前统一检查取消与总期限。
 
 TLS 复制结束后，`finish_tls()` 用一个 `channel.disconnect_timeout_ms` 截止时间完成 close_notify、载体写半关闭和 EOF 校验，各步不续期。传输阶段不套用建立期限；Consumer UDP 的双向空闲回收、控制通道的心跳失联判定、Node 未绑定 socket 的准入期限和多跳 Finished 收尾分别保护不同资源，独立保留。
 
@@ -991,7 +991,7 @@ Agent 解析快照时将 `available` 换算为带宽惩罚。缺失、为 `null`
 
 ```mermaid
 flowchart TD
-    Agent["Agent 数据接入：TCP / TLS / UDP"] --> Endpoint["FlowStream / FlowDatagram"]
+    Agent["Agent 数据接入：TCP / TLS / UDP / DTLS"] --> Endpoint["FlowStream / FlowDatagram"]
     Endpoint <-->|"有界跨域队列、PooledBuffer 所有权转移"| Flow["FlowProtocol"]
     Flow --> Choice{"传输类型"}
     Choice -->|"TCP"| Credit["逐方向 DATA 信用窗口：320 KiB"]
@@ -1054,7 +1054,7 @@ flowchart LR
 
    `Producer=1`、`Consumer=2`，UUID 与 ticket 非零；编号为固定 64 位小写十六进制字符串。数据 Node 校验实际 AgentPeer、角色和当前票据，随后在 transfer_tcp_io 原子地消费待绑定 socket。相同请求幂等，不同连接不能覆盖已有槽位。编号公开而无授权能力，ticket 不在数据 TCP 上发送。未绑定连接受 `tcp.max_setup_connections` 和 `tcp.setup_timeout_ms` 限制；提前业务数据、断开、超时或停止均回收。单节点两端 UUID 相同、票据不同；多节点首末 UUID 各自分配。
 
-2. **端到端 TLS 业务**：收到 `relay.ready` 后，两端 Agent 使用 TLS 1.3 双向 RPK 握手，Consumer 为 client、Producer 为 server。固定公钥来自双方原共享客户端证书，私钥沿用原配置，无需签发 Producer 证书。Consumer 在加密通道内发送 4 字节大端长度及服务名（最多 64 字节）；Producer 核对服务、连接目标后返回单字节 `1`。随后每个加密业务帧为 4 字节大端长度及数据，最大 64 KiB，与 NodeLink 载荷上限无关；零长度是单方向业务 FIN。两方向排空后才交换 TLS close_notify，再半关闭 TCP 并等待对端 EOF。Node 始终只转发原始 TCP 字节，既不解密也不解析业务帧。
+2. **端到端 TLS 业务**：收到 `relay.ready` 后，两端 Agent 使用 TLS 1.3 双向 X.509 握手，Consumer 为 client、Producer 为 server。两端使用独立设备证书，按第 6.1.3 节校验身份。Consumer 在加密通道内发送 4 字节大端长度及服务名（最多 64 字节）；Producer 核对服务、连接目标后返回单字节 `1`。随后每个加密业务帧为 4 字节大端长度及数据，最大 64 KiB，与 NodeLink 载荷上限无关；零长度是单方向业务 FIN。两方向排空后才交换 TLS close_notify，再半关闭 TCP 并等待对端 EOF。Node 始终只转发原始 TCP 字节，既不解密也不解析业务帧。
 
 3. **UDP `DatagramHeader`**：Agent 的业务数据报以 8 字节大端非零 `session_id` 开头。首次接入直接发送 `WireMessage::pack(relay.attach)`，不加 session 头；收到 ready 前每 500ms 重试 attach，未协商分片时业务报文为会话头 + 用户载荷。Node 根据会话 ID 解复用并绑定来源地址。UDP 两端有各自的会话 ID，无 TCP 式接入连接。
 
@@ -1073,13 +1073,25 @@ flowchart LR
 
 协商成功后，每个业务数据报即使只有一片也带 8 字节大端分片头，依次为非零报文序号（32 位）、字节偏移（16 位）、原始总长度（16 位）。空数据报的偏移和长度均为零。发送端按偏移顺序逐片异步发送，上一片发送完成后立即提交下一片。除末片外，每片载荷长度等于该方向协商的上限。
 
-每个 Agent 接收循环持有一个 `UdpChannel::Receiver`，复用固定的收包区。单片报文直接从收包区交付，不影响正在重组的大报文。多片报文按偏移写入数据报缓冲区，位图记录已收到的分片，允许同一报文内乱序。偏移未对齐、长度不匹配、越界或重复的分片会被丢弃。收齐后直接借用数据报缓冲区交付，本地异步发送完成后才继续接收。
+Agent 通过 `send()` 和 `receive()` 转发普通 UDP 和 DTLS 业务报文。每个 `UdpChannel` 首次接收时分配私有的 `RecvState`，由通道持有收包区和重组状态。同一通道同时只允许一个接收操作。UDP 发送只处理封装和分片，不为分片设置定时器。普通接收调用 `receive(socket)`。DTLS 等待 OpenSSL 重传或服务请求重试时调用 `receive(socket, deadline)`。只有超时才返回 `data() == nullptr` 的缓冲区，并保留未完成的重组状态。空数据报长度为零，`data()` 仍指向收包区。
+
+单片报文直接从收包区交付，不影响正在重组的大报文。多片报文按偏移写入数据报缓冲区，位图记录已收到的分片，允许同一报文内乱序。偏移未对齐、长度不匹配、越界或重复的分片会被丢弃。收齐后直接借用数据报缓冲区交付，本地异步发送完成后才继续接收。
 
 每个会话最多保留最近两个已开始重组的大报文。收到更新序号的合法分片时，若当前报文尚未收齐，则将它移到上一槽，淘汰更早的报文。只有已占槽的旧报文可以继续补片。两槽按收齐顺序交付，互不等待，不设超时定时器。每槽首次使用时申请 65,508 字节并复用，只交换缓冲区所有权。协商后只收单片报文时无需分配重组缓冲区，顺序重组只用一个，交错时才用第二个。
 
 单片和多片报文共用 32 位序号，从 0xffffffff 回绕到 1。接收端用有符号差值判断分片的新旧。单片报文的序号领先上次重组序号达到四分之一圈时，接收端清除两槽的旧重组记录，避免长时间只传小包后，序号差超过半圈导致新大包被误判为旧包。
 
 单跳和多跳都只在建连时协商一次分片大小。会话期间不发送 UDP 探测包，忽略旧版本的零序号帧。发送遇到 `EMSGSIZE` 时丢弃当前数据报，保持会话和分片大小不变。路径 MTU 降低后，超过新上限的报文可能持续丢失，重新建立会话时才会采用更新后的测量值。
+
+#### 5.1.5 DTLS 端到端数据报
+
+`dtls` 是独立的业务协议，服务注册与查询须精确匹配。Consumer 的本地监听、Producer 的目标套接字和 Node 传输都复用 UDP。两端 Agent 收到 `relay.ready` 后，在各自的 `UdpChannel` 上运行 OpenSSL DTLS 1.2。Asio 负责套接字和定时器，OpenSSL 的数据报 BIO 对保留记录所在的报文边界。Node 无需业务密钥，沿用 UDP 端口、转发、容量与限速，线路统计包含握手和加密开销。
+
+1. Consumer 作为客户端，Producer 作为服务端，复用 §6.1.3 的双向 X.509 校验。握手重传由 OpenSSL 定时器驱动。`DtlsChannel::handshake()` 和 `confirm()` 各自使用局部定时器。握手阶段采用握手时限与总建立时限中较早的截止时间，服务请求和首次确认沿用同一总建立截止时间。到期时取消当前阶段的协程，等待在途收发结束后返回 `timed_out`。
+2. 握手成功后，Consumer 在加密通道内发送 4 个零字节和完整服务名。Producer 核对服务名后才解析并连接目标 UDP 地址，再返回 4 个零字节。Consumer 在总建立时限内每 250 毫秒重试，收到确认后才发送缓存的首包。等待确认时丢弃先到的业务分片，保持本轮重试时间和总截止时间不变。Producer 进入转发后对重复请求只回复确认，不再使用建立期的截止时间。控制记录不交付给应用。
+3. 每份业务报文按 [RFC 6347 §4.1](https://www.rfc-editor.org/rfc/rfc6347.html#section-4.1) 的单记录明文上限 16,384 字节切分。每条记录的明文包含 §5.1.4 的 8 字节分片头和最多 16,376 字节数据，分片头随数据一起认证。非零序号区分业务和控制。空报文发送一条只有分片头的记录。单节点 65,499 字节和多节点 65,467 字节的上限均保留，最多用四条记录。
+4. 加密后每个 BIO 数据报独立走 §5.1.4 的分片流程。接收端先重组密文，再经 DTLS 认证解密，最后重组原始应用数据报。两层序号和双槽重组窗口各自独立。缺片不交付部分数据，不阻塞下一份完整报文。业务层不发送确认、不重传、不保证顺序。
+5. 单个业务写协程与读协程各自持有独立的发送缓冲。业务写入时，OpenSSL 消费明文后即可把密文取回同一缓冲。读侧产生的控制报文使用另一缓冲。若一次调用产生多个数据报，先将额外的数据报从 BIO 取出，再等待异步发送。每块缓冲保留至对应数据报的最后一片发送完成。
 
 ---
 
@@ -1348,34 +1360,34 @@ flowchart TD
 
 ### 6.1 双向 TLS (mTLS) 与双 CA 隔离架构
 
-#### 6.1.1 信任边界：Server CA 与 Client CA 物理隔离
+#### 6.1.1 Server CA 与 Client CA
 
-将客户端与节点的签发根分离，可以独立管理两类身份的准入与轮换范围，并结合证书用途约束维护控制面的信任边界。
+Server CA 只签发 Node 证书，节点间 mTLS 和客户端对 Node 的校验使用 `server-ca.pem`。Client CA 单独签发设备证书，Node 控制入口和两端 Agent 的加密业务使用 `client-ca.pem` 验证设备。每个终端独立保管私钥。
 
-RelayWeave 确立了**两条互不相交的根信任链**：
-1. **Server CA (`server-ca.pem`)**：
-   - 唯一的职能是为所有的 RelayNode 服务器签发节点证书（`server.pem`）。
-   - **分发范围**：分发给所有 RelayAgent（作为受信任服务端根）以及所有 RelayNode（作为节点间集群控制的互信根）。
-2. **Client CA (`client-ca.pem`)**：
-   - 唯一的职能是为授权接入的 RelayAgent 签发客户端身份证书（`shared-client.pem`）。
-   - **分发范围**：分发给 RelayNode 节点，作为 Agent 控制端口 18443 的客户端验证根 `ca_file`；Agent 使用 Server CA 验证 Node。
+#### 6.1.2 控制身份
 
-#### 6.1.2 节点证书与客户端证书职能划分
+Node 证书同时具备 `serverAuth` 和 `clientAuth`。设备证书具有 `clientAuth`，能发布服务的 `producer` 和 `agent` 另具备 `serverAuth`。从已验证的唯一 SAN URI `urn:relayweave:<role>:<id>` 提取角色和 ID，与叶证书 SHA-256 指纹、到期时间组成 `PeerIdentity`。
 
-- **服务器节点证书（`server.pem`）**：
-  - 拥有扩展密钥用法：`extendedKeyUsage = serverAuth, clientAuth`。
-  - 在集群控制连接（端口 18447）上，发起端节点以其作为客户端身份、对端节点以其作为服务端身份，完成同 CA 下的对等 mTLS 握手。
-- **客户端接入证书（`shared-client.pem`）**：
-  - 拥有扩展密钥用法：`extendedKeyUsage = clientAuth`。
-  - X.509 证书用于端口 18443 的控制身份认证，无法伪装成中继节点；同一私钥及证书公钥也用于 Agent 间 TLS 1.3 RPK，不受 X.509 serverAuth/SAN 约束。
-
----
+Node 按身份授权控制指令。`consumer` 仅可查询并请求 TLS / DTLS 服务，`producer` 发布服务，`agent` 可兼任两者并使用明文服务，`dashboard` 可读取监控状态。`server.status.reported` 固定包含 `agents` 数组，按在线非 Dashboard 控制会话报告 `id`、`fingerprint`、`peer`、`connected_at`、`expires_at`，时间为 Unix 秒。Node 用 `revocation_version` 报告已应用版本。
 
 #### 6.1.3 Agent 端到端身份与信任边界
 
-Forwarder 拥有独立业务 TLS context，复用原控制凭据，并严格固定对端 RPK 为本地证书公钥。只接受 TLS 1.3 与双向 RPK，关闭会话恢复及 0-RTT；NodeConnection 的 CA、有效期及名称校验不变。需要支持 RPK 的 OpenSSL 3.2 或更高版本。
+Forwarder 的业务 TLS 1.3 和 DTLS 1.2 共用本机控制证书及私钥，独立加载 Client CA，执行双向 X.509 认证并关闭会话恢复。Consumer 校验预期发布者 `peer_id`，Producer 在访问目标前核对角色、设备 ID 和加密请求内的服务名。Node 能观察流量大小和时序、选择路由、断开业务，但没有 Agent 的密钥。
 
-共享私钥提供群体认证，不能区分具体客户；持有同一私钥的成员能相互冒充。只有自身节点凭据的 Node 无法冒充 Agent 或解密业务，但仍掌握服务路由、流量大小和时序，并能中断连接。服务确认不替代独立用户认证。双方共享同一凭据时，启用 TLS 只需改双方 service/forward 的 `protocol`；凭据轮换需统一部署。
+发布端按 TLS / DTLS 服务的 `allowed_peer_ids` 核对证书设备 ID。省略时仅允许完整 `agent`，空数组拒绝所有设备，指定后仅允许列出的 `consumer` 或 `agent` 设备。Node 不持有服务白名单，未获授权的设备可能查到服务并建立临时中继，发布端会在连接实际目标前拒绝请求。
+
+吊销清单中设备 ID 和证书指纹合计最多 960 条。每条最多占 66 个 CBOR 字节，`server.identified` 中 `node_id` 和 `network_ports` 组成的对象编码后最多 2 KiB。加上命令和版本等字段，初始化、广播和管理回复都可放入一个 64 KiB 控制帧。其他控制消息沿用原有分片机制。
+
+设备控制连接完成双向 TLS 握手后，首条应用命令必须是 `server.identify {}`。Node 在 TLS 握手完成后立即检查当前吊销清单和 Master 同步状态，收到 `server.identify` 后再次检查，覆盖等待期间的策略变化。未初始化的连接不能注册、查询或打开服务。心跳由传输层独立处理。
+
+- `consumer`、`producer`、`agent` 都会收到 `params.revocations`。Agent 在传输线程应用初始清单，成功后才注册、发现服务。后续更新由 Node 通过同一连接主动推送，每次重连重新同步。
+- `dashboard` 收到节点信息和当前连接的 `dashboard_admin` 标志，不接收清单广播。看板通过监控连接发送管理请求，用 `request_id` 匹配响应。仅 Master 回环来源且证书 ID 匹配 `control.dashboard_admin_id` 的看板可以查询、修改清单。断线后不重放写入。
+
+Agent 和 Slave 在初始吊销清单应用完成后释放握手响应中的临时 JSON，再进入持续接收循环。后续校验使用已生效的策略。
+
+Master 串行校验变更，查询和更新均拒绝未知字段。清单内同一类型不允许重复条目，输出按设备 ID 和指纹分别排序。每次更新只生成一份清单快照，保存成功后用同一份快照广播并回复 Dashboard。查询和被拒绝的更新不触发广播。每个 Node 对一次广播只编码一次，直连业务设备和已加入的 Slave 共用不可变帧。
+
+Slave 与 Master 失联或保存策略失败时关闭已认证会话，重连时从 `cluster.joined` 的 `params.revocations` 同步。Node 和 Agent 按 ID 或证书指纹清退命中会话，证书到期按系统时钟独立触发。详见[证书制作与部署](证书制作与部署.md)。
 
 ### 6.2 身份校验与 SAN 规划规范
 
@@ -1391,6 +1403,7 @@ Master 先通过集群 mTLS 验证对端节点证书，再由 `ClusterRoom::avai
 
 | 通信通道 | 握手类型 | 客户端校验服务端的规则 | 服务端校验客户端的规则 |
 |---|---|---|---|
+| **Agent 对 Agent 业务** | TLS 1.3 / DTLS 1.2 | Client CA、服务端用途、角色及预期设备 ID | Client CA、客户端用途、角色和服务白名单。两端检查有效期，两端均检查自动同步的吊销清单。 |
 | **Agent -> Node 控制面 (18443)** | mTLS | 校验 Server 证书由 `server-ca.pem` 签发；校验连接的目标 IP/域名匹配 Server 证书的 SAN 列表。 | 校验 Client 证书由 `client-ca.pem` 签发；检查证书未过期。 |
 | **Node -> Master 集群控制 (18447)** | mTLS | 校验 Master 证书由 `server-ca.pem` 签发；校验 Master 的 SAN。 | 要求 Slave 提供受 Server CA 信任的节点证书。成员标识另按 §6.2.1 检查。 |
 | **Node <-> Node 数据链路 (18448)** | 普通 TCP/UDP | 基于 Master 下发的 Token 和共享连接确认完成配对，数据面采用定长二进制帧头，不运行附加 TLS。 | 基于 Master 下发的 Token 和共享连接确认完成配对。 |
@@ -1423,7 +1436,7 @@ sequenceDiagram
     N->>C: relay.ready
     N->>P: relay.ready
     opt TLS 业务
-        C->>P: 经 Node 进行 TLS 1.3 双向 RPK 握手
+        C->>P: 经 Node 进行 TLS 1.3 双向 X.509 握手
         C->>P: 加密服务名确认请求
         P->>T: 认证和服务核对成功后连接目标
         P-->>C: 加密成功确认
@@ -1509,7 +1522,7 @@ sequenceDiagram
     Egress->>Egress: activate() 激活本地端点
     Egress->>P: relay.ready
     opt TLS 业务
-        C->>P: 经 Flow 进行双向 RPK 握手与加密服务名请求
+        C->>P: 经 Flow 进行双向 X.509 握手与加密服务名请求
         P->>Target: 认证和服务核对成功后连接目标
         P-->>C: 加密成功确认
     end
@@ -1553,7 +1566,7 @@ sequenceDiagram
 4. **入口激活与全双工数据流转**：
    - Node-1 返回 `relay.opened` 后，Consumer 即可完成本端接入；本端准备与尾端 `relay.peer.attached` 可并行推进，不等待尾端才通知 Consumer。
    - Node-1 同时满足本端 Prepared 与尾端准备条件后激活首端 `FlowStream`，向 Node-3 发送 `relay.peer.ready`，向 Consumer 发送 `relay.ready`；Node-3 再激活尾端并通知 Producer。
-   - TCP 直接复制，TLS 先由两端 Agent 完成 RPK 握手、服务核对和目标连接。数据进入 `FlowStream`，使用定长二进制帧头，通过逐跳信用流控（`Credit`）和 `FairQueue` 在跨节点物理 `NodeLink` 上传输。
+   - TCP 直接复制，TLS 先由两端 Agent 完成 X.509 握手、服务核对和目标连接。数据进入 `FlowStream`，使用定长二进制帧头，通过逐跳信用流控（`Credit`）和 `FairQueue` 在跨节点物理 `NodeLink` 上传输。
 5. **双向半关闭与事务销毁**：
    - 业务完成时，载体 EOF 转化为 `LnkFrType::Fin` 二进制帧沿路径流动；TLS 的业务 FIN 和 close_notify 仅由 Agent 处理。双向数据刷写、peer Finished 协调及数据任务排空后，Ingress 通过 `flow.close.request` 请求 Master 释放路径；Master 向各路径节点提交 `flow.close` 并收集确认。
 
@@ -1657,7 +1670,7 @@ Node 的业务还要计入 `NodeSession` 控制流程和每会话一个 `Session
 
 ## 9. 配置参考与可观测性
 
-Node、Agent、Dashboard 的证书路径在 JSON 中显式填写。相对路径基于配置文件所在目录解析，也支持绝对路径。Node 和 Agent 示例使用 `certs/`，Dashboard 使用 `dashboard-certs/`。Agent 和 Dashboard 共用 `client.zip`，Linux 上分别安装以配合各自的服务账户。
+Node、Agent、Dashboard 的证书路径在 JSON 中显式填写。相对路径基于配置文件所在目录解析，也支持绝对路径。Node 和 Agent 示例使用 `certs/`，Dashboard 使用 `dashboard-certs/`。Agent 和 Dashboard 分别安装对应角色和设备的独立 ZIP。
 
 ### 9.1 RelayNode 完整配置字典与示例
 
@@ -1669,6 +1682,7 @@ Node 与 Agent 共用可选的 `channel` 配置。握手、断开和心跳间隔
 {
   "bandwidth_mbps": 100,
   "certificate": {
+    "revoked_file": "revoked.json",
     "ca_file": "certs/client-ca.pem",
     "server_ca_file": "certs/server-ca.pem",
     "certificate_chain": "certs/server.pem",
@@ -1734,6 +1748,7 @@ Node 与 Agent 共用可选的 `channel` 配置。握手、断开和心跳间隔
 |---|---|---|---|
 | **`certificate.ca_file`** | 路径 | 必填 | Client CA 根证书路径。用于在控制端口（18443）校验接入 Agent 的客户端证书。 |
 | **`certificate.server_ca_file`** | 路径 | 必填 | Server CA 根证书路径。用于在集群控制端口（18447）上校验对端 Node 的身份。 |
+| **`certificate.revoked_file`** | 路径 | 必填 | 设备吊销清单。 |
 | **`certificate.certificate_chain`** | 路径 | 必填 | 本节点的 TLS 证书链文件。 |
 | **`certificate.private_key`** | 路径 | 必填 | 本节点的 TLS 私钥文件。部署权限见[证书制作与部署](证书制作与部署.md)。 |
 | **`cluster.role`** | 字符串 | `"master"` 或 `"slave"` | 集群角色。`master` 负责路径安装协调；`slave` 需配置连接 Master。 |
@@ -1744,8 +1759,9 @@ Node 与 Agent 共用可选的 `channel` 配置。握手、断开和心跳间隔
 | **`cluster.tcp_port`、`udp_port`** | 端口 | 必填 | NodeLink 端口，监听地址分别复用 `tcp.address`、`udp.address`。 |
 | **`control`、`tcp`、`udp` 下的 `address`、`port`** | 字符串、端口 | 必填 | 分别配置 Agent 控制、流式业务、数据报业务入口。 |
 | **`control.max_connections`、`tcp.max_setup_connections`** | 整数 | 省略时各 1024，显式值 1～1000 | 前者限制 Agent 控制连接，Master 还按相同数值单独限制集群连接。后者限制未绑定的业务 TCP 连接。 |
+| **`control.dashboard_admin_id`** | 设备 ID | 默认关闭 | 仅 Master 可配置，指定本机管理看板证书 ID。 |
 | **`control.max_services`、`max_services_per_session`** | 整数 | 默认 256、16，均为 1～256 | 单连接上限不能超过本机上限。 |
-| **`tcp.max_relays`、`udp.max_relays`** | 整数 | 必填，1～10000 | TCP 与 TLS 共用流式额度，UDP 单独计数。首末节点的多跳会话总数还受 `control.max_connections` 限制。每个节点的 `FlowProtocol` 最多管理 1000 条 Flow。 |
+| **`tcp.max_relays`、`udp.max_relays`** | 整数 | 必填，1～10000 | TCP 与 TLS 共用流式额度，UDP 与 DTLS 共用数据报额度。首末节点的多跳会话总数还受 `control.max_connections` 限制。每个节点的 `FlowProtocol` 最多管理 1000 条 Flow。 |
 | **`tcp.setup_timeout_ms`、`udp.setup_timeout_ms`** | 整数 | 默认 10000 | 对应业务的建立期限。TCP 还用该时长限制未绑定连接。 |
 | **`rx_bytes_per_second`、`tx_bytes_per_second`** | 非负整数 | 默认 0 | 各业务入口分别设置限速，零表示不限速。 |
 | **`rx_max_burst_bytes`、`tx_max_burst_bytes`** | 非负整数 | 默认 0 | UDP 某方向启用限速时，该方向必须显式配置正数突发容量。 |
@@ -1798,9 +1814,11 @@ RelayAgent 负责声明导出的服务（`services`）或本地监听端口映�
     "connect_timeout_ms": 5000
   },
   "certificate": {
+    "revoked_file": "agent-revoked.json",
+    "business_ca_file": "certs/client-ca.pem",
     "ca_file": "certs/server-ca.pem",
-    "certificate_chain": "certs/shared-client.pem",
-    "private_key": "certs/shared-client.key",
+    "certificate_chain": "certs/client.pem",
+    "private_key": "certs/client.key",
     "server_name": ""
   },
   "channel": {
@@ -1862,16 +1880,18 @@ RelayAgent 负责声明导出的服务（`services`）或本地监听端口映�
 |---|---|---|
 | **`network_label`** | 字符串 | Node 地址选择标签，缺省 `default`，非空、精确匹配。 |
 | **`server.host` / `port`** | 字符串/整数 | 均必填。主控 Node 的连接地址和端口，示例端口为 18443。 |
-| **`certificate`** | 对象 | 必填 `ca_file`、`certificate_chain`、`private_key`。可选的 `server_name` 控制 SNI，见 §6.2.1。 |
+| **`certificate`** | 对象 | 必填 `ca_file`、`business_ca_file`、`certificate_chain`、`private_key`。`services` 非空时必填 `revoked_file`，纯 Consumer 可省略，省略时自动使用 `<配置文件名>.revoked.json` 缓存。可选的 `server_name` 控制 SNI，见 §6.2.1。 |
 | **`reconnect.initial_delay_ms`、`max_delay_ms`** | 正整数 | 默认 500、10000。初始重连延迟不能超过最大延迟。 |
 | **`relay.open_timeout_ms`** | 正整数，默认 10000 | 单个业务会话从创建到业务 Ready 的总建立预算，各阶段不续期。 |
 | **`server.connect_timeout_ms`** | 正整数，默认 5000 | DNS/TCP 连接操作上限；业务连接同时受剩余总建立预算限制。 |
-| **`channel.handshake_timeout_ms`** | 正整数，默认 5000 | 实际 TLS 握手上限；业务 TLS 同时受剩余总建立预算限制。 |
+| **`channel.handshake_timeout_ms`** | 正整数，默认 5000 | 实际 TLS/DTLS 握手上限；业务 TLS/DTLS 同时受剩余总建立预算限制。 |
 | **`channel.disconnect_timeout_ms`** | 正整数，默认 5000 | 控制通道的 TLS 关闭握手时限。TLS 业务双向结束后，关闭握手与载体 EOF 校验共用这一时限。 |
 | **`relay.udp_idle_timeout_ms`** | 正整数，默认 60000 | Consumer UDP 关联双向业务空闲期限；回收通过既有取消链路释放 Node/Producer 资源。 |
 | **`routing.max_nodes`** | 整数 1～8 (默认 4) | 单条路径允许的最大 Node 数，含入口和目的节点。 |
 | **`services`** | 数组 (Producer 配置) | 最多 256 项，服务名唯一。每项必填 `name`、`target_host`、`target_port` 和 `protocol`。 |
-| **`forwards`** | 数组 (Consumer 配置) | 每项必填 `service`、`listen_address`、`listen_port` 和 `protocol`。TCP 与 TLS 共用监听地址和端口的去重范围，UDP 独立。 |
+| **`forwards`** | 数组 (Consumer 配置) | 每项必填 `service`、`listen_address`、`listen_port` 和 `protocol`。TCP 与 TLS 共用监听地址和端口的去重范围，UDP 与 DTLS 共用另一组。 |
+| **`services[].allowed_peer_ids`** | 设备 ID 数组 | 仅适用于 TLS / DTLS。省略时仅允许完整 `agent`，空数组全部拒绝，非空时仅允许列出的 `consumer` 或 `agent`。 |
+| **`forwards[].peer_id`** | 字符串 | TLS 和 DTLS 必填 Producer 设备 ID，明文协议禁用。 |
 | **`forwards[].path`** | Node ID 数组 (默认 `[]`) | 可选完整优先路径，含入口与服务目的 Node；拓扑和探测判定可用时优先采用，否则自动选路。详见 §4.3.4。 |
 
 ---
@@ -1969,8 +1989,8 @@ Node 地址元数据统一为 `network_ports: [{label, address}, ...]`，遵守 
 | `0x05000002` | `TopologyReport` | `"topology.report"` | 节点向 Master 上报链路探测度量 |
 | `0x05000003` | `TopologyQuery` | `"topology.query"` | Agent/Dashboard 查询集群拓扑快照 |
 | `0x05000004` | `TopologySnapshot`| `"topology.snapshot"` | Master 返回全局拓扑图与质量矩阵 |
-| `0x06000001` | `ServerIdentify` | `"server.identify"` | 控制连接身份请求 |
-| `0x06000002` | `ServerIdentified` | `"server.identified"` | 控制连接身份确认 |
+| `0x06000001` | `ServerIdentify` | `"server.identify"` | 设备控制连接首条应用命令，参数为空对象 |
+| `0x06000002` | `ServerIdentified` | `"server.identified"` | 返回节点信息，非 Dashboard 设备同时收到吊销清单 |
 | `0x06000003` | `ServerLoad` | `"server.load"` | 节点负载查询 |
 | `0x06000004` | `ServerLoaded` | `"server.loaded"` | 节点负载回复 |
 | `0x06000005` | `ServerCluster` | `"server.cluster"` | 集群状态查询 |
@@ -1985,6 +2005,10 @@ Node 地址元数据统一为 `network_ports: [{label, address}, ...]`，遵守 
 | `0x07000005` | `ServiceLocated` | `"service.located"` | 返回服务所在的宿主 Node 信息 |
 | `0x07000006` | `ServiceList` | `"service.list"` | 服务列表查询 |
 | `0x07000007` | `ServiceListed` | `"service.listed"` | 服务列表回复 |
+| `0x08000001` | `RevocationQuery` | `"revocation.query"` | Dashboard 向 Master 查询清单，携带非零 `request_id` |
+| `0x08000002` | `RevocationUpdate` | `"revocation.update"` | 携带 `request_id`、当前 `version`、`action`（disable、enable、revoke、unrevoke）和 `value`（ID 或指纹） |
+| `0x08000003` | `RevocationSnapshot` | `"revocation.snapshot"` | 向下游推送完整 `policy` |
+| `0x08000004` | `RevocationResult` | `"revocation.result"` | 回复 `request_id`、当前 `policy` 和可选 `error`。无管理权限的看板只收到请求号和错误，监控连接保留。 |
 
 ---
 
@@ -2221,7 +2245,7 @@ Commit、Close 和以上回复均不携带 path、addresses、links、transport�
 
 ##### 1. `service.register` 与 `service.result`
 
-Agent 发送非零 `request_id` 和 1 至 256 个服务。每项的 `service` 在批内唯一，只允许 1～64 个 ASCII 字母、数字、点、下划线或连字符。`protocol` 为 `tcp`、`tls` 或 `udp`。配置中的 `services[].name` 映射为报文中的 `service`。Node 和 Agent 需同步升级。
+Agent 发送非零 `request_id` 和 1 至 256 个服务。每项的 `service` 在批内唯一，只允许 1～64 个 ASCII 字母、数字、点、下划线或连字符。`protocol` 为 `tcp`、`tls`、`udp` 或 `dtls`。配置中的 `services[].name` 映射为报文中的 `service`。Node 和 Agent 需同步升级。
 
 ```json
 {
@@ -2292,11 +2316,12 @@ Node 回显 `request_id` 并返回 `errors` 数组。全部成功时数组为空
 | **`protocol/inc/flow_protocol.h`**<br>`protocol/src/flow_protocol.cpp` | `FlowProtocol`<br>`FlowState`<br>`FlowStream`<br>`FlowDatagram` | `cluster_data_io` | 逻辑流状态机、端点接口抽象、逐跳信用发布与背压、帧分发管理。 |
 | **`protocol/inc/lnk_channel.h`**<br>`protocol/src/lnk_channel.cpp` | `LnkChannel`<br>`NodeLink`<br>`PooledBuffer`<br>`LnkFrame` | `cluster_data_io` | 物理相邻节点 Socket（TCP/UDP）长连接维护、PMR 缓冲池管理、帧定界。 |
 | **`protocol/inc/fair_queue.h`** | `FairQueue<Tag, T>` | `cluster_data_io` | 物理 TCP NodeLink 上的流标签交错插入近似公平调度器。 |
-| **`protocol/inc/tls_channel.h`**<br>`protocol/src/tls_channel.cpp` | `TLSChannel`<br>`PeerBlacklist` | 连接或监听入口所属执行域 | mTLS 控制通道、帧读取、业务 RPK 认证配置，以及各 TCP 入口独立的 IPv4 违规计数与临时封禁。 |
+| **`protocol/inc/tls_channel.h`**<br>`protocol/src/tls_channel.cpp` | `TLSChannel`<br>`PeerBlacklist` | 连接或监听入口所属执行域 | mTLS 控制通道、帧读取、业务 X.509 认证配置，以及各 TCP 入口独立的 IPv4 违规计数与临时封禁。 |
 | **`protocol/inc/dualindex_map.h`** | `DualIndexMap` | 调用方串行访问 | 唯一主键查询、按副键限制容量和整组删除、按主键有序遍历。 |
 | **`protocol/inc/icmp.h`**<br>`protocol/src/icmp.cpp` | `ICMP` | `control_io` | 共享 Echo 收发、周期采样、MTU 搜索和按地址缓存。 |
 | **`protocol/inc/xfr_channel.h`**<br>`protocol/src/xfr_channel.cpp` | `connect_relay`、`connect_relay_endpoint` | 连接所属执行器 | 主动 TCP 建连、MSS 上限和双向流转发。 |
 | **`protocol/inc/udp_channel.h`**<br>`protocol/src/udp_channel.cpp` | `UdpLimits`、`UdpChannel` | 控制与 UDP 传输执行器 | 交换方向载荷上限，按会话处理数据报。 |
+| **`protocol/inc/dtls_channel.h`**<br>`protocol/src/dtls_channel.cpp` | `DtlsChannel` | Agent 传输执行器 | DTLS 握手、服务确认及加密记录收发，复用 `DatagramAssembly` 重组数据报。 |
 | **`protocol/inc/link_quality.h`**<br>`protocol/src/link_quality.cpp` | `LinkQuality` | `control_io` | 基于 EMA 与打分截断的单尺度网络链路质量评估器。 |
 | **`route/inc/route_graph.h`** | `RouteGraph` | `control_io` | 有向加权图模型，执行带 `relay_penalty` 的多源分层最短路径搜索。 |
 | **`node/inc/node_config.h`**<br>`node/src/node_config.cpp` | `NodeConfig` 及各配置段 | 启动线程 | 集中定义配置结构，加载、校验配置并解析证书路径。 |
@@ -2425,7 +2450,7 @@ SessionTransfer 通过 `RelayTransport&` 借用管理器，多节点会话通过
 
 `unbound_.size()` 只统计仍可认领的连接，用于限制接入数量。绑定成功即移除索引，剩余清理工作由 TCP 线程在退出前执行完毕。
 
-期限按资源寿命分别定义：业务建立总预算、DNS/TCP 连接上限、实际 TLS 握手上限、未绑定 socket 期限、Link/Flow 事务期限、控制心跳、Consumer UDP idle 及双向传输完成后的收尾期限。单方向 FIN 后仍有反向业务时不进入收尾计时；正常 TCP/TLS 传输不套用建立期限或任意总时长限制。
+期限按资源寿命分别定义：业务建立总预算、DNS/TCP 连接上限、实际 TLS/DTLS 握手上限、未绑定 socket 期限、Link/Flow 事务期限、控制心跳、Consumer UDP idle 及双向传输完成后的收尾期限。单方向 FIN 后仍有反向业务时不进入收尾计时；正常 TCP/TLS 传输不套用建立期限或任意总时长限制。
 
 ### C.4 异常、取消与资源回滚
 
@@ -2469,7 +2494,7 @@ SessionTransfer 通过 `RelayTransport&` 借用管理器，多节点会话通过
 | 12 / F、H | 已实施 | Consumer UDP 按双向空闲回收。多跳对端 `Finished` 和 Agent TLS 关闭分别有期限。生效阶段见 D.2.2。 |
 | 13 / A | 已清理 | Node 与 Agent 启动时设置线程名，已移除自动提升线程调度优先级的逻辑（Linux `SCHED_RR`、Windows `ABOVE_NORMAL`）。 |
 | 14 / G | 已实施 | 主控断线时 `Forwarder::control_disconnected` 取消原业务。重连后重新注册、发现服务，旧会话不能跨连接续接。 |
-| 15 / H | 已实施 | 控制面使用 mTLS，TCP/TLS 共用连接编号绑定和流式管道。TLS 业务由两端 Agent 完成 TLS 1.3 双向 RPK 认证和加密服务确认，单跳和多跳 Node 均转发密文。普通 TCP、UDP 服务不因此获得端到端加密。 |
+| 15 / H | 已实施 | 控制面使用 mTLS，TCP/TLS 共用连接编号绑定和流式管道。TLS 业务由两端 Agent 完成 TLS 1.3 双向 X.509 认证和加密服务确认，单跳和多跳 Node 均转发密文。普通 TCP、UDP 服务不因此获得端到端加密。 |
 
 ### D.2 控制消息与会话管理
 
@@ -2495,7 +2520,8 @@ SessionTransfer 通过 `RelayTransport&` 借用管理器，多节点会话通过
 |---|---|
 | Node 共享 UDP 接收任务 | 每个接收循环使用 65,508 字节。 |
 | Agent 本地 UDP 入口 | `maximum_user_payload + 1`，即 65,500 字节。单跳和多跳可转发的用户载荷分别最多为 65,499 和 65,467 字节。 |
-| Agent 中继接收器 `UdpChannel::Receiver` | 对象内固定保留 1,473 字节收包区。未协商分片时借用首个 65,508 字节的槽收包。协商后用小收包区，按需分配最多两个 65,508 字节重组槽。 |
+| Agent 中继接收状态 `UdpChannel::RecvState` | 首次接收时分配，包含 1,473 字节收包区。未协商分片时借用首个 65,508 字节的槽收包。协商后用小收包区，按需分配最多两个 65,508 字节重组槽。 |
+| Agent 端到端数据报 `DtlsChannel` | 每会话复用两块 18,445 字节发送缓冲和一块 16,384 字节解密缓冲。密文接收复用底层 `UdpChannel` 的接收状态，另有按需分配的明文重组槽和 OpenSSL 状态。两个 BIO 的写缓冲各为 36,890 字节。 |
 
 收包时多读一个字节用于识别超长报文。两个重组槽允许相邻大报文交错到达，更早的未完成报文可能被淘汰，详见第 5.1.4 节。以上容量不含队列、池缓存和内核缓冲区，不能直接用作进程内存上限。
 
@@ -2532,7 +2558,7 @@ SessionTransfer 通过 `RelayTransport&` 借用管理器，多节点会话通过
 | J3 / TLS 帧复用 | 保留现状 | `xfr_channel.cpp` 与 `AgentSession::establish_tls` 共用 4 字节长度编解码。业务 DATA/FIN 和一次性服务确认有不同的结束语义与期限，继续分开实现。 |
 | J4 / UUID 与接入校验 | 已分层 | `RelayNode` 按 UUID 查找，单跳和多跳会话核对来源与角色，`authorize_attach` 核对 ticket、连接编号和建立期限。数据域在实际移交前复核配对与 socket。 |
 | J5 / 接入异常 | 已修复 | `RelayNode` 在分派前用 `RelayAttach::from_msg` 解析一次。格式错误记调试日志并忽略，合法请求按索引交给会话。 |
-| J6 / 服务与传输协议 | 保留现状 | 继续共用 `RelayProtocol`。建链时 UDP 使用数据报，TCP 和 TLS 服务使用 TCP 载体。`NodeLinkMgr` 拒绝将 TLS 声明为 Link 传输协议。 |
+| J6 / 服务与传输协议 | 保留现状 | 继续共用 `RelayProtocol`。建链时 UDP 和 DTLS 使用 UDP 载体，TCP 和 TLS 使用 TCP 载体。`NodeLinkMgr` 拒绝将 TLS 或 DTLS 声明为 Link 传输协议。 |
 | J7 / 建流容量 | 已实施 | `RelayNode::start_relay` 同时检查协议额度与多跳额度，`Forwarder` 单独限制 UDP 建立并发。会话在排空前仍计数，详见 D.2。 |
 | J8 / 绑定完成通知 | 原建议已失效 | 逐次 attach 任务和 `bindings_done_` 已删除。`SessionTransfer::attach` 用 `authorized_` 按角色去重，重复提交相同连接编号无副作用，冲突编号被拒绝。 |
 | J9 / 接入协程拆分 | 已实施 | `attach_stream` 与 `attach_udp` 已分开。TLS Producer 在认证且核对服务名后连接目标，再发确认。UDP 等待 Ready 时每 500 毫秒重发接入报文，受同一建立期限限制。 |
@@ -2596,9 +2622,9 @@ SessionTransfer 通过 `RelayTransport&` 借用管理器，多节点会话通过
 | 2026-11-06 / 最终协议审视 | 三项协议回归通过，21.56 秒；完整构建及全量 52 通过、1 ICMP 跳过、0 失败，130.23 秒 | 包括低于已发送量的旧 CREDIT；保持格式、额度、期限、队列和任务排空语义。 |
 | 2026-12-24 / Node 与 Agent 生命周期简化 | Linux AArch64 Debug 分组运行全部 59 项 CTest，59 项通过，0 跳过。业务基准程序通过语法检查。 | 覆盖部分启动失败、未启动时停止、停机期间迟到的 attach、请求号回绕、集群断线与重连。网络测试在隔离网络命名空间运行，包含真实 ICMP 探测。对象尺寸见 8.2.2。 |
 
-原始覆盖主要由现有测试承担：公共协议组含 pooled_buffer、relay_protocol、relay_pair、token_bucket、async_event、tls_channel_mtls、tls_rpk、tcp/tls/udp_relay、lnk_flow_receive/control 和 lnk_channel_flows；会话与集群组含 agent_session、forwarder、forwarder_messages、node_connection、session_transfer、node_relay_capacity、node_links、node_flows、node_shutdown、cluster_integration、udp_session_routing；完整路径组含 relay_integration、udp_relay_integration、relay_paths、agent_cluster、agent_cluster_control 和 proxy_relay_integration。测试入口与分组维护在 [测试目录](../test/README.md)。
+原始覆盖主要由现有测试承担：公共协议组含 pooled_buffer、relay_protocol、relay_pair、token_bucket、async_event、tls_channel_mtls、tls_x509、tcp/tls/udp_relay、lnk_flow_receive/control 和 lnk_channel_flows；会话与集群组含 agent_session、forwarder、forwarder_messages、node_connection、session_transfer、node_relay_capacity、node_links、node_flows、node_shutdown、cluster_integration、udp_session_routing；完整路径组含 relay_integration、udp_relay_integration、relay_paths、agent_cluster、agent_cluster_control 和 proxy_relay_integration。测试入口与分组维护在 [测试目录](../test/README.md)。
 
-后续重构继续遵循以下验收边界：真实 Agent 的端到端 TLS 不能由直接连 Node 的载体测试代替；控制绑定成功不能代替 RPK、服务确认和完整关闭校验；Flow 观察完成不能代替数据任务排空。计时器回归应驱动到实际条件满足，并使用独立测试保护期限，固定执行器轮次不能证明期限已触发。
+后续重构继续遵循以下验收边界：真实 Agent 的端到端 TLS 不能由直接连 Node 的载体测试代替；控制绑定成功不能代替 X.509、服务确认和完整关闭校验；Flow 观察完成不能代替数据任务排空。计时器回归应驱动到实际条件满足，并使用独立测试保护期限，固定执行器轮次不能证明期限已触发。
 
 ### E.2 控制消息字节数与数量边界
 

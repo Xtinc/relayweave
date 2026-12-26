@@ -1,6 +1,6 @@
+#include "tls_credentials.h"
 #include "node_address_fixture.h"
 #include "tls_test_config.h"
-#include "test_data.h"
 #include "node_test_config.h"
 #include "relay_agent.h"
 #include "relay_node.h"
@@ -9,7 +9,6 @@
 #include <asio/experimental/awaitable_operators.hpp>
 #include <chrono>
 #include <deque>
-#include <filesystem>
 #include <future>
 #include <iostream>
 #include <openssl/ssl.h>
@@ -26,22 +25,6 @@ void require(bool condition, const std::string &message)
 {
     if (!condition)
         throw std::runtime_error(message);
-}
-
-void configure_server(asio::ssl::context &context, const std::filesystem::path &data)
-{
-    context.use_certificate_chain_file((data / "tls_channel_test_server.pem").string());
-    context.use_private_key_file((data / "tls_channel_test_server.key").string(), asio::ssl::context::pem);
-    context.load_verify_file((data / "tls_channel_test_client_ca.pem").string());
-    require(SSL_CTX_check_private_key(context.native_handle()) == 1, "Server certificate and key do not match");
-}
-
-void configure_client(asio::ssl::context &context, const std::filesystem::path &data)
-{
-    context.load_verify_file((data / "tls_channel_test_ca.pem").string());
-    context.use_certificate_chain_file((data / "tls_channel_test_client.pem").string());
-    context.use_private_key_file((data / "tls_channel_test_client.key").string(), asio::ssl::context::pem);
-    require(SSL_CTX_check_private_key(context.native_handle()) == 1, "Client certificate and key do not match");
 }
 
 std::uint16_t unused_port(asio::io_context &io, std::set<std::uint16_t> &used)
@@ -149,9 +132,7 @@ asio::awaitable<std::shared_ptr<TLSChannel>> open_control(asio::ssl::context &co
     co_await socket.async_connect({asio::ip::address_v4::loopback(), port}, asio::use_awaitable);
     auto channel = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::C, test_tls::cluster);
     co_await channel->start("127.0.0.1");
-    channel->send(CtrlMessage{"server.identify", njson::object()});
-    require((co_await channel->async_receive(1s)).command == "server.identified",
-            "Cluster status client was not identified");
+    co_await test_tls::identify(*channel);
     co_return channel;
 }
 
@@ -265,6 +246,8 @@ asio::awaitable<void> discovery_peer(tcp::acceptor &acceptor, asio::ssl::context
     auto channel = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::S, test_tls::cluster);
     co_await channel->start({});
     std::uint64_t previous_request = 0;
+    bool registered = false;
+    bool lookup_before_registration = false;
     auto location = [&](std::uint64_t request, bool available) {
         channel->send(CtrlMessage{"service.located", njson{{"request_id", request},
             {"service", "service-b"}, {"protocol", "tcp"},
@@ -276,10 +259,18 @@ asio::awaitable<void> discovery_peer(tcp::acceptor &acceptor, asio::ssl::context
             auto message = co_await channel->async_receive();
             if (message.command == "server.identify")
             {
-                channel->send(CtrlMessage{"server.identified", njson{{"node_id", "discovery"}, {"network_ports", test_node_address("127.0.0.1").to_params().at("network_ports")}}});
+                channel->send(CtrlMessage{"server.identified", njson{{"revocations", Revocations(std::filesystem::path{}).snapshot()}, {"node_id", "discovery"}, {"network_ports", test_node_address("127.0.0.1").to_params().at("network_ports")}}});
+            }
+            else if (message.type() == CtrlCommand::ServiceRegister)
+            {
+                const auto &params = config::message_params(message);
+                registered = params.at("services").at(0).at("service") == "service-b";
+                channel->send(CtrlMessage{CtrlCommand::ServiceResult,
+                    njson{{"request_id", params.at("request_id")}, {"errors", njson::array()}}});
             }
             else if (message.command == "service.lookup")
             {
+                lookup_before_registration |= !registered;
                 const auto request = config::require_unsigned(config::message_params(message), "request_id", true);
                 if (!previous_request)
                 {
@@ -318,19 +309,14 @@ asio::awaitable<void> discovery_peer(tcp::acceptor &acceptor, asio::ssl::context
     }
     upstream->disconnect();
     channel->disconnect();
+    require(registered && !lookup_before_registration, "Local service lookup preceded registration");
 }
 
 asio::awaitable<void> verify_discovery(asio::ssl::context &context, std::uint16_t entry_port)
 {
-    const auto executor = co_await asio::this_coro::executor;
     std::array<std::shared_ptr<TLSChannel>, 2> sessions;
     for (auto &session : sessions)
-    {
-        tcp::socket socket(executor);
-        co_await socket.async_connect({asio::ip::address_v4::loopback(), entry_port}, asio::use_awaitable);
-        session = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::C, test_tls::cluster);
-        co_await session->start("127.0.0.1");
-    }
+        session = co_await open_control(context, entry_port);
     // Request IDs are local to each client: identical IDs must not mix sessions.
     sessions[0]->send(CtrlMessage{"service.lookup", njson{{"request_id", 17},
         {"service", "service-a"}, {"protocol", "tcp"}}});
@@ -359,11 +345,9 @@ int main()
 {
     try
     {
-        const auto data = test_data::directory();
-        asio::ssl::context server_context(asio::ssl::context::tls_server);
-        asio::ssl::context client_context(asio::ssl::context::tls_client);
-        configure_server(server_context, data);
-        configure_client(client_context, data);
+        auto server_context = test_tls::endpoint("server", test_tls::client_ca);
+        auto client_context = test_tls::endpoint("client");
+        auto dashboard = test_tls::endpoint("dashboard");
 
         asio::io_context control_io(1);
         asio::io_context transfer_io(1);
@@ -475,7 +459,7 @@ int main()
             }
         }
         require(passed, "Two-server client routing did not become ready: " + last_error);
-        asio::co_spawn(control_io, verify_cluster_status(client_context, control_a, control_b, 2),
+        asio::co_spawn(control_io, verify_cluster_status(dashboard, control_a, control_b, 2),
                        asio::use_future).get();
         asio::co_spawn(control_io, verify_topology(client_context, control_a, control_b), asio::use_future).get();
         asio::co_spawn(control_io, verify_discovery(client_context, control_a),
@@ -505,7 +489,7 @@ int main()
             {
                 try
                 {
-                    asio::co_spawn(control_io, verify_cluster_status(client_context, control_a, control_b, 2),
+                    asio::co_spawn(control_io, verify_cluster_status(dashboard, control_a, control_b, 2),
                                    asio::use_future).get();
                     return;
                 }
@@ -551,6 +535,9 @@ int main()
         auto discovery_task = asio::co_spawn(control_io,
             discovery_peer(discovery_acceptor, server_context, client_context, control_a), asio::use_future);
         auto recovery_config = client_config(discovery_acceptor.local_endpoint().port());
+        // The same Agent publishes and looks up this service on its control connection.
+        recovery_config.services.push_back(
+            AgentServiceConfig{"service-b", "127.0.0.1", target_b, RelayProtocol::Tcp});
         recovery_config.forwards.push_back(
             AgentForwardConfig{"service-b", "127.0.0.1", recovery_forward, RelayProtocol::Tcp});
         auto &recovery_client = add_agent(std::move(recovery_config));

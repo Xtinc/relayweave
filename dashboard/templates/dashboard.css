@@ -1633,6 +1633,21 @@
   }
   .search input::placeholder { color: var(--text-muted); }
   .table-wrap { overflow: visible; }
+  #policy-status, #policy-sync, #policy-form { margin: 0 20px 14px; font-size: 13px; overflow-wrap: anywhere; }
+  #policy-status[data-error="true"] { color: var(--status-critical-ink); }
+  #policy-form { display: flex; flex-wrap: wrap; gap: 8px; }
+  #policy-value { min-width: 12em; flex: 1; font-family: var(--font-mono); }
+  #revocations :is(button, input, select), #agent-body button {
+    padding: 6px 10px; border-radius: 6px; border: 1px solid var(--border-strong);
+    background: var(--surface-2); font-size: 12px;
+  }
+  #revocations button, #agent-body button { cursor: pointer; white-space: nowrap; color: var(--series-1); }
+  #revocations button:disabled, #agent-body button:disabled { cursor: wait; opacity: 0.55; }
+  #revocations button:hover, #agent-body button:hover { background: var(--surface-3); }
+  #agent-body td:last-child { white-space: nowrap; }
+  #agent-body button[data-action="revoke"] { color: var(--status-critical-ink); }
+  .agent-list { max-height: 320px; overflow: auto; }
+  .agent-list td { overflow-wrap: anywhere; }
   table.svc {
     width: 100%;
     border-collapse: collapse;

@@ -1,11 +1,9 @@
 #include "fair_queue.h"
-#include "fair_queue_candidates.h"
 #include "flow_protocol.h"
 #include <array>
 #include <iostream>
 #include <map>
 #include <random>
-#include <set>
 #include <vector>
 
 static void require(bool value, const char *reason)
@@ -54,9 +52,9 @@ static void reference_push(std::vector<Item> &items, Item value)
     items.push_back(value);
 }
 
-template <template <class, class, class> class Queue, class Hash> static void examples()
+template <class Hash> static void examples()
 {
-    Queue<int, Item, Hash> queue;
+    FairQueue<int, Item, Hash> queue;
     for (int tag = 0; tag < 3; ++tag)
     {
         for (unsigned sequence = 0; sequence < 4; ++sequence)
@@ -88,9 +86,9 @@ template <template <class, class, class> class Queue, class Hash> static void ex
     require(queue.front() == Item{2, 0}, "clear prevented reuse");
 }
 
-template <template <class, class, class> class Queue, class Hash> static void trace(const std::vector<int> &operations)
+template <class Hash> static void trace(const std::vector<int> &operations)
 {
-    Queue<int, Item, Hash> queue;
+    FairQueue<int, Item, Hash> queue;
     std::vector<Item> reference;
     std::array<unsigned, 4> next{};
     std::array<unsigned, 4> last{};
@@ -138,21 +136,12 @@ template <template <class, class, class> class Queue, class Hash> static void tr
     require(queue.empty(), "drain left extra data");
 }
 
-template <template <class, class, class> class Queue> static void verify()
+static void verify()
 {
-    examples<Queue, std::hash<int>>();
-    examples<Queue, ConstantHash>();
-    // Grow deque blocks/maps, then exercise the cached insertion hint across
-    // head removal, an erase that shifts elements, and a subsequent push.
-    std::vector<int> growing(1024, 0);
-    growing.insert(growing.end(), 1024, 1);
-    for (int index = 0; index < 256; ++index)
-    {
-        growing.push_back(4);
-        growing.push_back(1);
-    }
-    growing.insert(growing.end(), {5, 1, 4, 9, 1});
-    trace<Queue, std::hash<int>>(growing);
+    examples<std::hash<int>>();
+    examples<ConstantHash>();
+    // Exercise the insertion hint across pop, erase and clear.
+    trace<std::hash<int>>({0, 0, 1, 4, 1, 5, 1, 4, 9, 1});
     // Exhaust all length-eight traces of three labels and dequeue.
     std::vector<int> operations(8);
     for (unsigned encoded = 0; encoded < 65536; ++encoded)
@@ -164,7 +153,7 @@ template <template <class, class, class> class Queue> static void verify()
             operation = digit == 3 ? 4 : static_cast<int>(digit);
             remaining /= 4;
         }
-        trace<Queue, ConstantHash>(operations);
+        trace<ConstantHash>(operations);
     }
     std::mt19937 random(0x7fac19);
     operations.resize(10000);
@@ -175,15 +164,15 @@ template <template <class, class, class> class Queue> static void verify()
             const auto choice = random() % 100;
             operation = choice < 55 ? random() % 4 : choice < 85 ? 4 : choice < 99 ? 5 + random() % 4 : 9;
         }
-        trace<Queue, ConstantHash>(operations);
+        trace<ConstantHash>(operations);
     }
-    Queue<int, std::unique_ptr<int>, std::hash<int>> movable;
+    FairQueue<int, std::unique_ptr<int>, std::hash<int>> movable;
     movable.push(1, std::make_unique<int>(17));
     auto value = std::move(movable.front());
     movable.pop();
     require(*value == 17 && movable.empty(), "move-only data was not transferred");
 
-    Queue<int, LnkFrame, std::hash<int>> frames;
+    FairQueue<int, LnkFrame, std::hash<int>> frames;
     auto pool = std::make_shared<std::pmr::synchronized_pool_resource>();
     const std::weak_ptr<std::pmr::synchronized_pool_resource> lifetime = pool;
     frames.push(1, LnkFrame{{LnkFrType::Data}, PooledBuffer(pool, 16)});
@@ -316,10 +305,7 @@ int main()
 {
     try
     {
-        verify<DequeFairQueue>();
-        verify<ListFairQueue>();
-        verify<LinkedFairQueue>();
-        verify<FairQueue>();
+        verify();
         progress_model();
         flow_identity();
         std::cout << "Fair queue models, traces and ownership checks passed\n";

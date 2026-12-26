@@ -1,5 +1,4 @@
-#include "test_data.h"
-#include "tls_test_config.h"
+#include "agent_test_config.h"
 #include "node_test_config.h"
 #include "proxy_server.h"
 #include "relay_agent.h"
@@ -12,6 +11,7 @@
 #include <openssl/ssl.h>
 #include <stdexcept>
 #include <thread>
+#include <unordered_set>
 
 namespace
 {
@@ -43,32 +43,6 @@ std::uint16_t unique_port(asio::io_context &io, std::initializer_list<std::uint1
             return port;
         }
     }
-}
-
-void configure_common(asio::ssl::context &context)
-{
-    context.set_options(asio::ssl::context::default_workarounds | asio::ssl::context::no_sslv2 |
-                        asio::ssl::context::no_sslv3 | asio::ssl::context::no_tlsv1 | asio::ssl::context::no_tlsv1_1);
-}
-
-void configure_server(asio::ssl::context &context)
-{
-    const auto data = test_data::directory();
-    configure_common(context);
-    context.use_certificate_chain_file((data / "tls_channel_test_server.pem").string());
-    context.use_private_key_file((data / "tls_channel_test_server.key").string(), asio::ssl::context::pem);
-    context.load_verify_file((data / "tls_channel_test_client_ca.pem").string());
-    require(SSL_CTX_check_private_key(context.native_handle()) == 1, "Server certificate and key do not match");
-}
-
-void configure_client(asio::ssl::context &context)
-{
-    const auto data = test_data::directory();
-    configure_common(context);
-    context.load_verify_file((data / "tls_channel_test_ca.pem").string());
-    context.use_certificate_chain_file((data / "tls_channel_test_client.pem").string());
-    context.use_private_key_file((data / "tls_channel_test_client.key").string(), asio::ssl::context::pem);
-    require(SSL_CTX_check_private_key(context.native_handle()) == 1, "Client certificate and key do not match");
 }
 
 asio::awaitable<void> http_origin_session(tcp::socket socket)
@@ -159,7 +133,7 @@ asio::awaitable<void> socks_chain_probe(std::uint16_t proxy_port, std::uint16_t 
     co_await asio::async_read(socket, asio::buffer(method), asio::cancel_after(3s, asio::use_awaitable));
     require(method == std::array<std::uint8_t, 2>{0x05, 0x00}, "SOCKS5 handshake did not traverse the tunnel");
 
-    constexpr std::string_view host = "127.0.0.1";
+    constexpr std::string_view host = "localhost";
     std::vector<std::uint8_t> request{0x05, 0x01, 0x00, 0x03, static_cast<std::uint8_t>(host.size())};
     request.insert(request.end(), host.begin(), host.end());
     request.push_back(static_cast<std::uint8_t>(echo_port >> 8));
@@ -206,12 +180,9 @@ int main()
 {
     try
     {
-        asio::ssl::context server_context(asio::ssl::context::tls_server);
-        asio::ssl::context producer_context(asio::ssl::context::tls_client);
-        asio::ssl::context consumer_context(asio::ssl::context::tls_client);
-        configure_server(server_context);
-        configure_client(producer_context);
-        configure_client(consumer_context);
+        auto server_context = test_tls::endpoint("server", test_tls::client_ca);
+        auto producer_context = test_tls::endpoint("producer");
+        auto consumer_context = test_tls::endpoint("consumer");
 
         asio::io_context control_io(1);
         asio::io_context transfer_tcp_io(1);
@@ -233,6 +204,8 @@ int main()
         asio::co_spawn(proxy_io, origin_accept_loop(echo_origin, false), asio::detached);
 
         ProxyConfig proxy_config;
+        proxy_config.socks5_targets.emplace().insert(echo_origin.local_endpoint());
+        proxy_config.socks5_allow_udp = false;
         proxy_config.socks5 = {"127.0.0.1", proxy_socks_port};
         proxy_config.http.address = "127.0.0.1";
         proxy_config.http.port = proxy_http_port;
@@ -253,30 +226,19 @@ int main()
                        std::move(node_config));
         node.start();
 
-        AgentConfig producer_config;
-        producer_config.host = "127.0.0.1";
-        producer_config.port = control_port;
-        producer_config.connect_timeout = 1s;
-        producer_config.reconnect_initial_delay = 50ms;
-        producer_config.reconnect_max_delay = 200ms;
-        producer_config.channel = test_tls::fast;
+        auto producer_config = make_test_agent_config(control_port);
+        const std::unordered_set<std::string> allowed{"test-consumer"};
         producer_config.services = {
-            {"proxy-http", "127.0.0.1", proxy_http_port, RelayProtocol::Tls},
-            {"proxy-socks5", "127.0.0.1", proxy_socks_port, RelayProtocol::Tls},
+            {"proxy-http", "127.0.0.1", proxy_http_port, RelayProtocol::Tls, allowed},
+            {"proxy-socks5", "127.0.0.1", proxy_socks_port, RelayProtocol::Tls, allowed},
         };
         RelayAgent producer(control_io, transfer_tcp_io, producer_context, std::move(producer_config));
 
-        AgentConfig consumer_config;
-        consumer_config.host = "127.0.0.1";
-        consumer_config.port = control_port;
-        consumer_config.connect_timeout = 1s;
-        consumer_config.reconnect_initial_delay = 50ms;
-        consumer_config.reconnect_max_delay = 200ms;
+        auto consumer_config = make_test_agent_config(control_port);
         consumer_config.relay_open_timeout = 2s;
-        consumer_config.channel = test_tls::fast;
         consumer_config.forwards = {
-            {"proxy-http", "127.0.0.1", local_http_port, RelayProtocol::Tls},
-            {"proxy-socks5", "127.0.0.1", local_socks_port, RelayProtocol::Tls},
+            {"proxy-http", "127.0.0.1", local_http_port, RelayProtocol::Tls, {}, "test-producer"},
+            {"proxy-socks5", "127.0.0.1", local_socks_port, RelayProtocol::Tls, {}, "test-producer"},
         };
         RelayAgent consumer(control_io, transfer_tcp_io, consumer_context, std::move(consumer_config));
 

@@ -2,7 +2,7 @@
 
 `relayweave-proxy` 提供两个可独立启用的 TCP 入口。HTTP 入口支持普通 HTTP 请求和 CONNECT 隧道，SOCKS5 入口支持无认证协商、TCP CONNECT 和 UDP ASSOCIATE。
 TCP 和 UDP 的目标地址均可为 IPv4、IPv6 或域名；域名在代理出口解析。
-两个入口均不验证客户端身份。SOCKS5 未实现 BIND、用户名密码和 GSSAPI 认证。
+HTTP 入口不验证客户端身份。SOCKS5 未实现 BIND 和 GSSAPI 认证。
 协议依据为 [RFC 1928](https://www.rfc-editor.org/rfc/rfc1928.txt)。
 
 ## 代理入口与 TCP 建连
@@ -23,6 +23,19 @@ HTTP 和 SOCKS5 共用一个执行器和连接配额。每个入口接收失败�
   每族内部串行尝试，最多并发两个套接字，成功后关闭另一端并等待其退出。
 - 成功建连后，协议回复、CONNECT 预读数据或普通 HTTP 上游请求头写入使用新的 `handshake_timeout_ms` 期限。
   HTTP CONNECT 和 SOCKS5 CONNECT 在进入双向 TCP 转发前释放协商缓冲。
+
+## SOCKS5 入口策略与设备身份
+
+SOCKS5 只接受方法 `0x00`。客户端未提供该方法时回复 `0xff` 并断开。没有账号表或账号重载。设备身份和吊销由 Node 与加密业务的 Agent 执行，详见[证书制作与部署](证书制作与部署.md)。Proxy 只能看到连接来源和目标。按设备审计使用 Node 和 Agent 的 `device=` 日志。
+
+受限出口参见 [proxy.restricted.example.json](../proxy/proxy.restricted.example.json)。只发布对应的 TLS 服务。入口绑定回环地址仍可被同机其他进程访问，须结合宿主机权限隔离。HTTP 入口独立，不受 SOCKS5 策略约束。
+
+| 配置 | 行为 |
+| --- | --- |
+| `socks5.allow_udp` | 默认允许标准 UDP ASSOCIATE。设为 `false` 后返回 `0x02`，不创建 UDP 关联 |
+| `socks5.allowed_targets` | 可选的 TCP 出口白名单。每项为数字 IP 和端口，省略时不限，空数组拒绝所有 CONNECT。配置此项时自动禁用 UDP，显式开启 UDP 会导致配置加载失败 |
+
+域名由出口系统解析，连接前逐一过滤 IPv4、IPv6 候选地址。直接 IP 按相同规则处理。白名单不限制域名查询，也不核实同一目标上的 HTTP Host 或 TLS SNI。目标被策略拒绝时返回 `0x02`。
 
 ## DNS 查询与缓存
 
@@ -132,7 +145,7 @@ Linux 等待套接字可读后才借用约 64 KiB 缓冲。每个并发发送独
 
 HTTP 客户端使用 `http://127.0.0.1:11081`。SOCKS5 客户端使用 `127.0.0.1:11080`，需要代理端解析目标时应传入域名。两个端口均来自示例配置。
 
-使用 UDP 时，客户端连接 SOCKS5 TCP 入口，选择无认证方法并发送
+使用 UDP 时，客户端连接 SOCKS5 TCP 入口，完成所配置的协商后发送
 UDP ASSOCIATE。客户端读取成功回复中的 BND.ADDR/BND.PORT，再直接向该 UDP 端点发送带目标地址的报文。
 客户端须保持 TCP 控制连接打开；服务端返回的 UDP 地址和端口须能从客户端访问。
 
@@ -140,6 +153,9 @@ UDP ASSOCIATE。客户端读取成功回复中的 BND.ADDR/BND.PORT，再直接�
 不提供 UDP-over-TCP 等私有扩展。只通过 Agent 发布 SOCKS5 的 TCP 监听端口时，远端客户端无法借该流式隧道访问动态 UDP 端口。代理看到的 TCP 对端也会是 Producer 的连接地址。
 
 ## 验证
+
+Linux 真实 TUN 和 hev 的独立互操作步骤见 [路线 B 测试说明](../test/integration/hev/README.md)。
+`socks5_policy` 验证方法选择、目标过滤和 UDP 限制。`proxy_relay_integration` 及 [hev 联调](../test/integration/hev/README.md) 验证经过 TLS 的转发和域名 CONNECT。
 
 启用 `BUILD_TESTING` 并完成构建后，执行 `ctest --test-dir build -L proxy --output-on-failure`。
 

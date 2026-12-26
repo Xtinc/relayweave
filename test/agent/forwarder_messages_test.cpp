@@ -88,9 +88,8 @@ asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asi
 
     const auto deliver = [&](CtrlCommand command, njson params) {
         // Match AgentControl's posted transfer callback, without a coroutine catching its exceptions.
-        asio::post(transfer, [&owner, route = ServerRoute{channel, "node"},
-                             message = CtrlMessage(command, std::move(params))]() mutable {
-            owner.relay_message(std::move(route), std::move(message));
+        asio::post(transfer, [&owner, route = ServerRoute{channel, "node"}, command, params = std::move(params)] {
+            owner.relay_message(route, command, params);
         });
     };
     std::uint64_t request = 100;
@@ -196,8 +195,7 @@ asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asi
                                                    std::chrono::steady_clock::now() + 30s);
         for (std::uint64_t id = 10000; id < 11000; ++id)
             sessions.emplace(id, held);
-        owner.relay_message(ServerRoute{channel, "node"},
-                            CtrlMessage(CtrlCommand::RelayOffer, endpoint_params(RelayProtocol::Tcp)));
+        owner.relay_message(ServerRoute{channel, "node"}, CtrlCommand::RelayOffer, endpoint_params(RelayProtocol::Tcp));
         sessions.erase(sessions.lower_bound(10000), sessions.end());
         require(test_access::Forwarder_next_request_id_(owner) == next, "Full Agent allocated a Producer request");
         co_return;
@@ -244,6 +242,7 @@ int main()
         unavailable.open(tcp::v4());
         unavailable.bind({asio::ip::address_v4::loopback(), 0});
         AgentConfig config;
+        config.business_ca_file = test_data::directory() / "tls_channel_test_client_ca.pem";
         for (const auto protocol : {RelayProtocol::Tcp, RelayProtocol::Tls, RelayProtocol::Udp})
             config.services.push_back({service_name(protocol), "127.0.0.1", unavailable.local_endpoint().port(), protocol});
         RelayAgent agent(control, transfer, client, std::move(config));

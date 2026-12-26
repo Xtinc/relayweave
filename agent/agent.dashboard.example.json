@@ -1,0 +1,22 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 18443
+  },
+  "certificate": {
+    "revoked_file": "agent-revoked.json",
+    "ca_file": "certs/server-ca.pem",
+    "business_ca_file": "certs/client-ca.pem",
+    "certificate_chain": "certs/client.pem",
+    "private_key": "certs/client.key"
+  },
+  "services": [
+    {
+      "name": "dashboard",
+      "protocol": "tls",
+      "target_host": "127.0.0.1",
+      "target_port": 5000,
+      "allowed_peer_ids": ["admin-laptop"]
+    }
+  ]
+}

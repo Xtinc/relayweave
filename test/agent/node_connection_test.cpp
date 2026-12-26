@@ -75,7 +75,7 @@ class Peer
                 co_await channel->start({});
                 const auto identify = co_await channel->async_receive();
                 require(identify.type() == CtrlCommand::ServerIdentify && config::message_params(identify).empty(),
-                        "Expected a plain server.identify on every connection");
+                        "Expected empty server.identify on every connection");
                 ++identified;
                 if (!hold_identification)
                 {
@@ -98,7 +98,7 @@ class Peer
 
     void identify_node()
     {
-        channel->send(CtrlMessage(CtrlCommand::ServerIdentified, njson{{"node_id", node}, {"network_ports", test_node_address("127.0.0.1").to_params().at("network_ports")}}));
+        channel->send(CtrlMessage(CtrlCommand::ServerIdentified, njson{{"revocations", Revocations(std::filesystem::path{}).snapshot()}, {"node_id", node}, {"network_ports", test_node_address("127.0.0.1").to_params().at("network_ports")}}));
     }
 
     asio::awaitable<void> expect_batch(const std::set<std::string> &expected, Clock::duration timeout = 2s)
@@ -253,6 +253,7 @@ asio::awaitable<void> retire_primary(Peer &primary, TLSStream &peer, NodeConnect
     require(identify.type() == CtrlCommand::ServerIdentify, "Missing initial identification");
     auto params = test_node_address("127.0.0.1").to_params();
     params["node_id"] = "retiring-primary";
+    params["revocations"] = Revocations(std::filesystem::path{}).snapshot();
     const auto reply = WireMessage::pack(CtrlMessage{CtrlCommand::ServerIdentified, std::move(params)});
     co_await asio::async_write(peer, asio::buffer(reply), asio::use_awaitable);
     const auto batch = co_await read_ctrl_frame(peer, Clock::now() + 2s);

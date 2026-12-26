@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -43,12 +44,21 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory(prefix='relayweave-dashboard-smoke-') as directory:
         work = Path(directory)
+        # Leave one slot for the edit that fills the single-frame policy.
+        initial = json.loads((DATA / 'revoked.json').read_text())
+        initial['revoked_fingerprints'] = [f'{i:064x}' for i in range(959)]
+
+        def cache(name):
+            path = work / (name + '-revoked.json')
+            path.write_text(json.dumps(initial))
+            return str(path)
+
         reserved = []
         for _ in range(16 if args.two_nodes else 10):
             sock = socket.socket()
             sock.bind(('127.0.0.1', 0))
             reserved.append(sock)
-        control, tcp, tls, udp, cluster, http, forward_tcp, forward_tls = [
+        control, tcp, admin_http, udp, cluster, http, forward_tcp, forward_tls = [
             sock.getsockname()[1] for sock in reserved
         ][:8]
         link_tcp, link_udp = [sock.getsockname()[1] for sock in reserved[8:10]]
@@ -59,6 +69,7 @@ def main() -> None:
         for name, port in [('tcp', tcp), ('udp', udp)]:
             config[name].update(address='127.0.0.1', port=port)
         config['certificate'] = {
+            'revoked_file': cache('master'),
             'server_ca_file': str(DATA / 'tls_channel_test_ca.pem'),
             'ca_file': str(DATA / 'tls_channel_test_client_ca.pem'),
             'certificate_chain': str(DATA / 'tls_channel_test_server.pem'),
@@ -73,32 +84,60 @@ def main() -> None:
             # It does not request Node links; shared links with uniform ports are tested in node_links.
             slave_link_tcp, slave_link_udp = [sock.getsockname()[1] for sock in reserved[14:16]]
             slave_config['cluster'].update(tcp_port=slave_link_tcp, udp_port=slave_link_udp)
+            slave_config['certificate']['revoked_file'] = cache('slave')
             slave_config['control']['port'] = slave_control
             for name, port in [('tcp', slave_tcp), ('udp', slave_udp)]:
                 slave_config[name]['port'] = port
             (work / 'slave.json').write_text(json.dumps(slave_config))
-        published_services = [
-            dict(name=f'dashboard-{protocol}', target_host='127.0.0.1', target_port=http, protocol=protocol)
-            for protocol in ('tcp', 'tls')
-        ]
+        config['control']['dashboard_admin_id'] = 'test-dashboard'
+        # A managing Dashboard has just one protected TLS entry. The read-only
+        # two-Node fixture separately covers ordinary TCP forwarding.
+        publisher = json.loads((ROOT / 'agent' / 'agent.dashboard.example.json').read_text())
+        service, = publisher['services']
+        assert service['protocol'] == 'tls' and service['target_host'] == '127.0.0.1'
+        assert service['allowed_peer_ids'] == ['admin-laptop']
+        visitor = 'test-agent' if args.two_nodes else 'test-consumer'
+        service.update(target_port=http, allowed_peer_ids=[visitor])
+        forwards = [('dashboard', 'tls', forward_tls)]
+        if args.two_nodes:
+            publisher['services'].append(dict(name='dashboard-tcp', target_host='127.0.0.1',
+                                               target_port=http, protocol='tcp'))
+            forwards.append(('dashboard-tcp', 'tcp', forward_tcp))
+        else:
+            # No spare slot for management after publisher, consumer and collector connect.
+            config['control']['max_connections'] = 3
+        expected_names = {name for name, _, _ in forwards}
         client = {
             'log': {'debug_enable': True},
             'server': {'host': '127.0.0.1', 'port': control, 'connect_timeout_ms': 1000},
             'certificate': {
+                'revoked_file': cache('client'),
+                'business_ca_file': str(DATA / 'tls_channel_test_client_ca.pem'),
                 'ca_file': str(DATA / 'tls_channel_test_ca.pem'),
                 'certificate_chain': str(DATA / 'tls_channel_test_client.pem'),
                 'private_key': str(DATA / 'tls_channel_test_client.key'),
             },
             'forwards': [
-                dict(service=f'dashboard-{protocol}', listen_address='127.0.0.1',
+                dict(service=name, listen_address='127.0.0.1',
                      listen_port=port, protocol=protocol)
-                for protocol, port in [('tcp', forward_tcp), ('tls', forward_tls)]
+                for name, protocol, port in forwards
             ],
         }
-        publisher = dict(client, forwards=[], services=published_services)
+        client["forwards"][0]["peer_id"] = "test-producer"
+        publisher['server']['port'] = control
+        publisher['certificate'].update(client['certificate'], revoked_file=cache('publisher'),
+                                        certificate_chain=str(DATA / 'tls_channel_test_producer.pem'),
+                                        private_key=str(DATA / 'tls_channel_test_producer.key'))
         if args.two_nodes:
             client['server'] = dict(client['server'], port=slave_control)
-        collector = {'server': client['server'], 'certificate': client['certificate']}
+        else:
+            client['certificate'].update(certificate_chain=str(DATA / 'tls_channel_test_consumer.pem'),
+                                         private_key=str(DATA / 'tls_channel_test_consumer.key'))
+        collector = json.loads((ROOT / 'dashboard' / 'dashboard.example.json').read_text())
+        collector['server']['port'] = client['server']['port']
+        collector['certificate'].update(ca_file=str(DATA / 'tls_channel_test_ca.pem'),
+                                        certificate_chain=str(DATA / 'tls_channel_test_dashboard.pem'),
+                                        private_key=str(DATA / 'tls_channel_test_dashboard.key'))
         (work / 'node.json').write_text(json.dumps(config))
         (work / 'publisher.json').write_text(json.dumps(publisher))
         (work / 'dashboard.json').write_text(json.dumps(collector))
@@ -158,7 +197,13 @@ def main() -> None:
                                 and {(link['source'], link['destination']) for link in links} == {
                                     ('dashboard-smoke', 'dashboard-slave'), ('dashboard-slave', 'dashboard-smoke')}
                             )
-                        if names == {'dashboard-tcp', 'dashboard-tls'} and topology_ready:
+                        if names == expected_names and topology_ready:
+                            assert snapshot['dashboard_admin'] == (not args.two_nodes or port == admin_http)
+                            health = json.loads(get(port, '/api/health'))
+                            assert health == dict(ok=True, connected_nodes=expected_count, total_nodes=expected_count)
+                            agents = [a for n in snapshot["nodes"] for a in n["agents"]]
+                            assert {a["id"] for a in agents} == {"test-producer", visitor}
+                            assert all(a["remaining_days"] > 0 for a in agents)
                             events = snapshot["events"]
                             assert {e["node_id"] for e in events if e["code"] == "node.started"} == {
                                 n["node_id"] for n in snapshot["nodes"]}
@@ -173,16 +218,18 @@ def main() -> None:
                 time.sleep(0.1)
             raise AssertionError(f'dashboard did not become ready: {last_error}')
 
-        dashboard_command = [sys.executable, str(ROOT / 'dashboard' / 'dashboard.py'),
-                             str(work / 'dashboard.json'), '--http-port', str(http),
-                             '--poll-interval', '0.2', '--database', str(work / 'history.sqlite3')]
+        def dashboard_command(name, port):
+            return [sys.executable, str(ROOT / 'dashboard' / 'dashboard.py'),
+                    str(work / (name + '.json')), '--http-port', str(port),
+                    '--poll-interval', '0.2', '--database', str(work / (name + '.sqlite3'))]
+
         try:
             start([str(build / 'node' / 'relayweave-node'), str(work / 'node.json')], 'node')
             slave = None
             if args.two_nodes:
                 slave = start([str(build / 'node' / 'relayweave-node'), str(work / 'slave.json')], 'slave')
             start([str(build / 'agent' / 'relayweave-agent'), str(work / 'publisher.json')], 'publisher')
-            dashboard = start(dashboard_command, 'dashboard')
+            dashboard = start(dashboard_command('dashboard', http), 'dashboard')
             consumer = start([str(build / 'agent' / 'relayweave-agent'), str(work / 'client.json')], 'consumer')
             consumer_log = next(log for log in logs if log.name.endswith('/consumer.log'))
 
@@ -193,9 +240,9 @@ def main() -> None:
             ready(http)
             time.sleep(5.2)
             assert 'Route service=' not in consumer_output(), 'idle Agent still calculates service paths'
-            for protocol, port in (('tcp', forward_tcp), ('tls', forward_tls)):
+            for name, protocol, port in forwards:
                 snapshot = ready(port)
-                prefix = f'Route service=dashboard-{protocol}/{protocol} destination='
+                prefix = f'Route service={name}/{protocol} destination='
                 # Consecutive connections share the destination cache.
                 for _ in range(2):
                     before = consumer_output().count(prefix)
@@ -204,7 +251,70 @@ def main() -> None:
                     assert b'Cluster topology' not in page
                     assert consumer_output().count(prefix) == before, 'cached destination was recalculated'
                 names = {s['service'] for n in snapshot['nodes'] for s in n['service_traffic']}
-                assert names == {'dashboard-tcp', 'dashboard-tls'}, names
+                assert names == expected_names, names
+            if args.two_nodes:
+                try:
+                    get(forward_tls, '/api/revocations')
+                    raise AssertionError('Slave accepted management')
+                except urllib.error.HTTPError as error:
+                    assert error.code == 403
+                assert json.loads(get(http, '/api/snapshot'))['entry_connected']
+                # A second Dashboard on the Master manages the same cluster.
+                admin = dict(collector, server=publisher['server'])
+                (work / 'admin.json').write_text(json.dumps(admin))
+                start(dashboard_command('admin', admin_http), 'admin')
+                ready(admin_http)
+            management_port = admin_http if args.two_nodes else forward_tls
+            origin = f'http://127.0.0.1:{management_port}'
+            policy = json.loads(get(management_port, '/api/revocations'))['policy']
+            assert policy['version'] == '1'
+            assert policy['revoked_fingerprints'] == initial['revoked_fingerprints']
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+            def disable(version, device):
+                request = urllib.request.Request(origin + '/api/revocations',
+                    data=json.dumps(dict(version=version, action='disable', value=device)).encode(),
+                    headers={'Origin': origin, 'Content-Type': 'application/json'})
+                with opener.open(request, timeout=5) as response:
+                    return json.load(response)['policy']
+
+            master_policy = work / 'master-revoked.json'
+            backup = master_policy.with_suffix('.backup')
+            master_policy.rename(backup)
+            master_policy.mkdir()
+            try:
+                disable('1', 'offline')
+                raise AssertionError('Master acknowledged an unsaved policy')
+            except urllib.error.HTTPError as exc:
+                reply = json.load(exc)
+                assert exc.code == 503 and 'persist' in reply['error'] and reply['policy'] == policy
+            finally:
+                master_policy.rmdir()
+                backup.rename(master_policy)
+            result = disable('1', 'offline')
+            assert result['version'] == '2' and result['disabled_ids'] == ['offline']
+            assert result['revoked_fingerprints'] == initial['revoked_fingerprints']
+            for version, error in [('1', 'Stale version'), ('2', '960 entries')]:
+                try:
+                    disable(version, 'another')
+                    raise AssertionError('Master accepted a stale or oversized policy')
+                except urllib.error.HTTPError as exc:
+                    reply = json.load(exc)
+                    assert exc.code == 409 and error in reply['error'] and reply['policy'] == result
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                nodes = json.loads(get(http, '/api/snapshot'))['nodes']
+                if len(nodes) == (2 if args.two_nodes else 1) and all(n['revocation_version'] == '2' for n in nodes):
+                    agents = [agent for node in nodes for agent in node['agents']]
+                    assert agents and all(len(agent['fingerprint']) == 64 for agent in agents)
+                    if all(json.loads(path.read_text())['version'] == 2 for path in work.glob('*-revoked.json')):
+                        break
+                time.sleep(.1)
+            else:
+                raise AssertionError('Missing Node or Agent policy update')
+            saved = dict(result, version=int(result['version']))
+            for path in work.glob('*-revoked.json'):
+                assert json.loads(path.read_text()) == saved, path
             measured = re.compile(
                 r'Route service=\S+ destination=(\S+) cost=(\d+(?:\.\d+)?(?:e[+-]?\d+)?) agent(?: -> \S+)* -> \1$',
                 re.MULTILINE)
@@ -234,7 +344,7 @@ def main() -> None:
             old_timestamps = {p['t'] for p in snapshot['nodes'][0]['history']}
             stop(dashboard)
             processes.remove(dashboard)
-            start(dashboard_command, 'dashboard-restarted')
+            start(dashboard_command('dashboard', http), 'dashboard-restarted')
             restarted = ready(forward_tls)
             assert old_timestamps & {p['t'] for p in restarted['nodes'][0]['history']}, 'history lost on restart'
             # Graceful exit flushes C++ stdout even without ICMP permissions.
@@ -258,8 +368,9 @@ def main() -> None:
                     assert line.startswith('[INF]'), 'Relay lifecycle progress leaked out of INF'
                     match = re.search(
                         r'Relay (\[\+\]|\[x\]) (tcp|tls) consumer '
-                        r'service=(\S+) uuid=(\d+)(?: reason=.*)?$', line)
+                        r'service=(\S+) device=(\S+) uuid=(\d+)(?: reason=.*)?$', line)
                     assert match, 'Relay lifecycle fields lack a stable order'
+                    assert match[4] == ('test-producer' if match[2] == 'tls' else '-'), line
                     relay_events.append((match[1], match.groups()[1:]))
             opened = [identity for event, identity in relay_events if event == '[+]']
             closed = [identity for event, identity in relay_events if event == '[x]']
@@ -268,7 +379,7 @@ def main() -> None:
             if args.two_nodes:
                 print('PASS: two Nodes, Slave entry, directed quality, measured recommendation and ingress restart'
                       if probes_available else 'PASS: two Nodes, Slave entry and ingress restart; ICMP assertions skipped')
-            print('PASS: real Dashboard page/API and topology snapshot through publisher Agent -> Node -> consumer Agent over TCP/TLS; SIGTERM and restart preserve shared history')
+            print('PASS: Dashboard via TLS, policy sync and history after restart')
         except Exception:
             for log in logs:
                 log.flush()

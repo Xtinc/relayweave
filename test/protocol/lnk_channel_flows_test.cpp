@@ -272,24 +272,23 @@ int main()
             b.close_flow(204);
             co_await pause_channel(100ms);
             install(205);
-            bool cancelled = false;
-            asio::steady_timer received(io);
-            received.expires_at(std::chrono::steady_clock::time_point::max());
-            asio::co_spawn(io, test_flow::receive(b, 7, 205), [&](std::exception_ptr error, std::optional<BytesBuf>) {
-                cancelled = bool(error);
-                received.cancel();
+            // node_flows covers real idle expiry. Here start the read before the
+            // posted disconnect runs on the same executor, then verify its cause.
+            auto port = b.bind_stream_flow(7, 205, true, io.get_executor());
+            asio::post(io, [&] {
+                a.invalidate_flows("cluster control disconnected");
+                b.invalidate_flows("cluster control disconnected");
             });
-            // Committed Flows stay active while the owning control connection and NodeLinks remain valid.
-            co_await pause_channel(20500ms);
-            check_channel(!cancelled, "idle committed flow expired");
-            check_channel(link_ready(), "idle flow closed shared NodeLink");
-            a.invalidate_flows("cluster control disconnected");
-            b.invalidate_flows("cluster control disconnected");
-            if (!cancelled)
+            bool cancelled = false;
+            try
             {
-                co_await received.async_wait(use_nothrow_awaitable);
+                co_await port->receive();
             }
-            check_channel(cancelled, "control disconnect retained pending receiver");
+            catch (const std::runtime_error &error)
+            {
+                cancelled = std::string_view(error.what()) == "cluster control disconnected";
+            }
+            check_channel(cancelled, "control disconnect did not cancel the pending receiver with its cause");
             check_channel(link_ready(), "control failure closed shared NodeLink");
             a.commit_flow(205);
             b.commit_flow(205);

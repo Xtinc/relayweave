@@ -1,14 +1,12 @@
-#include "test_data.h"
+#include "tls_credentials.h"
 #include "node_test_config.h"
 #include "relay_node.h"
 #include "relay_agent.h"
 
 #include <array>
 #include <chrono>
-#include <filesystem>
 #include <future>
 #include <iostream>
-#include <openssl/ssl.h>
 #include <optional>
 #include <stdexcept>
 #include <thread>
@@ -24,54 +22,6 @@ void require(bool condition, const std::string &message)
     {
         throw std::runtime_error(message);
     }
-}
-
-struct DataFiles
-{
-    std::filesystem::path server_ca;
-    std::filesystem::path server_certificate;
-    std::filesystem::path server_private_key;
-    std::filesystem::path client_ca;
-    std::filesystem::path client_certificate;
-    std::filesystem::path client_private_key;
-};
-
-DataFiles load_data_files()
-{
-    const auto directory = test_data::directory();
-    DataFiles files{directory / "tls_channel_test_ca.pem",     directory / "tls_channel_test_server.pem",
-                    directory / "tls_channel_test_server.key", directory / "tls_channel_test_client_ca.pem",
-                    directory / "tls_channel_test_client.pem", directory / "tls_channel_test_client.key"};
-    for (const auto &path : {files.server_ca, files.server_certificate, files.server_private_key, files.client_ca,
-                             files.client_certificate, files.client_private_key})
-    {
-        require(std::filesystem::is_regular_file(path), "Missing test data file: " + path.string());
-    }
-    return files;
-}
-
-void configure_common(asio::ssl::context &context)
-{
-    context.set_options(asio::ssl::context::default_workarounds | asio::ssl::context::no_sslv2 |
-                        asio::ssl::context::no_sslv3 | asio::ssl::context::no_tlsv1 | asio::ssl::context::no_tlsv1_1);
-}
-
-void configure_server(asio::ssl::context &context, const DataFiles &files)
-{
-    configure_common(context);
-    context.use_certificate_chain_file(files.server_certificate.string());
-    context.use_private_key_file(files.server_private_key.string(), asio::ssl::context::pem);
-    context.load_verify_file(files.client_ca.string());
-    require(SSL_CTX_check_private_key(context.native_handle()) == 1, "Server certificate and key do not match");
-}
-
-void configure_client(asio::ssl::context &context, const DataFiles &files)
-{
-    configure_common(context);
-    context.load_verify_file(files.server_ca.string());
-    context.use_certificate_chain_file(files.client_certificate.string());
-    context.use_private_key_file(files.client_private_key.string(), asio::ssl::context::pem);
-    require(SSL_CTX_check_private_key(context.native_handle()) == 1, "Client certificate and key do not match");
 }
 
 std::uint16_t unused_port(asio::io_context &io)
@@ -220,14 +170,9 @@ int main()
     std::thread server_udp_thread;
     try
     {
-        const auto files = load_data_files();
-        asio::ssl::context server_context(asio::ssl::context::tls_server);
-        asio::ssl::context producer_context(asio::ssl::context::tls_client);
-        asio::ssl::context consumer_context(asio::ssl::context::tls_client);
-        configure_server(server_context, files);
-        configure_client(producer_context, files);
-        configure_client(consumer_context, files);
-
+        auto server_context = test_tls::endpoint("server", test_tls::client_ca);
+        auto producer_context = test_tls::endpoint("producer");
+        auto consumer_context = test_tls::endpoint("client");
         asio::io_context control_io(1);
         asio::io_context transfer_io(1);
         asio::io_context server_udp_io(1);

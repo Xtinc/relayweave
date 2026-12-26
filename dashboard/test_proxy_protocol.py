@@ -90,7 +90,9 @@ class MessageReceiverTest(unittest.TestCase):
         pages = payloads(pack_frame(message))
         receiver = MessageReceiver()
         self.assertIsNone(receiver.receive(pages[0]))
+        self.assertTrue(receiver.assembling)
         self.assertIsNone(receiver.receive(pages[-1]))
+        self.assertFalse(receiver.assembling)
         self.assertEqual(receiver.receive(payloads(pack_frame(CtrlMessage("ping")))[0]), CtrlMessage("ping"))
         for page in pages:
             complete = receiver.receive(page)

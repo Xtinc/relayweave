@@ -78,6 +78,19 @@ class RegistryMgr
      */
     void remove(SessionId id) noexcept;
     /**
+     * @brief Record a verified control device and its connection time.
+     * @param id ID assigned at admission.
+     * @param identity Immutable certificate details shared with the session coroutine.
+     */
+    void authenticate(SessionId id, std::shared_ptr<const PeerIdentity> identity);
+    void publish_revocations(const Revocations &policy, const SharedControlFrame &frame);
+    void disconnect_authenticated();
+    /**
+     * @brief Snapshot authenticated non-Dashboard sessions on control_io.
+     * @return Device entries with Unix timestamps in seconds, empty if none are online.
+     */
+    njson agent_report() const;
+    /**
      * @brief Lock the borrowed session, returning an empty pointer if absent or expired.
      * @param id Registered control-session ID.
      * @return A strong reference to the live session, or an empty pointer if missing or expired.
@@ -128,7 +141,14 @@ class RegistryMgr
 
     const ControlNodeConfig &config_;
     NodeJournal &journal_;
-    std::map<SessionId, std::weak_ptr<ControlSession>> sessions_;
+    /** @brief Borrow the channel and retain signed attributes until session removal. */
+    struct SessionEntry
+    {
+        std::weak_ptr<ControlSession> session;
+        std::shared_ptr<const PeerIdentity> identity;
+        std::chrono::system_clock::time_point connected_at;
+    };
+    std::map<SessionId, SessionEntry> sessions_;
     DualIndexMap<std::string, SessionId, ServiceEntry> services_;
     bool stopped_ = false;
 };

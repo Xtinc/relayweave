@@ -52,13 +52,16 @@ class AgentControl
                                                  std::vector<std::string> path);
     /** @brief Submit the initial registration batch before discovery on the identified primary. */
     void connection_ready();
+    /** Complete policy installation on transfer_io before admitting work on this connection. */
+    asio::awaitable<void> apply_revocations(const njson &policy);
     /** @brief Drop registration and discovery state and notify Forwarder of primary disconnection. */
     void connection_closed();
     /**
      * @brief Match discovery/control responses or post business messages to Forwarder.
+     * @param command Command decoded by the control connection.
      * @param message Owned control message whose source and pending identity are checked.
      */
-    void handle_control_message(CtrlMessage message);
+    void handle_control_message(CtrlCommand command, CtrlMessage message);
 
   private:
     using Clock = std::chrono::steady_clock;

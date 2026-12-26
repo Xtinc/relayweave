@@ -91,7 +91,7 @@ asio::awaitable<Attached> attach(Forwarder &owner, TLSChannel &peer, const Serve
                    {"data_port", node.local_endpoint().port()}};
     if (multi)
         endpoint["flow_id"] = uuid + 3;
-    owner.relay_message(route, CtrlMessage(CtrlCommand::RelayOpened, std::move(endpoint)));
+    owner.relay_message(route, CtrlCommand::RelayOpened, endpoint);
     std::array<std::uint8_t, 2048> buffer;
     udp::endpoint source;
     const auto size = co_await node.async_receive_from(asio::buffer(buffer), source,
@@ -124,8 +124,7 @@ asio::awaitable<void> reply(udp::socket &node, const Attached &session, const By
 
 void ready(Forwarder &owner, const ServerRoute &route, const Attached &session)
 {
-    owner.relay_message(route, CtrlMessage(CtrlCommand::RelayReady,
-                                          njson{{"uuid", session.uuid}}));
+    owner.relay_message(route, CtrlCommand::RelayReady, njson{{"uuid", session.uuid}});
 }
 
 asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asio::io_context &transfer,
@@ -206,8 +205,8 @@ asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asi
     const BytesBuf empty;
     co_await b.async_send(asio::buffer(empty), asio::use_awaitable);
     const auto sb = co_await attach(owner, *peer, route, node, 200);
-    owner.relay_message(route, CtrlMessage(CtrlCommand::RelayError,
-                                          njson{{"request_id", 99999U}, {"uuid", sb.uuid}, {"reason", "unrelated"}}));
+    owner.relay_message(route, CtrlCommand::RelayError,
+                        njson{{"request_id", 99999U}, {"uuid", sb.uuid}, {"reason", "unrelated"}});
     ready(owner, route, sb);
     co_await forwarded(node, sb, empty);
     co_await c.async_send(asio::buffer(dropped), asio::use_awaitable);
@@ -277,8 +276,7 @@ asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asi
     co_await a.async_send(asio::buffer(dropped), asio::use_awaitable);
     co_await forwarded(node, sd, dropped);
     auto failed = sessions.at(sf.request);
-    owner.relay_message(route, CtrlMessage(CtrlCommand::RelayError,
-        njson{{"request_id", sf.request}, {"reason", "test failure"}}));
+    owner.relay_message(route, CtrlCommand::RelayError, njson{{"request_id", sf.request}, {"reason", "test failure"}});
     co_await pause(10ms);
     require(!sessions.contains(sf.request) && !forwards[1].clients.contains(opening.local_endpoint()) &&
                 !std::get<1>(test_access::AgentSession_data(*failed)).first_packet,

@@ -10,6 +10,10 @@
 
 #include "member_access.h"
 TEST_MEMBER(RelayAgent, forwarder_)
+TEST_MEMBER(Forwarder, relays_)
+TEST_MEMBER(AgentSession, authorize)
+TEST_MEMBER(AgentSession, expected_peer)
+TEST_MEMBER(AgentSession, expiry)
 TEST_MEMBER(AgentSession, target)
 TEST_MEMBER(AgentSession, selection)
 TEST_MEMBER(AgentSession, endpoint)
@@ -149,6 +153,81 @@ struct AgentSessionTestAccess
 
 using tcp = asio::ip::tcp;
 using namespace std::chrono_literals;
+
+// Apply only the business policy. No control channel can cause a collateral disconnect.
+void peer_revocation(asio::ssl::context &ssl)
+{
+    asio::io_context control(1), transfer(1);
+    RelayAgent agent(control, transfer, ssl, {});
+    auto &owner = test_access::RelayAgent_forwarder_(agent);
+    auto &relays = test_access::Forwarder_relays_(owner);
+    for (auto protocol : {RelayProtocol::Tls, RelayProtocol::Dtls})
+    {
+        for (char key : {'a', 'b'})
+        {
+            const auto request = relays.size() + 1;
+            auto relay = std::make_shared<AgentSession>(owner, request, ServiceKey{"echo", protocol},
+                                                        "node", std::chrono::steady_clock::now() + 1s);
+            relays.emplace(request, relay);
+            test_access::AgentSession_expected_peer(*relay) = "producer";
+            test_access::AgentSession_authorize(*relay, PeerIdentity{PeerRole::Producer, "producer",
+                std::string(64, key), std::chrono::system_clock::now() + 1h});
+        }
+    }
+    const njson policy{{"version", 2U}, {"disabled_ids", njson::array()},
+                       {"revoked_fingerprints", {std::string(64, 'a')}}};
+    auto applied = asio::co_spawn(transfer, owner.apply_revocations(policy), asio::use_future);
+    transfer.poll();
+    applied.get();
+    for (const auto &[request, relay] : relays)
+    {
+        if (test_access::AgentSession_reason(*relay) != (request % 2 ? "peer revoked" : ""))
+            throw std::runtime_error("Business revocation did not isolate the matching certificate");
+    }
+}
+
+void certificate_expiry(asio::ssl::context &ssl)
+{
+    asio::io_context control(1), transfer(1);
+    RelayAgent agent(control, transfer, ssl, {});
+    auto &owner = test_access::RelayAgent_forwarder_(agent);
+    const auto make_session = [&] {
+        auto relay = std::make_shared<AgentSession>(owner, 7, ServiceKey{"echo", RelayProtocol::Tls},
+                                                    "node", std::chrono::steady_clock::now() + 1s);
+        test_access::AgentSession_expected_peer(*relay) = "producer";
+        return relay;
+    };
+
+    // Both waits become ready together. Dispatch only one before retiring the other session.
+    const PeerIdentity peer{PeerRole::Producer, "producer", "fingerprint", std::chrono::system_clock::now() + 100ms};
+    auto expired = make_session();
+    auto pending = make_session();
+    test_access::AgentSession_authorize(*expired, peer);
+    test_access::AgentSession_authorize(*pending, peer);
+    transfer.run_one();
+    if (test_access::AgentSession_reason(*expired).empty())
+        std::swap(expired, pending);
+    if (test_access::AgentSession_reason(*expired) != "peer certificate expired" ||
+        !test_access::AgentSession_reason(*pending).empty() ||
+        test_access::AgentSession_expiry(*pending).cancel() != 0)
+        throw std::runtime_error("Expected one expired session and one queued expiry");
+
+    std::weak_ptr<AgentSession> retired = pending;
+    pending.reset();
+    if (!retired.expired())
+        throw std::runtime_error("Queued expiry kept the session alive");
+    retired.reset();
+    auto replacement = make_session();
+    if (transfer.run() != 1 || !test_access::AgentSession_reason(*replacement).empty())
+        throw std::runtime_error("Late certificate expiry affected a replacement session");
+
+    transfer.restart();
+    test_access::AgentSession_authorize(*replacement,
+        PeerIdentity{PeerRole::Producer, "producer", "fingerprint", std::chrono::system_clock::now() + 1h});
+    replacement->cancel("local stop");
+    if (transfer.poll() != 1 || !transfer.stopped() || test_access::AgentSession_reason(*replacement) != "local stop")
+        throw std::runtime_error("Stopping a session did not drain its certificate wait");
+}
 
 enum class End
 {
@@ -326,6 +405,9 @@ int main()
         ssl.use_certificate_chain_file((files / "tls_channel_test_client.pem").string());
         ssl.use_private_key_file((files / "tls_channel_test_client.key").string(), asio::ssl::context::pem);
         ssl.load_verify_file((files / "tls_channel_test_ca.pem").string());
+        peer_revocation(ssl);
+        certificate_expiry(ssl);
+        std::cout << "[PASS] Certificate expiry, queued callback after destruction and early cancellation\n";
         for (const auto end : {End::Normal, End::LateNodeClose, End::SlowGreeting, End::ControlClosed,
                                End::Reset, End::Cancel, End::CancelEmpty})
         {

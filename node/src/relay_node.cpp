@@ -5,7 +5,8 @@
 
 RelayNode::RelayNode(asio::io_context &control_io, asio::io_context &transfer_tcp_io, asio::io_context &transfer_udp_io,
                      asio::io_context &cluster_data_io, asio::ssl::context &ssl_context, NodeConfig config)
-    : control_executor_(control_io.get_executor()), config_(std::move(config)), ssl_context_(ssl_context),
+    : control_executor_(control_io.get_executor()), config_(std::move(config)),
+      revocations_(config_.revoked_file), ssl_context_(ssl_context),
       control_acceptor_(control_executor_), relays_done_(control_executor_), journal_(control_executor_),
       registry_(config_.control, journal_),
       tcp_pipeline_(transfer_tcp_io.get_executor(), journal_, relay_id_allocator_, config_.tcp),
@@ -14,7 +15,7 @@ RelayNode::RelayNode(asio::io_context &control_io, asio::io_context &transfer_tc
       metrics_(control_executor_, tcp_pipeline_.executor(), datagram_mgr_.executor(), registry_, config_.bandwidth_mbps),
       topology_(control_io, config_.cluster, cluster_mgr_, metrics_, journal_),
       nodelink_mgr_(control_executor_, cluster_data_io.get_executor(), config_, cluster_mgr_, topology_, journal_),
-      control_(registry_, cluster_mgr_, topology_, metrics_, relay_sessions_, config_.cluster, journal_)
+      control_(registry_, cluster_mgr_, topology_, metrics_, relay_sessions_, config_.cluster, journal_, revocations_)
 {
     if (&control_io == &transfer_tcp_io || &control_io == &transfer_udp_io || &transfer_tcp_io == &transfer_udp_io ||
         &cluster_data_io == &control_io || &cluster_data_io == &transfer_tcp_io || &cluster_data_io == &transfer_udp_io)
@@ -23,16 +24,55 @@ RelayNode::RelayNode(asio::io_context &control_io, asio::io_context &transfer_tc
             "Control, TCP transfer, UDP transfer, and cluster data require distinct io_context instances");
     }
 
-    cluster_context_.set_options(asio::ssl::context::default_workarounds | asio::ssl::context::no_sslv2 |
-                                 asio::ssl::context::no_sslv3 | asio::ssl::context::no_tlsv1 |
-                                 asio::ssl::context::no_tlsv1_1);
-    cluster_context_.use_certificate_chain_file(config_.certificate_chain.string());
-    cluster_context_.use_private_key_file(config_.private_key.string(), asio::ssl::context::pem);
-    if (SSL_CTX_check_private_key(cluster_context_.native_handle()) != 1)
+    if (!revocations_.version())
+        throw std::invalid_argument("Missing Node revocation list");
+    configure_control_tls(cluster_context_, config_.certificate_chain, config_.private_key, config_.server_ca_file);
+}
+
+void RelayNode::sync_revocations(const njson &policy)
+{
+    if (revocations_.apply(policy, config_.revoked_file))
+        publish_revocations(policy);
+}
+
+void RelayNode::publish_revocations(const njson &policy)
+{
+    CtrlMessage message{CtrlCommand::RevocationSnapshot, njson{{"policy", policy}}};
+    auto frame = std::make_shared<const BytesBuf>(WireMessage::pack(std::move(message)));
+    registry_.publish_revocations(revocations_, frame);
+    cluster_mgr_.publish_revocations(frame);
+}
+
+njson RelayNode::manage_revocations(const PeerIdentity &peer, bool admin, CtrlCommand command, const njson &params)
+{
+    njson result{{"request_id", config::require_unsigned(params, "request_id", true)}};
+    if (!admin)
     {
-        throw std::invalid_argument("Cluster certificate and private key do not match");
+        // Read-only Dashboards keep monitoring on this connection.
+        result["error"] = "Unauthorized revocation management";
+        return result;
     }
-    cluster_context_.load_verify_file(config_.server_ca_file.string());
+    try
+    {
+        if (command == CtrlCommand::RevocationQuery)
+            config::reject_unknown_fields(params, {"request_id"}, "revocation.query");
+        else
+            result["policy"] = revocations_.update(params, config_.revoked_file, peer);
+    }
+    catch (const std::ios_base::failure &)
+    {
+        result["error_code"] = "storage";
+        result["error"] = "Could not persist revocation list";
+    }
+    catch (const std::exception &e)
+    {
+        result["error"] = std::string_view(e.what()).size() <= 256 ? e.what() : "Invalid revocation request";
+    }
+    if (const auto policy = result.find("policy"); policy != result.end())
+        publish_revocations(*policy);
+    else
+        result["policy"] = revocations_.snapshot();
+    return result;
 }
 
 void RelayNode::start(std::function<void(std::string)> failure_handler)
@@ -160,23 +200,90 @@ asio::awaitable<void> RelayNode::control_accept_loop()
     }
 }
 
+static bool authorized(const PeerIdentity &peer, CtrlCommand command, const njson &params)
+{
+    switch (command)
+    {
+    case CtrlCommand::TopologyQuery:
+        return true;
+    case CtrlCommand::ServiceRegister:
+    case CtrlCommand::RelayReject:
+        return peer.can_produce();
+    case CtrlCommand::RelayOpen:
+    case CtrlCommand::ServiceLookup:
+        return peer.can_consume(config::message_protocol(params));
+    case CtrlCommand::RelayAttach:
+    case CtrlCommand::RelayCancel:
+        return peer.role != PeerRole::Dashboard;
+    case CtrlCommand::ServiceList:
+        return peer.role == PeerRole::Agent || peer.role == PeerRole::Dashboard;
+    case CtrlCommand::ServerCluster:
+    case CtrlCommand::ServerTraffic:
+    case CtrlCommand::ServerLoad:
+    case CtrlCommand::RevocationQuery:
+    case CtrlCommand::RevocationUpdate:
+        return peer.role == PeerRole::Dashboard;
+    default:
+        return false;
+    }
+}
+
 asio::awaitable<void> RelayNode::run_control_session(SessionId id, ControlSessionPtr session,
                                                      asio::ip::address_v4 source)
 {
     std::string failure;
-    bool connected = false;
+    bool handshake_complete = false;
+    std::shared_ptr<const PeerIdentity> peer;
+    bool admitted = false;
     try
     {
         co_await session->start({});
-        connected = true;
-        PROXY_INFO_PRINT("Control [+] session_id=%llu peer=%.*s", static_cast<unsigned long long>(id),
-                         static_cast<int>(session->peer().size()), session->peer().data());
+        handshake_complete = true;
+        peer = std::make_shared<PeerIdentity>(session->device_identity());
+        const auto check_admission = [&] {
+            if (!cluster_mgr_.policy_ready())
+                throw std::runtime_error("Waiting for Master revocations");
+            if (revocations_.denied(*peer))
+                throw std::runtime_error("Device revoked or expired");
+        };
+        check_admission();
+        {
+            auto identify = co_await session->async_receive(config_.channel.handshake_timeout);
+            if (identify.type() != CtrlCommand::ServerIdentify || !config::message_params(identify).empty())
+                throw std::invalid_argument("Expected server.identify with empty params");
+        }
+        // Master availability and the policy may change while waiting for identify.
+        check_admission();
+        bool dashboard_admin = false;
+        auto reply = config_.cluster.metadata();
+        if (peer->role == PeerRole::Dashboard)
+        {
+            dashboard_admin = topology_.is_master() && source.is_loopback() && peer->id == config_.control.dashboard_admin_id;
+            reply["dashboard_admin"] = dashboard_admin;
+        }
+        else
+            reply["revocations"] = revocations_.snapshot();
+        session->send(CtrlMessage{CtrlCommand::ServerIdentified, std::move(reply)});
+        registry_.authenticate(id, peer);
+        admitted = true;
+        asio::system_timer expiry(control_executor_, peer->expires_at);
+        expiry.async_wait([session, peer](asio::error_code error) {
+            if (!error)
+            {
+                PROXY_INFO_PRINT("Control expired device=%s", peer->id.c_str());
+                session->abort();
+            }
+        });
+        PROXY_INFO_PRINT("Control [+] session_id=%llu device=%s peer=%.*s", static_cast<unsigned long long>(id),
+                         peer->id.c_str(), static_cast<int>(session->peer().size()), session->peer().data());
         for (;;)
         {
             auto message = co_await session->async_receive();
             if (state_.load() == State::Running)
             {
-                handle_control_message(id, session, message);
+                if (!cluster_mgr_.policy_ready() || revocations_.denied(*peer))
+                    break;
+                handle_control_message(id, session, *peer, dashboard_admin, message);
             }
         }
     }
@@ -197,26 +304,27 @@ asio::awaitable<void> RelayNode::run_control_session(SessionId id, ControlSessio
         failure = "unknown exception";
     }
 
-    if (!connected && state_.load() == State::Running)
+    if (!handshake_complete && !session->peer_expired() && state_.load() == State::Running)
     {
         const auto result = control_blacklist_.record_failure(source, "control authentication incomplete");
         journal_.record_blacklist(control_blacklist_.listener(), source, result);
     }
-    if (connected)
+    if (admitted && peer->role != PeerRole::Dashboard)
         detach({"", id, {}});
     registry_.remove(id);
     session->disconnect();
     if (!failure.empty() && state_.load() == State::Running)
     {
-        journal_.record(NodeJournal::Level::Warn, connected ? "control.failed" : "control.handshake_failed",
-                        {connected ? "Control session interrupted" : "Control handshake incomplete"});
-        PROXY_ERROR_PRINT("Control failed session_id=%llu peer=%.*s reason=%s", static_cast<unsigned long long>(id),
+        journal_.record(NodeJournal::Level::Warn, handshake_complete ? "control.failed" : "control.handshake_failed",
+                        {handshake_complete ? "Control session interrupted" : "Control handshake incomplete"});
+        PROXY_ERROR_PRINT("Control failed session_id=%llu device=%s peer=%.*s reason=%s",
+                          static_cast<unsigned long long>(id), peer ? peer->id.c_str() : "-",
                           static_cast<int>(session->peer().size()), session->peer().data(), failure.c_str());
     }
-    else if (connected)
+    else if (admitted)
     {
-        PROXY_INFO_PRINT("Control [x] session_id=%llu peer=%.*s reason=%s", static_cast<unsigned long long>(id),
-                         static_cast<int>(session->peer().size()), session->peer().data(),
+        PROXY_INFO_PRINT("Control [x] session_id=%llu device=%s peer=%.*s reason=%s", static_cast<unsigned long long>(id),
+                         peer->id.c_str(), static_cast<int>(session->peer().size()), session->peer().data(),
                          state_.load() != State::Running ? "node stopping" : "channel closed");
     }
 }
@@ -303,12 +411,19 @@ void RelayNode::handle_cluster_message(CtrlCommand command, CtrlMessage message)
     }
 }
 
-void RelayNode::handle_control_message(SessionId id, const ControlSessionPtr &session, const CtrlMessage &message)
+void RelayNode::handle_control_message(SessionId id, const ControlSessionPtr &session, const PeerIdentity &peer,
+                                       bool dashboard_admin, const CtrlMessage &message)
 {
     const auto &params = config::message_params(message);
     const auto command = message.type();
+    if (!authorized(peer, command, params))
+        throw std::runtime_error("Unauthorized control command: " + message.command);
     switch (command)
     {
+    case CtrlCommand::RevocationQuery:
+    case CtrlCommand::RevocationUpdate:
+        session->send(CtrlMessage{CtrlCommand::RevocationResult, manage_revocations(peer, dashboard_admin, command, params)});
+        return;
     case CtrlCommand::RelayOpen:
     case CtrlCommand::RelayAttach:
     case CtrlCommand::RelayReject:
@@ -320,6 +435,8 @@ void RelayNode::handle_control_message(SessionId id, const ControlSessionPtr &se
             values["agent_session_id"] = id;
             if (command == CtrlCommand::RelayOpen)
             {
+                // Local opens and lookups validate the service in their handlers.
+                config::message_service(params);
                 values["accessor"] = std::string(session->peer());
             }
             if (cluster_mgr_.send(target, CtrlMessage(command, std::move(values))) !=
@@ -369,7 +486,7 @@ NodeSessionList::iterator RelayNode::track_relay(std::unique_ptr<NodeSession> re
         bind_flow(*multi);
     }
     // Commit capacity only after the initial identity has been indexed.
-    udp_count_ += session.protocol() == RelayProtocol::Udp;
+    udp_count_ += is_datagram(session.protocol());
     multi_count_ += multi != nullptr;
     rollback.dismiss();
     return position;
@@ -417,7 +534,7 @@ void RelayNode::remove_relay(NodeSessionList::iterator position) noexcept
         erase_owned(flows_, multi->flow_key(), session);
         --multi_count_;
     }
-    udp_count_ -= session.protocol() == RelayProtocol::Udp;
+    udp_count_ -= is_datagram(session.protocol());
     relay_sessions_.erase(position);
 }
 
@@ -427,7 +544,7 @@ void RelayNode::start_relay(std::unique_ptr<NodeSession> relay)
     {
         throw std::runtime_error("relay path capacity reached");
     }
-    const bool datagram = relay->protocol() == RelayProtocol::Udp;
+    const bool datagram = is_datagram(relay->protocol());
     const auto capacity = datagram ? config_.datagram.max_relays : config_.tcp.max_relays;
     const auto count = datagram ? udp_count_ : relay_sessions_.size() - udp_count_;
     if (count >= capacity)
@@ -584,8 +701,7 @@ void RelayNode::handle_relay_peer(CtrlCommand command, const CtrlMessage &messag
     try
     {
         const auto protocol = config::message_protocol(params);
-        if (!nodelink_mgr_.egress_ready(event.epoch, event.flow_id, event.source,
-                                         protocol == RelayProtocol::Udp ? RelayProtocol::Udp : RelayProtocol::Tcp))
+        if (!nodelink_mgr_.egress_ready(event.epoch, event.flow_id, event.source, relay_transport(protocol)))
         {
             throw std::runtime_error("flow unavailable or wrong endpoint");
         }

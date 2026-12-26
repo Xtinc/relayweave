@@ -251,6 +251,39 @@ void test_bandwidth(asio::io_context &io)
     require(direct_cost() == 50.0, "Disconnected snapshot retained bandwidth penalty");
 }
 
+void test_destination_cache(asio::io_context &io)
+{
+    using namespace std::chrono_literals;
+    const AgentConfig config;
+    AgentRouting routing(io, config);
+    auto &cache = test_access::AgentRouting_path_cache_(routing);
+    const ServiceKey first{"first", RelayProtocol::Tcp};
+    const ServiceKey second{"second", RelayProtocol::Tls};
+    const auto nodes = Json::array({node("D", "192.0.2.1")});
+    const auto now = AgentRouting::Clock::now();
+    routing.begin_request(1, now);
+    require(routing.accept_snapshot(snapshot(1, nodes, Json::array()), now, {}).has_value(), "Missing topology");
+    require(routing.select_path(first, "D", {}).empty(), "Unmeasured destination produced a path");
+
+    // A new measurement makes a fresh computation distinguishable from a cached miss.
+    const std::vector<RouteGraph::Entry> direct{{"D", 1.0}};
+    test_routing::set_measurements(routing, io, direct);
+    require(routing.select_path(second, "D", {}).empty(), "Services did not share the cached miss");
+
+    // Give the entry a known age and check both sides of the TTL without sleeping.
+    const auto written = now - 10s;
+    cache.put("D", {}, written);
+    routing.begin_request(2, now);
+    require(routing.accept_snapshot(snapshot(2, nodes, Json::array(), 2), now, {}).has_value(), "Refresh failed");
+    require(routing.select_path(first, "D", {}).empty(), "Refresh evicted the cached miss");
+    require(cache.get("D", written + 15s - 1ms) && !cache.get("D", written + 15s),
+            "Refresh or cache hit changed the destination TTL");
+    require(routing.select_path(second, "D", {}) == std::vector<std::string>{"D"},
+            "Expired miss hid a measured route");
+    routing.invalidate_snapshot();
+    require(!cache.get("D"), "Disconnect retained a cached path");
+}
+
 void test_configured_paths(asio::io_context &io)
 {
     const AgentConfig defaults;
@@ -353,6 +386,7 @@ int main()
         asio::io_context io(1);
         test_bandwidth(io);
         test_network_selection(io);
+        test_destination_cache(io);
         test_configured_paths(io);
         require(AgentConfig{}.routing_max_nodes == 4, "Default real Node budget changed");
         const auto data = test_data::directory();
@@ -361,16 +395,60 @@ int main()
         ScopeGuard cleanup([temporary] { std::error_code ignored; std::filesystem::remove(temporary, ignored); });
         Json settings{{"server", {{"host", "127.0.0.1"}, {"port", 18443}}},
             {"certificate", {{"ca_file", (data / "tls_channel_test_ca.pem").string()},
+                             {"business_ca_file", (data / "tls_channel_test_client_ca.pem").string()},
                              {"certificate_chain", (data / "tls_channel_test_client.pem").string()},
                              {"private_key", (data / "tls_channel_test_client.key").string()}}}};
         const auto write_settings = [&] { std::ofstream file(temporary); file << settings; };
         write_settings();
-        require(load_agent_config(temporary).network_label == "default", "Missing Agent network label did not default");
+        const auto consumer = load_agent_config(temporary);
+        require(consumer.network_label == "default", "Missing Agent network label did not default");
+        require(consumer.revoked_file == temporary.string() + ".revoked.json", "Missing Consumer cache path");
+        settings["services"] = Json::array();
+        settings["certificate"]["revoked_file"] = "";
+        write_settings();
+        rejects([&] { load_agent_config(temporary); }, "Consumer accepted an empty revocation path");
+        settings["certificate"].erase("revoked_file");
         for (std::size_t i = 0; i < max_registration_services; ++i)
             settings["services"].push_back(Json{{"name", "service-" + std::to_string(i)}, {"protocol", "tcp"},
                                                 {"target_host", "127.0.0.1"}, {"target_port", 80}});
         write_settings();
+        rejects([&] { load_agent_config(temporary); }, "Producer accepted without a revocation file");
+        settings["certificate"]["revoked_file"] = (data / "revoked.json").string();
+        write_settings();
         require(load_agent_config(temporary).services.size() == max_registration_services, "Full batch rejected");
+        auto &service = settings["services"][0];
+        service["allowed_peer_ids"] = Json::array();
+        write_settings();
+        rejects([&] { load_agent_config(temporary); }, "Plain service accepted a peer allowlist");
+        service["protocol"] = "tls";
+        for (const auto &ids : {Json::array({"bad id"}), Json::array({"a", "a"}), Json("a")})
+        {
+            service["allowed_peer_ids"] = ids;
+            write_settings();
+            rejects([&] { load_agent_config(temporary); }, "Invalid peer allowlist accepted");
+        }
+        const PeerIdentity phone{PeerRole::Consumer, "phone"};
+        const PeerIdentity laptop{PeerRole::Agent, "laptop"};
+        for (const auto *protocol : {"tls", "dtls"})
+        {
+            service["protocol"] = protocol;
+            service.erase("allowed_peer_ids");
+            write_settings();
+            auto rule = load_agent_config(temporary).services.front();
+            require(!rule.allows(phone) && rule.allows(laptop), "Missing allowlist must admit only full Agents");
+            service["allowed_peer_ids"] = Json::array();
+            write_settings();
+            rule = load_agent_config(temporary).services.front();
+            require(!rule.allows(phone) && !rule.allows(laptop), "Empty allowlist must deny all devices");
+            service["allowed_peer_ids"] = Json::array({"phone", "laptop"});
+            write_settings();
+            rule = load_agent_config(temporary).services.front();
+            require(rule.allows(phone) && rule.allows(laptop), "Listed device rejected");
+            for (const auto role : {PeerRole::Agent, PeerRole::Consumer})
+                require(!rule.allows({role, "unknown"}), "Unlisted device admitted");
+            for (const auto role : {PeerRole::Producer, PeerRole::Dashboard})
+                require(!rule.allows({role, "phone"}), "Allowlist overrode role restriction");
+        }
         settings["services"].push_back(Json{{"name", "extra"}, {"protocol", "tcp"},
                                             {"target_host", "127.0.0.1"}, {"target_port", 80}});
         write_settings();
@@ -426,6 +504,24 @@ int main()
             write_settings();
             rejects([&] { load_agent_config(temporary); }, "Malformed configured path was accepted");
         }
+        settings["forwards"][1].erase("path");
+        settings["forwards"][1]["protocol"] = "dtls";
+        write_settings();
+        rejects([&] { load_agent_config(temporary); }, "Missing producer ID accepted");
+        settings["forwards"][1]["peer_id"] = "bad id";
+        write_settings();
+        rejects([&] { load_agent_config(temporary); }, "Invalid producer ID accepted");
+        settings["forwards"][1]["peer_id"] = "test-agent";
+        settings["forwards"][1]["protocol"] = "udp";
+        write_settings();
+        rejects([&] { load_agent_config(temporary); }, "Plain UDP accepted a producer ID");
+        settings["forwards"][1]["protocol"] = "dtls";
+        settings["forwards"][1]["listen_port"] = 10022;
+        write_settings();
+        require(load_agent_config(temporary).forwards[1].protocol == RelayProtocol::Dtls, "DTLS listener rejected");
+        settings["forwards"][0]["protocol"] = "udp";
+        write_settings();
+        rejects([&] { load_agent_config(temporary); }, "UDP and DTLS listeners shared a port");
         settings.erase("forwards");
         settings["relay"] = {{"udp_idle_timeout_ms", 250}};
         write_settings();

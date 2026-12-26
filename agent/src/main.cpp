@@ -2,6 +2,7 @@
 #include "relayweave_version.h"
 #include "xfr_channel.h"
 #include <csignal>
+#include <algorithm>
 #include <cstdio>
 #include <future>
 #include <iostream>
@@ -41,16 +42,22 @@ int main(int argc, char *argv[])
         asio::io_context transfer_io(1);
         asio::io_context signal_io(1);
         asio::ssl::context ssl_context(asio::ssl::context::tls_client);
-        ssl_context.set_options(asio::ssl::context::default_workarounds | asio::ssl::context::no_sslv2 |
-                                asio::ssl::context::no_sslv3 | asio::ssl::context::no_tlsv1 |
-                                asio::ssl::context::no_tlsv1_1);
-        ssl_context.load_verify_file(config.ca_file.string());
-        ssl_context.use_certificate_chain_file(config.certificate_chain.string());
-        ssl_context.use_private_key_file(config.private_key.string(), asio::ssl::context::pem);
-        if (SSL_CTX_check_private_key(ssl_context.native_handle()) != 1)
+        configure_control_tls(ssl_context, config.certificate_chain, config.private_key, config.ca_file);
+        const auto identity = certificate_identity(SSL_CTX_get0_certificate(ssl_context.native_handle()));
+        if (identity.expires_at <= std::chrono::system_clock::now())
+            throw std::invalid_argument("Agent certificate expired: " + identity.id);
+        if (identity.role == PeerRole::Dashboard)
+            throw std::invalid_argument("Dashboard credential cannot run an Agent");
+        if (identity.role == PeerRole::Producer && !config.forwards.empty())
+            throw std::invalid_argument("Producer credential cannot configure forwards");
+        if (identity.role == PeerRole::Consumer)
         {
-            throw std::runtime_error("TLS client private key does not match its certificate");
+            if (!config.services.empty())
+                throw std::invalid_argument("Consumer credential cannot configure services");
+            if (!std::ranges::all_of(config.forwards, is_encrypted, &AgentForwardConfig::protocol))
+                throw std::invalid_argument("Consumer credential requires TLS or DTLS forwards");
         }
+        PROXY_INFO_PRINT("Agent device=%s", identity.id.c_str());
 
         RelayAgent agent(control_io, transfer_io, ssl_context, std::move(config));
         asio::signal_set signals(signal_io, SIGINT, SIGTERM);

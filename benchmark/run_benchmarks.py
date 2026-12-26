@@ -58,10 +58,12 @@ def check_business(grouped, iterations):
                 raise ValueError(f"incorrect operation or payload count for {name}")
 
 
-def check_flow(directory):
+def check_flow(directory, rates, pause_ms):
     summary = json.loads((directory / "summary.json").read_text())
     if summary["status"] != "passed" or not summary["pool_resources_released_after_cleanup"]:
         raise ValueError("flow benchmark or cleanup failed")
+    if summary["rates_mbps"] != rates or summary["pause_flow_ms"] != pause_ms:
+        raise ValueError("flow rates or pause differ from the requested workload")
     with (directory / "timeline.csv").open() as stream:
         timeline = list(csv.DictReader(stream))
     with (directory / "flows.csv").open() as stream:
@@ -126,18 +128,25 @@ def main():
         environment["git_status"] = state.stdout
     rows = []
     failed = False
-    workloads = [(case, case) for case in args.cases]
-    if "congestion" in args.cases:
-        workloads.append(("slow-flow", "congestion"))
-    for case, target in workloads:
+    workloads = list(args.cases)
+    if "congestion" in workloads:
+        workloads.append("slow-flow")
+    phase = 1 if args.quick else 5
+    # Rates per direction (Mbps), single-flow pause (ms), phase duration (s).
+    flow_cases = {
+        "flow": ([0], 0, phase),
+        "congestion": ([1000, 100, 500, 1000], 0, phase),
+        "slow-flow": ([0], 1000 if args.quick else 3000, 3 if args.quick else 8),
+    }
+    for case in workloads:
+        target = "flow" if case in flow_cases else case
         executable = args.build_dir / "benchmark" / ("benchmark_" + target)
         command = [str(executable)]
-        if target in ("flow", "congestion"):
-            phase_seconds = ("3" if args.quick else "8") if case == "slow-flow" else ("1" if args.quick else "5")
+        if target == "flow":
+            rates, pause_ms, phase_seconds = flow_cases[case]
             command += ["--flows", "100", "--nodes", "3", "--warmup-seconds", "0" if args.quick else "2",
-                        "--phase-seconds", phase_seconds, "--output", str(args.output / case)]
-            if case == "slow-flow":
-                command += ["--rates-mbps", "0", "--pause-flow-ms", "1000" if args.quick else "3000"]
+                        "--rates-mbps", ",".join(map(str, rates)), "--pause-flow-ms", str(pause_ms),
+                        "--phase-seconds", str(phase_seconds), "--output", str(args.output / case)]
         else:
             command += ["--repeats", "1" if args.quick else "3", "--output", str(args.output / (case + ".json"))]
             if args.quick:
@@ -165,8 +174,8 @@ def main():
             run["suite_peak_rss_mib"] = after.ru_maxrss / (1024 * 1024 if sys.platform == "darwin" else 1024)
         if run["returncode"] == 0:
             try:
-                if target in ("flow", "congestion"):
-                    check_flow(args.output / case)
+                if target == "flow":
+                    check_flow(args.output / case, rates, pause_ms)
                 else:
                     rows.extend(relay_rows(args.output / (case + ".json"), case, 1 if args.quick else 3))
             except (OSError, ValueError, KeyError, TypeError) as error:

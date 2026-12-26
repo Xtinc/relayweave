@@ -111,7 +111,8 @@ class NodeControl
      * @param config Node-owned identity and advertised addresses borrowed through shutdown.
      */
     NodeControl(RegistryMgr &registry, ClusterMgr &cluster, Topology &topology, const NodeMetrics &metrics,
-                const NodeSessionList &relays, const ClusterConfig &config, NodeJournal &journal);
+                const NodeSessionList &relays, const ClusterConfig &config, NodeJournal &journal,
+                const Revocations &revocations);
     /**
      * @brief Handle a public client command; return false if the command belongs elsewhere.
      * @pre RelayNode has validated the params object; command-specific fields are checked here.
@@ -157,6 +158,7 @@ class NodeControl
     const NodeSessionList &relay_sessions_;
     const ClusterConfig &config_;
     NodeJournal &journal_;
+    const Revocations &revocations_;
 };
 
 #endif

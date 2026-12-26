@@ -3,7 +3,7 @@
 #include "node_address_fixture.h"
 #include "stream_attach.h"
 #include "agent_network_check.h"
-#include "test_data.h"
+#include "tls_credentials.h"
 #include "node_test_config.h"
 #include "relay_agent.h"
 #include "forwarder.h"
@@ -15,10 +15,8 @@
 #include <array>
 #include <chrono>
 #include <deque>
-#include <filesystem>
 #include <future>
 #include <iostream>
-#include <openssl/ssl.h>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -43,22 +41,6 @@ void require(bool condition, const std::string &message)
     {
         throw std::runtime_error(message);
     }
-}
-
-void configure_server(asio::ssl::context &context, const std::filesystem::path &data)
-{
-    context.use_certificate_chain_file((data / "tls_channel_test_server.pem").string());
-    context.use_private_key_file((data / "tls_channel_test_server.key").string(), asio::ssl::context::pem);
-    context.load_verify_file((data / "tls_channel_test_client_ca.pem").string());
-    require(SSL_CTX_check_private_key(context.native_handle()) == 1, "Server certificate and key do not match");
-}
-
-void configure_client(asio::ssl::context &context, const std::filesystem::path &data)
-{
-    context.load_verify_file((data / "tls_channel_test_ca.pem").string());
-    context.use_certificate_chain_file((data / "tls_channel_test_client.pem").string());
-    context.use_private_key_file((data / "tls_channel_test_client.key").string(), asio::ssl::context::pem);
-    require(SSL_CTX_check_private_key(context.native_handle()) == 1, "Client certificate and key do not match");
 }
 
 std::uint16_t unused_port(asio::io_context &io, std::set<std::uint16_t> &used)
@@ -240,13 +222,20 @@ asio::awaitable<void> wait_empty(const std::deque<RelayNode> &nodes)
     }
 }
 
-asio::awaitable<void> verify_detach(asio::ssl::context &context, std::uint16_t port,
-                                   const std::deque<RelayNode> &nodes)
+asio::awaitable<std::shared_ptr<TLSChannel>> connect_control(asio::ssl::context &context, std::uint16_t port)
 {
     tcp::socket socket(co_await asio::this_coro::executor);
     co_await socket.async_connect({asio::ip::address_v4::loopback(), port}, asio::use_awaitable);
     auto channel = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::C, test_tls::cluster);
     co_await channel->start("127.0.0.1");
+    co_await test_tls::identify(*channel);
+    co_return channel;
+}
+
+asio::awaitable<void> verify_detach(asio::ssl::context &context, std::uint16_t port,
+                                   const std::deque<RelayNode> &nodes)
+{
+    auto channel = co_await connect_control(context, port);
     channel->send(CtrlMessage{CtrlCommand::RelayOpen, njson{{"request_id", 1}, {"service", "service-0"},
         {"protocol", "tcp"}, {"node_id", "entry-0"}}});
     const auto reply = co_await channel->async_receive(2s);
@@ -326,15 +315,6 @@ asio::awaitable<void> verify_late_udp(RelayAgent &agent, std::uint16_t forward_p
     std::array<char, 128> received{};
     const auto size = co_await socket.async_receive(asio::buffer(received), asio::cancel_after(1s, asio::use_awaitable));
     require(std::string_view(received.data(), size) == payload, "Late UDP service did not forward data");
-}
-
-asio::awaitable<std::shared_ptr<TLSChannel>> connect_control(asio::ssl::context &context, std::uint16_t port)
-{
-    tcp::socket socket(co_await asio::this_coro::executor);
-    co_await socket.async_connect({asio::ip::address_v4::loopback(), port}, asio::use_awaitable);
-    auto channel = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::C, test_tls::cluster);
-    co_await channel->start("127.0.0.1");
-    co_return channel;
 }
 
 asio::awaitable<tcp::socket> attach_stream(const std::shared_ptr<TLSChannel> &control, const njson &endpoint, int role)
@@ -418,11 +398,8 @@ int main()
 {
     try
     {
-        const auto data = test_data::directory();
-        asio::ssl::context server_context(asio::ssl::context::tls_server);
-        asio::ssl::context client_context(asio::ssl::context::tls_client);
-        configure_server(server_context, data);
-        configure_client(client_context, data);
+        auto server_context = test_tls::endpoint("server", test_tls::client_ca);
+        auto client_context = test_tls::endpoint("client");
         asio::io_context control_io(1);
         asio::io_context transfer_io(1);
         asio::io_context udp_io(1);

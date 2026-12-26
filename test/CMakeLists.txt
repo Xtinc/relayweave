@@ -1,6 +1,6 @@
 # Keep fixtures and private access entirely in test targets.
 function(relayweave_test name source)
-    cmake_parse_arguments(TEST "" "NAME;TIMEOUT" "LIBRARIES;LABELS;ARGS" ${ARGN})
+    cmake_parse_arguments(TEST "" "NAME;TIMEOUT" "LIBRARIES;LABELS" ${ARGN})
     if(NOT TEST_NAME)
         set(TEST_NAME "${name}")
     endif()
@@ -13,7 +13,7 @@ function(relayweave_test name source)
     if(NOT BUILD_SHARED_LIBS)
         target_precompile_headers(test_${name} REUSE_FROM relayweave_protocol)
     endif()
-    add_test(NAME "${TEST_NAME}" COMMAND test_${name} ${TEST_ARGS})
+    add_test(NAME "${TEST_NAME}" COMMAND test_${name})
     set_tests_properties("${TEST_NAME}" PROPERTIES
         TIMEOUT "${TEST_TIMEOUT}" LABELS "${TEST_LABELS}")
 endfunction()
