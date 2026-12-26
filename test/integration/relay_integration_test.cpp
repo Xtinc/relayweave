@@ -1,4 +1,5 @@
 #include "agent_test_config.h"
+#include "relay_control.h"
 #include "service_registration.h"
 #include "node_address_fixture.h"
 #include "stream_attach.h"
@@ -39,32 +40,9 @@ std::uint16_t unused_port(asio::io_context &io)
     return acceptor.local_endpoint().port();
 }
 
-const njson &params_of(const CtrlMessage &message)
-{
-    require(message.params.has_value() && message.params->is_object(),
-            "Control response params must be an object: " + message.command);
-    return *message.params;
-}
-
-asio::awaitable<std::shared_ptr<TLSChannel>> connect_control(asio::ssl::context &context, std::uint16_t port)
-{
-    const auto executor = co_await asio::this_coro::executor;
-    tcp::socket socket(executor);
-    co_await socket.async_connect(tcp::endpoint(asio::ip::address_v4::loopback(), port),
-                                  asio::cancel_after(1s, asio::use_awaitable));
-    auto channel = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::C, test_tls::fast);
-    co_await channel->start("127.0.0.1");
-    co_return channel;
-}
-
-asio::awaitable<CtrlMessage> receive_command(
-    const std::shared_ptr<TLSChannel> &channel, std::string expected,
-    std::chrono::steady_clock::duration timeout = std::chrono::steady_clock::duration::max())
-{
-    auto message = co_await channel->async_receive(timeout);
-    require(message.command == expected, "Expected control command " + expected + ", received " + message.command);
-    co_return message;
-}
+using test_control::connect_control;
+using test_control::params_of;
+using test_control::receive_command;
 
 asio::awaitable<tcp::socket> connect_relay_half(const std::shared_ptr<TLSChannel> &control, std::uint16_t transfer_port, int role, uint64_t uuid,
                                                 uint64_t ticket)
@@ -351,39 +329,13 @@ asio::awaitable<void> verify_incomplete_relay_lifecycle(asio::ssl::context &prod
     co_await asio::async_read(active_producer_half, asio::buffer(received_tx), asio::use_awaitable);
     require(received_tx == tx_payload, "TX traffic test payload was not forwarded");
 
-    njson counted_stats;
-    const auto accounting_deadline = std::chrono::steady_clock::now() + 1s;
-    for (;;)
-    {
-        // Client reads may complete before the relay's send-completion accounting.
-        monitor->send(CtrlMessage{"server.traffic", njson{{"request_id", 32U}}});
-        const auto traffic = co_await receive_command(
-            monitor, "server.traffic.reported", accounting_deadline - std::chrono::steady_clock::now());
-        counted_stats = params_of(traffic).at("services").at(0);
-        const auto rx = counted_stats.at("rx_bytes").get<std::uint64_t>();
-        const auto tx = counted_stats.at("tx_bytes").get<std::uint64_t>();
-        require(rx <= rx_payload.size() && tx <= tx_payload.size(), "TCP payload bytes were overcounted");
-        if (rx == rx_payload.size() && tx == tx_payload.size())
-        {
-            break;
-        }
-        require(std::chrono::steady_clock::now() < accounting_deadline,
-                "TCP traffic did not reach the completed payload totals");
-    }
-    const auto &active_accessors = counted_stats.at("accessors");
+    const auto services = co_await test_control::wait_for_traffic(
+        monitor, "lifecycle", "tcp", rx_payload.size(), tx_payload.size());
+    require(services.size() == 1, "Expected only the registered TCP service");
+    const auto &active_accessors = services.at(0).at("accessors");
     require(active_accessors.size() == 1 && !active_accessors.begin().key().empty() &&
                 active_accessors.begin().value() == 1,
             "Active service accessor was not reported");
-
-    probe_wait.expires_after(1100ms);
-    co_await probe_wait.async_wait(asio::use_awaitable);
-    monitor->send(CtrlMessage{"server.traffic", njson{{"request_id", 33U}}});
-    const auto sampled_traffic = co_await receive_command(monitor, "server.traffic.reported");
-    const auto &sampled_stats = params_of(sampled_traffic).at("services").at(0);
-    require(sampled_stats.at("rx_bytes_per_second").get<std::uint64_t>() > 0,
-            "TCP RX bandwidth EMA was not sampled");
-    require(sampled_stats.at("tx_bytes_per_second").get<std::uint64_t>() > 0,
-            "TCP TX bandwidth EMA was not sampled");
 
     producer->disconnect();
     co_await require_socket_closed(active_producer_half,

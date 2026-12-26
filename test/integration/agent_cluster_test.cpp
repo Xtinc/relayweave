@@ -248,6 +248,8 @@ asio::awaitable<void> discovery_peer(tcp::acceptor &acceptor, asio::ssl::context
     auto channel = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::S, test_tls::cluster);
     co_await channel->start({});
     std::uint64_t previous_request = 0;
+    bool registered = false;
+    bool lookup_before_registration = false;
     auto location = [&](std::uint64_t request, bool available) {
         channel->send(CtrlMessage{"service.located", njson{{"request_id", request},
             {"service", "service-b"}, {"protocol", "tcp"},
@@ -261,8 +263,16 @@ asio::awaitable<void> discovery_peer(tcp::acceptor &acceptor, asio::ssl::context
             {
                 channel->send(CtrlMessage{"server.identified", njson{{"node_id", "discovery"}, {"network_ports", test_node_address("127.0.0.1").to_params().at("network_ports")}}});
             }
+            else if (message.type() == CtrlCommand::ServiceRegister)
+            {
+                const auto &params = config::message_params(message);
+                registered = params.at("services").at(0).at("service") == "service-b";
+                channel->send(CtrlMessage{CtrlCommand::ServiceResult,
+                    njson{{"request_id", params.at("request_id")}, {"errors", njson::array()}}});
+            }
             else if (message.command == "service.lookup")
             {
+                lookup_before_registration |= !registered;
                 const auto request = config::require_unsigned(config::message_params(message), "request_id", true);
                 if (!previous_request)
                 {
@@ -301,6 +311,7 @@ asio::awaitable<void> discovery_peer(tcp::acceptor &acceptor, asio::ssl::context
     }
     upstream->disconnect();
     channel->disconnect();
+    require(registered && !lookup_before_registration, "Local service lookup preceded registration");
 }
 
 asio::awaitable<void> verify_discovery(asio::ssl::context &context, std::uint16_t entry_port)
@@ -532,6 +543,9 @@ int main()
         auto discovery_task = asio::co_spawn(control_io,
             discovery_peer(discovery_acceptor, server_context, client_context, control_a), asio::use_future);
         auto recovery_config = client_config(discovery_acceptor.local_endpoint().port());
+        // The same Agent publishes and looks up this service on its control connection.
+        recovery_config.services.push_back(
+            AgentServiceConfig{"service-b", "127.0.0.1", target_b, RelayProtocol::Tcp});
         recovery_config.forwards.push_back(
             AgentForwardConfig{"service-b", "127.0.0.1", recovery_forward, RelayProtocol::Tcp});
         auto &recovery_client = add_agent(std::move(recovery_config));

@@ -251,6 +251,39 @@ void test_bandwidth(asio::io_context &io)
     require(direct_cost() == 50.0, "Disconnected snapshot retained bandwidth penalty");
 }
 
+void test_destination_cache(asio::io_context &io)
+{
+    using namespace std::chrono_literals;
+    const AgentConfig config;
+    AgentRouting routing(io, config);
+    auto &cache = test_access::AgentRouting_path_cache_(routing);
+    const ServiceKey first{"first", RelayProtocol::Tcp};
+    const ServiceKey second{"second", RelayProtocol::Tls};
+    const auto nodes = Json::array({node("D", "192.0.2.1")});
+    const auto now = AgentRouting::Clock::now();
+    routing.begin_request(1, now);
+    require(routing.accept_snapshot(snapshot(1, nodes, Json::array()), now, {}).has_value(), "Missing topology");
+    require(routing.select_path(first, "D", {}).empty(), "Unmeasured destination produced a path");
+
+    // A new measurement makes a fresh computation distinguishable from a cached miss.
+    const std::vector<RouteGraph::Entry> direct{{"D", 1.0}};
+    test_routing::set_measurements(routing, io, direct);
+    require(routing.select_path(second, "D", {}).empty(), "Services did not share the cached miss");
+
+    // Give the entry a known age and check both sides of the TTL without sleeping.
+    const auto written = now - 10s;
+    cache.put("D", {}, written);
+    routing.begin_request(2, now);
+    require(routing.accept_snapshot(snapshot(2, nodes, Json::array(), 2), now, {}).has_value(), "Refresh failed");
+    require(routing.select_path(first, "D", {}).empty(), "Refresh evicted the cached miss");
+    require(cache.get("D", written + 15s - 1ms) && !cache.get("D", written + 15s),
+            "Refresh or cache hit changed the destination TTL");
+    require(routing.select_path(second, "D", {}) == std::vector<std::string>{"D"},
+            "Expired miss hid a measured route");
+    routing.invalidate_snapshot();
+    require(!cache.get("D"), "Disconnect retained a cached path");
+}
+
 void test_configured_paths(asio::io_context &io)
 {
     const AgentConfig defaults;
@@ -353,6 +386,7 @@ int main()
         asio::io_context io(1);
         test_bandwidth(io);
         test_network_selection(io);
+        test_destination_cache(io);
         test_configured_paths(io);
         require(AgentConfig{}.routing_max_nodes == 4, "Default real Node budget changed");
         const auto data = test_data::directory();

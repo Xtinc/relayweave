@@ -1,6 +1,6 @@
 #include "tls_credentials.h"
 #include "service_registration.h"
-#include "tls_test_config.h"
+#include "relay_control.h"
 #include "node_test_config.h"
 #include "relay_node.h"
 
@@ -39,31 +39,9 @@ std::uint16_t unused_udp_port(asio::io_context &io)
     return socket.local_endpoint().port();
 }
 
-asio::awaitable<std::shared_ptr<TLSChannel>> connect_control(asio::ssl::context &context, std::uint16_t port)
-{
-    const auto executor = co_await asio::this_coro::executor;
-    tcp::socket socket(executor);
-    co_await socket.async_connect(tcp::endpoint(asio::ip::address_v4::loopback(), port),
-                                  asio::cancel_after(1s, asio::use_awaitable));
-    auto channel = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::C, test_tls::fast);
-    co_await channel->start("127.0.0.1");
-    co_return channel;
-}
-
-asio::awaitable<CtrlMessage> receive_command(
-    const std::shared_ptr<TLSChannel> &channel, std::string expected,
-    std::chrono::steady_clock::duration timeout = std::chrono::steady_clock::duration::max())
-{
-    auto message = co_await channel->async_receive(timeout);
-    require(message.command == expected, "Expected " + expected + ", received " + message.command);
-    co_return message;
-}
-
-const njson &params_of(const CtrlMessage &message)
-{
-    require(message.params && message.params->is_object(), "Control response params are invalid");
-    return *message.params;
-}
+using test_control::connect_control;
+using test_control::params_of;
+using test_control::receive_command;
 
 BytesBuf udp_datagram(std::uint64_t session_id, std::span<const std::uint8_t> payload = {})
 {
@@ -269,50 +247,11 @@ asio::awaitable<void> verify_routing(asio::ssl::context &producer_context, asio:
 
     const auto expected_rx = attach_shaped_payload.size() + large_payload.size();
     const auto expected_tx = tx_payload.size() + large_payload.size();
-    const auto accounting_deadline = std::chrono::steady_clock::now() + 1s;
-    for (;;)
-    {
-        // Receiving the packet is not a barrier for the transfer executor's
-        // send-completion accounting. Observe the exact totals through control.
-        monitor->send(CtrlMessage{"server.traffic", njson{{"request_id", 30U}}});
-        const auto traffic = co_await receive_command(
-            monitor, "server.traffic.reported", accounting_deadline - std::chrono::steady_clock::now());
-        const auto &services = params_of(traffic).at("services");
-        require(services.size() == 2, "Traffic response did not report both registered services");
-        const auto find_service_stats = [&](const char *name) {
-            return std::ranges::find_if(
-                services, [name](const njson &entry) { return entry.at("service") == name; });
-        };
-        require(find_service_stats("tcp-session") != services.end(), "TCP service was missing from traffic response");
-        const auto stats = find_service_stats("udp-session");
-        require(stats != services.end(), "UDP service was missing from traffic response");
-        require(stats->at("protocol") == "udp", "UDP traffic response reported the wrong protocol");
-        const auto rx = stats->at("rx_bytes").get<std::uint64_t>();
-        const auto tx = stats->at("tx_bytes").get<std::uint64_t>();
-        require(rx <= expected_rx && tx <= expected_tx,
-                "UDP traffic included headers, invalid datagrams, or duplicated payloads");
-        if (rx == expected_rx && tx == expected_tx)
-        {
-            break;
-        }
-        require(std::chrono::steady_clock::now() < accounting_deadline,
-                "UDP traffic did not reach the completed payload totals");
-    }
-
-    asio::steady_timer sample_wait(co_await asio::this_coro::executor);
-    sample_wait.expires_after(1100ms);
-    co_await sample_wait.async_wait(asio::use_awaitable);
-    monitor->send(CtrlMessage{"server.traffic", njson{{"request_id", 31U}}});
-    const auto sampled = co_await receive_command(monitor, "server.traffic.reported");
-    const auto &sampled_services = params_of(sampled).at("services");
-    const auto sampled_stats = std::ranges::find_if(sampled_services, [](const njson &entry) {
-        return entry.at("service") == "udp-session";
-    });
-    require(sampled_stats != sampled_services.end(), "Sampled UDP service was missing from traffic response");
-    require(sampled_stats->at("rx_bytes_per_second").get<std::uint64_t>() > 0,
-            "UDP RX bandwidth EMA was not sampled");
-    require(sampled_stats->at("tx_bytes_per_second").get<std::uint64_t>() > 0,
-            "UDP TX bandwidth EMA was not sampled");
+    const auto services = co_await test_control::wait_for_traffic(
+        monitor, "udp-session", "udp", expected_rx, expected_tx);
+    require(services.size() == 2 && std::ranges::any_of(services, [](const njson &entry) {
+        return entry.at("service") == "tcp-session" && entry.at("protocol") == "tcp";
+    }), "Traffic response did not report both registered services");
 
     producer->disconnect();
     const auto closed = co_await receive_command(consumer, "relay.closed");

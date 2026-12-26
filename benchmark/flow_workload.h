@@ -64,23 +64,21 @@ struct Options
     fs::path network_control;
 };
 
-Options options(int argc, char **argv, Options o, bool congestion)
+Options options(int argc, char **argv)
 {
+    Options o;
     for (int i = 1; i < argc; ++i)
     {
         const std::string key = argv[i];
         if (key == "--help")
         {
             std::cout << BENCHMARK_NAME << " [--flows 100] [--nodes 3] [--chunk-bytes 32768]\n"
-                         "  [--warmup-seconds 2] [--phase-seconds 5] [--duplex 0|1] [--output DIRECTORY]\n";
-            if (congestion)
-                std::cout << "  [--rates-mbps 1000,100,500,1000] [--pause-flow-ms 0]\n"
-                             "Rates are aggregate limits per direction; 0 is unlimited.\n"
-                             "Use run_congestion_network.py for actual RTT/bandwidth shaping.\n";
+                         "  [--warmup-seconds 2] [--phase-seconds 5] [--duplex 0|1] [--output DIRECTORY]\n"
+                         "  [--rates-mbps 0] [--pause-flow-ms 0]\n"
+                         "Rates are comma-separated limits per direction; 0 is unlimited.\n"
+                         "Use run_congestion_network.py for actual RTT/bandwidth shaping.\n";
             std::exit(0);
         }
-        require(congestion || (key != "--rates-mbps" && key != "--pause-flow-ms" && key != "--network-control"),
-                key + " belongs to benchmark_congestion");
         require(i + 1 < argc, key + " requires a value");
         const std::string value = argv[++i];
         std::size_t used = 0;
