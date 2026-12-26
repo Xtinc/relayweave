@@ -33,6 +33,10 @@ RelayProtocol parse_relay_protocol(std::string_view value)
 }
 
 static constexpr std::pair<CtrlCommand, std::string_view> ctrl_commands[] = {
+    {CtrlCommand::RevocationQuery, "revocation.query"},
+    {CtrlCommand::RevocationUpdate, "revocation.update"},
+    {CtrlCommand::RevocationSnapshot, "revocation.snapshot"},
+    {CtrlCommand::RevocationResult, "revocation.result"},
     {CtrlCommand::Ping, "ping"},
     {CtrlCommand::Pong, "pong"},
     {CtrlCommand::RelayAttach, "relay.attach"},

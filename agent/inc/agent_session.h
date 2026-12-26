@@ -5,6 +5,7 @@
 #include "agent_config.h"
 #include "dtls_channel.h"
 #include "xfr_channel.h"
+#include <memory>
 #include <variant>
 
 class Forwarder;
@@ -120,10 +121,10 @@ class AgentSession : public std::enable_shared_from_this<AgentSession>
     using Data = std::variant<StreamData, DatagramData>;
     Data data;
     asio::steady_timer changed;
+    asio::system_timer expiry;
     /** @brief Borrowed from the immutable forward configuration. */
     std::string_view expected_peer;
     std::optional<PeerIdentity> peer;
-    std::optional<asio::system_timer> expiry;
     Phase phase = Phase::Opening;
     bool node_closed = false;
     std::string reason;

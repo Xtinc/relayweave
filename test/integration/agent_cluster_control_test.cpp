@@ -222,13 +222,20 @@ asio::awaitable<void> wait_empty(const std::deque<RelayNode> &nodes)
     }
 }
 
-asio::awaitable<void> verify_detach(asio::ssl::context &context, std::uint16_t port,
-                                   const std::deque<RelayNode> &nodes)
+asio::awaitable<std::shared_ptr<TLSChannel>> connect_control(asio::ssl::context &context, std::uint16_t port)
 {
     tcp::socket socket(co_await asio::this_coro::executor);
     co_await socket.async_connect({asio::ip::address_v4::loopback(), port}, asio::use_awaitable);
     auto channel = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::C, test_tls::cluster);
     co_await channel->start("127.0.0.1");
+    co_await test_tls::identify(*channel);
+    co_return channel;
+}
+
+asio::awaitable<void> verify_detach(asio::ssl::context &context, std::uint16_t port,
+                                   const std::deque<RelayNode> &nodes)
+{
+    auto channel = co_await connect_control(context, port);
     channel->send(CtrlMessage{CtrlCommand::RelayOpen, njson{{"request_id", 1}, {"service", "service-0"},
         {"protocol", "tcp"}, {"node_id", "entry-0"}}});
     const auto reply = co_await channel->async_receive(2s);
@@ -308,15 +315,6 @@ asio::awaitable<void> verify_late_udp(RelayAgent &agent, std::uint16_t forward_p
     std::array<char, 128> received{};
     const auto size = co_await socket.async_receive(asio::buffer(received), asio::cancel_after(1s, asio::use_awaitable));
     require(std::string_view(received.data(), size) == payload, "Late UDP service did not forward data");
-}
-
-asio::awaitable<std::shared_ptr<TLSChannel>> connect_control(asio::ssl::context &context, std::uint16_t port)
-{
-    tcp::socket socket(co_await asio::this_coro::executor);
-    co_await socket.async_connect({asio::ip::address_v4::loopback(), port}, asio::use_awaitable);
-    auto channel = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::C, test_tls::cluster);
-    co_await channel->start("127.0.0.1");
-    co_return channel;
 }
 
 asio::awaitable<tcp::socket> attach_stream(const std::shared_ptr<TLSChannel> &control, const njson &endpoint, int role)

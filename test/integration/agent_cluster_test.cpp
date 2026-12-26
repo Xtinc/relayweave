@@ -132,9 +132,7 @@ asio::awaitable<std::shared_ptr<TLSChannel>> open_control(asio::ssl::context &co
     co_await socket.async_connect({asio::ip::address_v4::loopback(), port}, asio::use_awaitable);
     auto channel = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::C, test_tls::cluster);
     co_await channel->start("127.0.0.1");
-    channel->send(CtrlMessage{"server.identify", njson::object()});
-    require((co_await channel->async_receive(1s)).command == "server.identified",
-            "Cluster status client was not identified");
+    co_await test_tls::identify(*channel);
     co_return channel;
 }
 
@@ -261,7 +259,7 @@ asio::awaitable<void> discovery_peer(tcp::acceptor &acceptor, asio::ssl::context
             auto message = co_await channel->async_receive();
             if (message.command == "server.identify")
             {
-                channel->send(CtrlMessage{"server.identified", njson{{"node_id", "discovery"}, {"network_ports", test_node_address("127.0.0.1").to_params().at("network_ports")}}});
+                channel->send(CtrlMessage{"server.identified", njson{{"revocations", Revocations(std::filesystem::path{}).snapshot()}, {"node_id", "discovery"}, {"network_ports", test_node_address("127.0.0.1").to_params().at("network_ports")}}});
             }
             else if (message.type() == CtrlCommand::ServiceRegister)
             {
@@ -316,15 +314,9 @@ asio::awaitable<void> discovery_peer(tcp::acceptor &acceptor, asio::ssl::context
 
 asio::awaitable<void> verify_discovery(asio::ssl::context &context, std::uint16_t entry_port)
 {
-    const auto executor = co_await asio::this_coro::executor;
     std::array<std::shared_ptr<TLSChannel>, 2> sessions;
     for (auto &session : sessions)
-    {
-        tcp::socket socket(executor);
-        co_await socket.async_connect({asio::ip::address_v4::loopback(), entry_port}, asio::use_awaitable);
-        session = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::C, test_tls::cluster);
-        co_await session->start("127.0.0.1");
-    }
+        session = co_await open_control(context, entry_port);
     // Request IDs are local to each client: identical IDs must not mix sessions.
     sessions[0]->send(CtrlMessage{"service.lookup", njson{{"request_id", 17},
         {"service", "service-a"}, {"protocol", "tcp"}}});

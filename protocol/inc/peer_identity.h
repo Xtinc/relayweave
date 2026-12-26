@@ -4,7 +4,7 @@
 #include "message.h"
 #include <openssl/types.h>
 #include <chrono>
-#include <unordered_set>
+#include <set>
 
 enum class PeerRole { Consumer, Producer, Agent, Dashboard };
 
@@ -21,15 +21,11 @@ struct PeerIdentity
      * @return True for a Producer or a full Agent.
      */
     bool can_produce() const { return role == PeerRole::Producer || role == PeerRole::Agent; }
-    /**
-     * @brief Authorize a service on the control or business endpoint.
-     * @param service Exact registered service name.
-     * @param protocol Requested service transport.
-     * @param allowed Local allowlist for restricted Consumers.
-     * @return True for a full Agent or an allowed encrypted Consumer request.
-     */
-    bool can_consume(const std::string &service, RelayProtocol protocol,
-                     const std::unordered_set<std::string> &allowed) const;
+    /** @brief Check role and transport only. The publisher checks the service's device list. */
+    bool can_consume(RelayProtocol protocol) const
+    {
+        return role == PeerRole::Agent || (role == PeerRole::Consumer && is_encrypted(protocol));
+    }
 };
 
 /**
@@ -38,6 +34,12 @@ struct PeerIdentity
  * @return True for a valid ID of 1 to 64 bytes.
  */
 bool valid_device_id(std::string_view id);
+bool valid_fingerprint(std::string_view digest);
+
+// One server.identified frame holds the policy, Node metadata and control fields.
+inline constexpr std::size_t max_revocations = 960;
+inline constexpr std::size_t max_node_metadata = 2048;
+static_assert(max_revocations * 66 + max_node_metadata + 128 <= WireMessage::max_payload_length);
 /**
  * @brief Parse device attributes without performing chain verification.
  * @param cert Borrowed local or verified peer leaf certificate.
@@ -50,12 +52,6 @@ PeerIdentity certificate_identity(X509 *cert);
  * @return Verified identity or an exception for absent or invalid credentials.
  */
 PeerIdentity peer_identity(SSL *ssl);
-/**
- * @brief Parse the shared Node and Producer access policy.
- * @param root Root configuration object.
- * @return Unique service names, empty when omitted.
- */
-std::unordered_set<std::string> consumer_services(const njson &root);
 
 /** @brief Own the current deny lists on the executor managing the authenticated sessions. */
 class Revocations
@@ -66,11 +62,11 @@ class Revocations
      * @param path Required policy file in deployed configurations, empty for an in-memory setup.
      */
     explicit Revocations(const std::filesystem::path &path);
-    /**
-     * @brief Replace the policy only after validating the new snapshot and its revision.
-     * @param path Policy file to read on the owning executor.
-     */
-    void reload(const std::filesystem::path &path);
+    njson snapshot() const;
+    /** Validate and persist a complete snapshot before replacing the active policy. */
+    bool apply(const njson &policy, const std::filesystem::path &path);
+    /** Apply a version-checked edit and return the saved snapshot for broadcast and reply. */
+    njson update(const njson &request, const std::filesystem::path &path, const PeerIdentity &admin);
     /**
      * @brief Evaluate both device-wide and certificate-specific revocation.
      * @param peer Authenticated endpoint.
@@ -84,9 +80,10 @@ class Revocations
     std::uint64_t version() const { return version_; }
 
   private:
-    std::uint64_t version_ = 0;
-    std::unordered_set<std::string> ids_;
-    std::unordered_set<std::string> fingerprints_;
+    void parse(const njson &policy);
+    std::uint64_t version_ = 1;
+    std::set<std::string> ids_;
+    std::set<std::string> fingerprints_;
 };
 
 #endif

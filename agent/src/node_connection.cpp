@@ -51,20 +51,26 @@ asio::awaitable<void> NodeConnection::run(AgentControl &control)
                 co_await channel_->start(config_.host, config_.server_name);
                 stage = "identify server node";
                 channel_->send(CtrlMessage{CtrlCommand::ServerIdentify, njson::object()});
-                auto identified = co_await channel_->async_receive(config_.channel.handshake_timeout);
-                if (!running_)
                 {
-                    throw asio::system_error(asio::error::operation_aborted);
-                }
-                if (identified.type() != CtrlCommand::ServerIdentified)
-                {
-                    throw std::invalid_argument("Expected server.identified");
-                }
+                    auto identified = co_await channel_->async_receive(config_.channel.handshake_timeout);
+                    if (!running_)
+                    {
+                        throw asio::system_error(asio::error::operation_aborted);
+                    }
+                    if (identified.type() != CtrlCommand::ServerIdentified)
+                    {
+                        throw std::invalid_argument("Expected server.identified");
+                    }
 
-                const auto &reply = config::message_params(identified);
-                const auto identified_node = config::required_string(reply, "node_id", "server.identified");
-                address_ = NodeAddress::from_params(reply, "server.identified").address_for(config_.network_label);
-                node_id_ = identified_node;
+                    const auto &reply = config::message_params(identified);
+                    const auto identified_node = config::required_string(reply, "node_id", "server.identified");
+                    address_ = NodeAddress::from_params(reply, "server.identified").address_for(config_.network_label);
+                    stage = "sync revocations";
+                    co_await control.apply_revocations(reply.at("revocations"));
+                    if (!running_)
+                        throw asio::system_error(asio::error::operation_aborted);
+                    node_id_ = identified_node;
+                }
                 connected_ = true;
                 reconnect_delay = config_.reconnect_initial_delay;
                 control.connection_ready();
@@ -78,7 +84,11 @@ asio::awaitable<void> NodeConnection::run(AgentControl &control)
                     {
                         break;
                     }
-                    control.handle_control_message(std::move(message));
+                    const auto command = message.type();
+                    if (command == CtrlCommand::RevocationSnapshot)
+                        co_await control.apply_revocations(config::message_params(message).at("policy"));
+                    else
+                        control.handle_control_message(command, std::move(message));
                 }
             }
             catch (const asio::system_error &exception)

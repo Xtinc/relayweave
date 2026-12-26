@@ -25,6 +25,10 @@ void verify_server_config()
                 modern.cluster.control_port == 18447, "Cluster configuration was not parsed");
     require(modern.cluster.network_ports.address_for("default") == "198.51.100.10",
             "Default network address was not parsed");
+    const auto metadata = modern.cluster.metadata();
+    require(metadata.size() == 2 && metadata.at("node_id") == modern.cluster.node_id &&
+                metadata.at("network_ports") == modern.cluster.network_ports.to_params().at("network_ports"),
+            "Node metadata differs from the configured identity");
     require(modern.control.max_connections == 12, "Modern server max_connections was not parsed");
     require(modern.control.max_services == 20 && modern.control.max_services_per_session == 5,
             "Modern server service limits were not parsed");
@@ -81,6 +85,14 @@ void verify_server_config()
         }
         require(rejected, "Invalid server configuration was accepted: " + std::string(description));
     };
+    {
+        auto candidate = baseline;
+        candidate["control"]["dashboard_admin_id"] = "invalid id";
+        require_rejected(candidate, "invalid Dashboard ID", "dashboard_admin_id");
+        candidate["control"]["dashboard_admin_id"] = "monitor";
+        candidate["cluster"]["role"] = "slave";
+        require_rejected(candidate, "Slave enabled management", "dashboard_admin_id");
+    }
     {
         auto candidate = baseline;
         candidate["network_ports"].push_back({{"label", "vpc-a"}, {"address", "10.20.0.12"}});
@@ -224,6 +236,11 @@ void verify_server_config()
         // A multibyte identity is bounded by encoded bytes, not character count.
         candidate["cluster"]["node_id"] = std::string(cluster_max_node_id_length - 1, 'n') + "中";
         require_rejected(candidate, "oversized UTF-8 cluster node_id", "must not exceed 256 bytes");
+    }
+    {
+        auto candidate = baseline;
+        candidate["network_ports"].push_back({{"label", std::string(2048, 'x')}, {"address", "10.0.0.1"}});
+        require_rejected(candidate, "oversized identification metadata", "2 KiB");
     }
     {
         auto candidate = baseline;

@@ -32,7 +32,7 @@ AgentSession::AgentSession(Forwarder &owner, std::uint64_t request, ServiceKey s
       deadline(deadline),
       data(is_datagram(this->service.protocol) ? Data(std::in_place_type<DatagramData>, owner.executor())
                                                : Data(std::in_place_type<StreamData>, owner.executor())),
-      changed(owner.executor(), deadline)
+      changed(owner.executor(), deadline), expiry(owner.executor())
 {
 }
 
@@ -65,7 +65,7 @@ void AgentSession::fail(std::string cause)
 void AgentSession::close_io()
 {
     changed.cancel();
-    expiry.reset();
+    expiry.cancel();
     std::visit(
         [](auto &sockets) {
             sockets.resolver.cancel();
@@ -433,18 +433,22 @@ void AgentSession::authorize(PeerIdentity identity)
     throw_if_cancelled();
     if (owner.revocations_.denied(identity))
         throw std::runtime_error("peer revoked or expired device=" + identity.id);
-    if (producer() ? !identity.can_consume(service.service, service.protocol, owner.config_.consumer_services)
-                   : !identity.can_produce() || identity.id != expected_peer)
+    if (producer())
+    {
+        if (!target->allows(identity))
+            throw std::runtime_error("service denied for device " + identity.id);
+    }
+    else if (!identity.can_produce() || identity.id != expected_peer)
         throw std::runtime_error("unauthorized peer " + identity.id);
 
     peer = std::move(identity);
-    expiry.emplace(owner.executor(), peer->expires_at);
-    expiry->async_wait([weak = weak_from_this()](asio::error_code error) {
-        if (!error)
-        {
-            if (auto relay = weak.lock())
-                relay->cancel("peer certificate expired");
-        }
+    expiry.expires_at(peer->expires_at);
+    // A successful wait can already be queued when relay_finished() removes this session.
+    expiry.async_wait([weak = weak_from_this()](asio::error_code error) {
+        if (error)
+            return;
+        if (auto relay = weak.lock())
+            relay->cancel("peer certificate expired");
     });
 }
 
@@ -458,7 +462,7 @@ asio::awaitable<void> AgentSession::establish_dtls()
     if (producer())
     {
         co_await connect_udp_target();
-        co_await sockets.dtls->confirm(sockets.transfer);
+        co_await sockets.dtls->confirm(sockets.transfer, deadline);
     }
 }
 

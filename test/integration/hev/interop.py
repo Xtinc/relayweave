@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
 from pathlib import Path
-import signal
+import sys
 import socket
 import socketserver
 import ssl
@@ -17,6 +17,9 @@ import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "test/integration"))
+from control_fixture import update
+
 LOCAL = "127.0.0.1"
 NAME = "his.hospital.test"
 QUESTION = b"\x03his\x08hospital\x04test\x00"
@@ -123,8 +126,6 @@ def exercise(args, tmp, stack):
         stack.callback(stop, proc)
         return proc
 
-    revoked = tmp / "revoked.json"
-    revoked.write_text((ROOT / "test/data/revoked.json").read_text())
     listener = dict(address=LOCAL, port=11080, allow_udp=False,
                     allowed_targets=[dict(address=LOCAL, port=port) for port in (8080, 8443)])
     (tmp / "proxy.json").write_text(json.dumps(dict(proxy={}, socks5=listener)))
@@ -142,15 +143,21 @@ def exercise(args, tmp, stack):
         config["certificate"] = dict(certificate_chain=prefix + identity + ".pem",
                                      private_key=prefix + identity + ".key", ca_file=prefix + "ca.pem")
         if name != "consumer":
-            config["certificate"]["revoked_file"] = "revoked.json"
+            cache = name + "-revoked.json"
+            (tmp / cache).write_bytes((ROOT / "test/data/revoked.json").read_bytes())
+            config["certificate"]["revoked_file"] = cache
         if role == "node":
+            config["control"]["dashboard_admin_id"] = "test-dashboard"
+            control = (LOCAL, config["control"]["port"])
             config["network_ports"][0]["address"] = LOCAL
             config["certificate"].update(server_ca_file=prefix + "ca.pem", ca_file=prefix + "client_ca.pem")
         else:
             config["certificate"]["business_ca_file"] = prefix + "client_ca.pem"
             config["server"]["host"] = LOCAL
             config["services"] = [s for s in config["services"] if name == "producer" and s["name"] == "lly-sock5"]
-            if name == "consumer":
+            if name == "producer":
+                config["services"][0]["allowed_peer_ids"] = ["test-consumer"]
+            else:
                 config["forwards"] = [dict(service="lly-sock5", protocol="tls", peer_id="test-producer",
                                            listen_address=LOCAL, listen_port=1080)]
         (tmp / (name + ".json")).write_text(json.dumps(config))
@@ -215,9 +222,8 @@ mapdns:
     delta = active_opens() - before
     print(f"Non-mapdns UDP -> {delta} new TCP active opens (stock={args.stock})")
     assert (delta > 0) == args.stock and lookup(1) == ip and hev.poll() is None
-    revoked.write_text(json.dumps(dict(version=2, disabled_ids=["test-consumer"], revoked_fingerprints=[])))
-    producer.send_signal(signal.SIGHUP)
-    wait_until(lambda: "Revocations loaded version=2" in (tmp / "producer.log").read_text())
+    update(control, 1, "disable", "test-consumer")
+    wait_until(lambda: "Revocations applied version=2" in (tmp / "producer.log").read_text())
     assert not ready() and producer.poll() is None
     print("Revoked device rejected by Producer")
 

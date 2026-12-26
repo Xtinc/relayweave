@@ -138,7 +138,7 @@ void TLSChannel::send(CtrlMessage message)
         const auto command = message.command;
         try
         {
-            self->enqueue_message(WireMessage::pack(std::move(message)));
+            self->enqueue_message(std::make_shared<const BytesBuf>(WireMessage::pack(std::move(message))));
         }
         catch (const std::exception &exception)
         {
@@ -146,6 +146,15 @@ void TLSChannel::send(CtrlMessage message)
                               self->log_context_.c_str());
             self->request_close();
         }
+    });
+}
+
+void TLSChannel::send_packed(SharedControlFrame frame)
+{
+    // Keep the same post ordering as normal sends, including join/identify replies.
+    asio::post(executor(), [self = shared_from_this(), frame = std::move(frame)] {
+        if (self->state_ == State::Connected)
+            self->enqueue_message(frame);
     });
 }
 
@@ -253,12 +262,14 @@ asio::awaitable<void> TLSChannel::rloop(time_point &deadline)
         if (!complete)
             continue;
         auto message = std::move(*complete);
-        const auto command = message.type();
-        if (command == CtrlCommand::Ping)
+        // Only heartbeats belong to the transport. Let the dispatcher parse other commands.
+        static const auto ping = ctrl_command_name(CtrlCommand::Ping);
+        static const auto pong = ctrl_command_name(CtrlCommand::Pong);
+        if (message.command == ping)
         {
-            enqueue_message(WireMessage::pack(CtrlMessage{CtrlCommand::Pong}));
+            enqueue_message(std::make_shared<const BytesBuf>(WireMessage::pack(CtrlMessage{CtrlCommand::Pong})));
         }
-        else if (command == CtrlCommand::Pong)
+        else if (message.command == pong)
         {
             continue;
         }
@@ -274,7 +285,7 @@ asio::awaitable<void> TLSChannel::wloop()
     for (;;)
     {
         auto message = co_await write_channel_.async_receive(asio::use_awaitable);
-        co_await asio::async_write(stream_, asio::buffer(message), asio::use_awaitable);
+        co_await asio::async_write(stream_, asio::buffer(*message), asio::use_awaitable);
     }
 }
 
@@ -295,7 +306,7 @@ asio::awaitable<void> TLSChannel::keepalive(time_point &deadline)
         {
             if (state_ == State::Connected)
             {
-                enqueue_message(WireMessage::pack(CtrlMessage{CtrlCommand::Ping}));
+                enqueue_message(std::make_shared<const BytesBuf>(WireMessage::pack(CtrlMessage{CtrlCommand::Ping})));
             }
             next_ping = now + config_.heartbeat_interval;
         }
@@ -314,7 +325,7 @@ void TLSChannel::configure_tls(const std::string &verify_host, const std::option
     }
 }
 
-void TLSChannel::enqueue_message(BytesBuf message)
+void TLSChannel::enqueue_message(SharedControlFrame message)
 {
     if (!write_channel_.try_send(asio::error_code{}, std::move(message)))
     {

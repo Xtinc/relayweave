@@ -229,6 +229,11 @@ void AgentControl::registration_result(const njson &params, Clock::time_point no
     schedule_registration(now);
 }
 
+asio::awaitable<void> AgentControl::apply_revocations(const njson &policy)
+{
+    return asio::co_spawn(forwarder_.executor(), forwarder_.apply_revocations(policy), asio::use_awaitable);
+}
+
 void AgentControl::connection_ready()
 {
     for (const auto &service : config_.services)
@@ -282,10 +287,9 @@ void AgentControl::locate_service(const njson &params)
                });
 }
 
-void AgentControl::handle_control_message(CtrlMessage message)
+void AgentControl::handle_control_message(CtrlCommand command, CtrlMessage message)
 {
     const auto &params = config::message_params(message);
-    const auto command = message.type();
     switch (command)
     {
     case CtrlCommand::RelayError: {
@@ -314,8 +318,8 @@ void AgentControl::handle_control_message(CtrlMessage message)
         auto route = connection_.route();
         route.node = params.at("node_id").get<std::string>();
         asio::post(forwarder_.executor(),
-                   [&forwarder = forwarder_, route = std::move(route), message = std::move(message)]() mutable {
-                       forwarder.relay_message(std::move(route), std::move(message));
+                   [&forwarder = forwarder_, route = std::move(route), command, params = std::move(*message.params)] {
+                       forwarder.relay_message(route, command, params);
                    });
         return;
     }

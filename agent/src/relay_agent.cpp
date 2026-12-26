@@ -9,7 +9,7 @@ AgentConfig load_agent_config(const std::filesystem::path &path)
     using namespace config;
     const auto root = load_json(path);
     reject_unknown_fields(
-        root, {"log", "consumer_services", "server", "certificate", "services", "forwards", "relay",
+        root, {"log", "server", "certificate", "services", "forwards", "relay",
                "reconnect", "channel", "routing", "network_label"}, "root");
 
     const auto &server = required_object(root, "server", "root");
@@ -29,7 +29,6 @@ AgentConfig load_agent_config(const std::filesystem::path &path)
     result.port = required_port(server, "port", "server");
     result.connect_timeout = optional_duration(server, "connect_timeout_ms", result.connect_timeout, "server");
     const auto base = configuration_directory(path);
-    result.consumer_services = consumer_services(root);
     result.business_ca_file = required_file(certificate, "business_ca_file", base, "certificate");
     result.ca_file = required_file(certificate, "ca_file", base, "certificate");
     result.certificate_chain = required_file(certificate, "certificate_chain", base, "certificate");
@@ -66,7 +65,7 @@ AgentConfig load_agent_config(const std::filesystem::path &path)
         {
             const auto &service = services->at(index);
             const auto location = "services[" + std::to_string(index) + "]";
-            reject_unknown_fields(service, {"name", "target_host", "target_port", "protocol"}, location);
+            reject_unknown_fields(service, {"name", "target_host", "target_port", "protocol", "allowed_peer_ids"}, location);
             AgentServiceConfig parsed;
             parsed.name = required_string(service, "name", location);
             if (check_illegal_service_name(parsed.name))
@@ -76,6 +75,18 @@ AgentConfig load_agent_config(const std::filesystem::path &path)
             parsed.target_host = required_string(service, "target_host", location);
             parsed.target_port = required_port(service, "target_port", location);
             parsed.protocol = required_protocol(service, location);
+            if (const auto ids = service.find("allowed_peer_ids"); ids != service.end())
+            {
+                if (!is_encrypted(parsed.protocol) || !ids->is_array())
+                    throw std::invalid_argument(location + ".allowed_peer_ids requires TLS/DTLS and an array");
+                auto &allowed = parsed.allowed_peer_ids.emplace();
+                for (const auto &entry : *ids)
+                {
+                    const auto &id = entry.get_ref<const std::string &>();
+                    if (!valid_device_id(id) || !allowed.insert(id).second)
+                        throw std::invalid_argument(location + ".allowed_peer_ids contains an invalid or duplicate ID");
+                }
+            }
             if (!names.insert(parsed.name).second)
             {
                 throw std::runtime_error("Duplicate service name: " + parsed.name);
@@ -86,6 +97,11 @@ AgentConfig load_agent_config(const std::filesystem::path &path)
 
     if (!result.services.empty() || certificate.contains("revoked_file"))
         result.revoked_file = required_file(certificate, "revoked_file", base, "certificate");
+    else
+    {
+        result.revoked_file = std::filesystem::absolute(path);
+        result.revoked_file += ".revoked.json";
+    }
 
     const auto forwards = root.find("forwards");
     if (forwards != root.end())

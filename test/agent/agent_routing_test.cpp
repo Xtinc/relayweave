@@ -402,7 +402,7 @@ int main()
         write_settings();
         const auto consumer = load_agent_config(temporary);
         require(consumer.network_label == "default", "Missing Agent network label did not default");
-        require(consumer.revoked_file.empty(), "Unexpected default Consumer revocation path");
+        require(consumer.revoked_file == temporary.string() + ".revoked.json", "Missing Consumer cache path");
         settings["services"] = Json::array();
         settings["certificate"]["revoked_file"] = "";
         write_settings();
@@ -416,6 +416,39 @@ int main()
         settings["certificate"]["revoked_file"] = (data / "revoked.json").string();
         write_settings();
         require(load_agent_config(temporary).services.size() == max_registration_services, "Full batch rejected");
+        auto &service = settings["services"][0];
+        service["allowed_peer_ids"] = Json::array();
+        write_settings();
+        rejects([&] { load_agent_config(temporary); }, "Plain service accepted a peer allowlist");
+        service["protocol"] = "tls";
+        for (const auto &ids : {Json::array({"bad id"}), Json::array({"a", "a"}), Json("a")})
+        {
+            service["allowed_peer_ids"] = ids;
+            write_settings();
+            rejects([&] { load_agent_config(temporary); }, "Invalid peer allowlist accepted");
+        }
+        const PeerIdentity phone{PeerRole::Consumer, "phone"};
+        const PeerIdentity laptop{PeerRole::Agent, "laptop"};
+        for (const auto *protocol : {"tls", "dtls"})
+        {
+            service["protocol"] = protocol;
+            service.erase("allowed_peer_ids");
+            write_settings();
+            auto rule = load_agent_config(temporary).services.front();
+            require(!rule.allows(phone) && rule.allows(laptop), "Missing allowlist must admit only full Agents");
+            service["allowed_peer_ids"] = Json::array();
+            write_settings();
+            rule = load_agent_config(temporary).services.front();
+            require(!rule.allows(phone) && !rule.allows(laptop), "Empty allowlist must deny all devices");
+            service["allowed_peer_ids"] = Json::array({"phone", "laptop"});
+            write_settings();
+            rule = load_agent_config(temporary).services.front();
+            require(rule.allows(phone) && rule.allows(laptop), "Listed device rejected");
+            for (const auto role : {PeerRole::Agent, PeerRole::Consumer})
+                require(!rule.allows({role, "unknown"}), "Unlisted device admitted");
+            for (const auto role : {PeerRole::Producer, PeerRole::Dashboard})
+                require(!rule.allows({role, "phone"}), "Allowlist overrode role restriction");
+        }
         settings["services"].push_back(Json{{"name", "extra"}, {"protocol", "tcp"},
                                             {"target_host", "127.0.0.1"}, {"target_port", 80}});
         write_settings();

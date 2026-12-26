@@ -9,17 +9,20 @@
 static void validate_server_status(const njson &params, std::string_view location)
 {
     using namespace config;
-    reject_unknown_fields(params, {"request_id", "node_id", "uptime_ms", "agents", "services", "relays", "journal"}, location);
+    reject_unknown_fields(params, {"request_id", "node_id", "uptime_ms", "revocation_version", "agents", "services", "relays", "journal"}, location);
     if (params.contains("journal"))
         NodeJournal::validate_report(params.at("journal"));
     require_unsigned(params, "request_id", true);
     required_string(params, "node_id", location);
     require_unsigned(params, "uptime_ms");
+    require_unsigned(params, "revocation_version", true);
     for (const auto &agent : params.at("agents").get_ref<const njson::array_t &>())
     {
-        reject_unknown_fields(agent, {"id", "peer", "connected_at", "expires_at"}, location);
+        reject_unknown_fields(agent, {"id", "peer", "connected_at", "expires_at", "fingerprint"}, location);
         if (!valid_device_id(required_string(agent, "id", location)))
             throw std::invalid_argument("Invalid Agent ID");
+        if (!valid_fingerprint(required_string(agent, "fingerprint", location)))
+            throw std::invalid_argument("Invalid Agent fingerprint");
         required_string(agent, "peer", location);
         require_unsigned(agent, "connected_at", true);
         require_unsigned(agent, "expires_at", true);
@@ -130,9 +133,9 @@ static void validate_server_status(const njson &params, std::string_view locatio
 
 NodeControl::NodeControl(RegistryMgr &registry, ClusterMgr &cluster, Topology &topology,
                          const NodeMetrics &metrics, const NodeSessionList &relays, const ClusterConfig &config,
-                         NodeJournal &journal)
+                         NodeJournal &journal, const Revocations &revocations)
     : registry_(registry), cluster_(cluster), topology_(topology), metrics_(metrics), relay_sessions_(relays),
-      config_(config), journal_(journal)
+      config_(config), journal_(journal), revocations_(revocations)
 {
 }
 
@@ -144,12 +147,6 @@ bool NodeControl::handle_client(SessionId id, const ControlSessionPtr &session, 
     case CtrlCommand::ServiceRegister:
         register_services(id, session, params);
         break;
-    case CtrlCommand::ServerIdentify: {
-        auto reply = config_.network_ports.to_params();
-        reply["node_id"] = config_.node_id;
-        session->send(CtrlMessage{CtrlCommand::ServerIdentified, std::move(reply)});
-        break;
-    }
     case CtrlCommand::ServiceLookup:
         locate_service(id, session, params);
         break;
@@ -414,11 +411,10 @@ std::optional<CtrlMessage> NodeControl::service_location(const njson &params)
     {
         return std::nullopt;
     }
-    auto reply = config_.network_ports.to_params();
+    auto reply = config_.metadata();
     reply["request_id"] = request_id;
     reply["service"] = service;
     reply["protocol"] = relay_protocol_name(protocol);
-    reply["node_id"] = config_.node_id;
     return CtrlMessage{CtrlCommand::ServiceLocated, std::move(reply)};
 }
 
@@ -427,6 +423,7 @@ CtrlMessage NodeControl::server_status_message(std::uint64_t request_id, const n
     njson params{{"request_id", request_id}, {"node_id", config_.node_id}, {"uptime_ms", metrics_.uptime().count()}};
     if (const auto it = query.find("journal_after"); it != query.end())
         params["journal"] = journal_.report(*it, config_.node_id);
+    params["revocation_version"] = revocations_.version();
     params["agents"] = registry_.agent_report();
     params["services"] = registry_.traffic_report();
     params["relays"] = njson::array();

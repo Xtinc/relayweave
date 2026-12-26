@@ -218,9 +218,32 @@
       </div>
       <div class="table-wrap agent-list"><table class="svc">
         <thead><tr><th>Device ID</th><th>Node</th><th>Peer</th><th>Connected</th>
-          <th>Certificate expires</th><th>Remaining</th></tr></thead>
+          <th>Certificate expires</th><th>Remaining</th><th id="agent-access" hidden>Access</th></tr></thead>
         <tbody id="agent-body"></tbody>
       </table></div>
+    </section>
+
+    <section class="card table-card" data-views="overview services" id="revocations">
+      <div class="card-head">
+        <h2>Certificate revocations</h2>
+        <button type="button" id="policy-refresh" hidden>Manage</button>
+      </div>
+      <div id="policy-status" role="status">Waiting for the control connection.</div>
+      <div id="policy-panel" hidden>
+        <p id="policy-sync" class="hint"></p>
+        <form id="policy-form">
+          <select id="policy-action" aria-label="Action">
+            <option value="disable">Disable device</option>
+            <option value="revoke">Revoke certificate</option>
+          </select>
+          <input id="policy-value" maxlength="64" required placeholder="Device ID" aria-label="Device ID or SHA-256 fingerprint">
+          <button type="submit">Apply</button>
+        </form>
+        <div class="table-wrap agent-list"><table class="svc">
+          <thead><tr><th>Restriction</th><th>Device ID or SHA-256 fingerprint</th><th>Action</th></tr></thead>
+          <tbody id="policy-body"></tbody>
+        </table></div>
+      </div>
     </section>
 
     <section class="card alerts" data-views="events" hidden>

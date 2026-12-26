@@ -1,6 +1,6 @@
 # RelayWeave 打包与安装
 
-端到端 TLS/DTLS 编译需要 OpenSSL **3.2 或更高版本**，默认静态链接，可通过 `OPENSSL_USE_STATIC_LIBS=OFF` 改用动态库。所有组件同步升级。每个设备独立签发 X.509 证书，Agent 的加密转发须指定 `peer_id`。Node 和发布服务的 Agent 启动前须部署当前吊销清单。纯 Consumer 仅在配置 `certificate.revoked_file` 时需要部署。Proxy 删除 `auth_file` 配置。
+端到端 TLS/DTLS 编译需要 OpenSSL **3.2 或更高版本**，默认静态链接，可通过 `OPENSSL_USE_STATIC_LIBS=OFF` 改用动态库。所有组件同步升级。每个设备独立签发 X.509 证书，Agent 的加密转发须指定 `peer_id`。Node 和发布服务的 Agent 启动前须部署当前吊销清单。纯 Consumer 省略 `certificate.revoked_file` 时首次同步自动创建缓存。清单所在目录须可写。Proxy 删除 `auth_file` 配置。
 
 
 本文集中说明 RelayWeave 的 CMake/CPack Debian 与 [Windows ZIP](#windows-便携包) 打包、版本和架构命名、文件布局、systemd 服务生命周期、安装、升级、卸载和排错。系统原理见 [RelayWeave 设计](RelayWeave设计.md)，证书生成和信任关系见 [证书制作与部署](证书制作与部署.md)。
@@ -132,8 +132,8 @@ Linux 上 GCC 的 `libstdc++` 和 `libgcc` 也被静态链接，glibc 等其他�
 
 | 文件示例 | 单层组件目录内的文件（动态模式另含两个 OpenSSL DLL） |
 |---|---|
-| `relayweave-node_1.1.0_windows_amd64.zip` | `relayweave-node.exe`、`node.json`、空 `certs/` |
-| `relayweave-agent_1.1.0_windows_amd64.zip` | `relayweave-agent.exe`、`agent.json`、`start-agent.ps1`、空 `certs/` |
+| `relayweave-node_1.1.0_windows_amd64.zip` | `relayweave-node.exe`、`node.json`、`revoked.json`、空 `certs/` |
+| `relayweave-agent_1.1.0_windows_amd64.zip` | `relayweave-agent.exe`、`agent.json`、`agent-revoked.json`、`start-agent.ps1`、空 `certs/` |
 | `relayweave-proxy_1.1.0_windows_amd64.zip` | `relayweave-proxy.exe`、`proxy.json` |
 
 Dashboard 保留 Python 源码和 Linux Deb 部署方式。Windows 软件 ZIP 不含证书、私钥或服务注册脚本。下面以 Agent 首次安装为例，先将软件包和签发端的 `deploy/agent-exit-a.zip` 传到本机，仅允许受信任的账户访问含私钥的压缩包和解压目录。
@@ -145,11 +145,11 @@ notepad .\relayweave-agent\agent.json
 .\relayweave-agent\relayweave-agent.exe .\relayweave-agent\agent.json
 ```
 
-启动前将随包的 `revoked.json` 更新为集群当前版本，设置真实的 `server.host`，检查 `services` 和 `forwards`，移除不需要的示例服务。通常直接运行 EXE 即可。可选的 `start-agent.ps1` 会在运行期间修改当前用户的系统代理，要求已配置对应的本地代理转发。
+启动前将随包的 `agent-revoked.json` 更新为集群当前版本，设置真实的 `server.host`，检查 `services` 和 `forwards`，移除不需要的示例服务。通常直接运行 EXE 即可。可选的 `start-agent.ps1` 会在运行期间修改当前用户的系统代理，要求已配置对应的本地代理转发。
 
 Node 使用自己的 `node-<ID>.zip`，解压到 `relayweave-node\certs`，设置 `node.json` 中的节点 ID、角色、引导地址和宣告地址。Proxy 无需证书。两者均在组件目录内执行 `.\relayweave-<角色>.exe .\<角色>.json`。示例配置中证书路径以 JSON 所在目录为基准，原有绝对路径仍有效。
 
-**升级程序** 时先停止进程，将新软件 ZIP 解压到另一目录。备份旧配置，替换 EXE 和需要更新的启动脚本，动态版本同时替换随包提供的两个 DLL。对照新版 JSON 合并配置变化，保留现有 `certs/` 和 `revoked.json`。**更新证书** 时停止进程，备份原证书，在独立目录检查新证书包，只替换对应的证书和私钥，再启动进程。失败时恢复备份。
+**升级程序** 时先停止进程，将新软件 ZIP 解压到另一目录。备份旧配置，替换 EXE 和需要更新的启动脚本，动态版本同时替换随包提供的两个 DLL。对照新版 JSON 合并配置变化，保留现有 `certs/` 和清单文件，确保 `certificate.revoked_file` 与实际文件名一致。**更新证书** 时停止进程，备份原证书，在独立目录检查新证书包，只替换对应的证书和私钥，再启动进程。失败时恢复备份。
 
 ## 3. 生成 Deb 包
 
@@ -223,6 +223,8 @@ Git 对 `packaging/` 文件统一要求 LF 换行；CMake 还会把 `conffiles`�
 
 Node 的 UDP 建立超时使用 `udp.setup_timeout_ms`，默认 10000 毫秒；旧 `udp.service_wait_timeout_ms` 已删除，升级已有配置时需要移除旧字段。服务离线仅在 Agent 本地等待，不分配 Node 资源。
 
+在 Master 上部署管理看板时，给 Master 证书的 IP SAN 加入 `127.0.0.1`，用 `--verify-host 127.0.0.1` 核验。按[看板说明](../dashboard/README.md#2-服务端-agent-发布看板)只发布专用 TLS 服务，显式配置 `allowed_peer_ids`。看板主机不部署通用 Proxy。
+
 配置文件分别由 `agent/agent.example.json`、`node/node.example.json` 和 `proxy/proxy.example.json` 安装而来，并通过 Debian `conffiles` 机制管理。升级时 dpkg 保留管理员修改；如果新包也修改了模板，dpkg 按标准 conffile 规则决定是否询问替换。
 
 Node 和 Agent 包只创建证书目录，不包含证书或私钥；Proxy 不需要证书目录。不同主机需要部署的具体文件见 [证书制作与部署](证书制作与部署.md)。手工复制或由部署工具安装的证书不属于包文件，卸载或 purge 脚本不会主动删除它们。
@@ -247,7 +249,7 @@ sudo apt install ./build-package/packages/relayweave-proxy_1.1.0-1_arm64.deb
 
 随后编辑当前角色的 `/etc/relayweave/node.json`、`/etc/relayweave/agent.json` 或 `/etc/relayweave/dashboard.json`，将签发端生成的本机证书压缩包传到目标机器。安装 Deb 并编辑配置后，部署证书和对应的吊销清单，再手动启用并启动服务。仅需本次运行时可以用 `systemctl start` 代替 `enable --now`。
 
-示例 JSON 中的证书路径相对于配置文件所在目录。Node 和 Agent 使用 `certs/`，Dashboard 使用 `dashboard-certs/`。使用签发机 `deploy/` 下各自的设备 ZIP。按照[证书部署说明](证书制作与部署.md)将当前 `revoked.json` 安装到 Node 和 Agent 的 `/etc/relayweave/`。全新集群可从 `/usr/share/relayweave-node/revoked.example.json` 或 `/usr/share/relayweave-agent/revoked.example.json` 初始化。升级保留线上清单，禁止用空模板覆盖。
+示例 JSON 中的证书路径相对于配置文件所在目录。Node 和 Agent 使用 `certs/`，Dashboard 使用 `dashboard-certs/`。使用签发机 `deploy/` 下各自的设备 ZIP。按照[证书部署说明](证书制作与部署.md)将当前清单分别安装到 `/etc/relayweave/revoked.json`（Node）和 `/etc/relayweave/agent-revoked.json`（Agent）。同机升级时请分开文件并调整 Agent 的 `certificate.revoked_file`。全新集群可从 `/usr/share/relayweave-node/revoked.example.json` 或 `/usr/share/relayweave-agent/revoked.example.json` 初始化。升级保留线上清单，禁止用空模板覆盖。
 
 所有 Deb 随附的部署工具均通过命令参数指定操作，不读取交互输入或请求确认。缺少操作参数时显示用法并退出；`--help` 查看参数，`--dry-run` 与具体操作一起使用。首次安装和更新证书使用同一命令：
 
@@ -427,7 +429,7 @@ sudo apt purge relayweave-agent relayweave-node relayweave-proxy
 
 `remove` 和 `purge` 都会停止并 disable 对应服务。手工放入 `/etc/relayweave/certs/` 的证书和私钥不会被维护脚本删除；确认不再需要后应由管理员单独归档或安全删除。
 
-Dashboard 单独卸载，更新后的同一部署脚本也能移除旧版安装的证书：
+单独卸载 Dashboard 时，先停止服务并移除运行证书。
 
 ```console
 sudo systemctl disable --now relayweave-dashboard
@@ -435,7 +437,7 @@ sudo relayweave-provision-dashboard --remove-certs
 sudo apt purge relayweave-dashboard
 ```
 
-`--remove-certs` 先备份再移除三个运行时文件。`purge` 删除程序和包管理的 `/etc/relayweave/dashboard.json`，保留历史库、证书备份和自定义 systemd override。只有旧脚本时的手工清理、历史库及 Agent 发布配置清理见 [移除旧版 Dashboard](../dashboard/README.md#移除旧版安装的证书和程序)。
+`--remove-certs` 先备份再移除三个运行时文件。`purge` 删除程序和包管理的 `/etc/relayweave/dashboard.json`，保留历史库、证书备份和自定义 systemd override。详见[移除 Dashboard 证书和程序](../dashboard/README.md#移除-dashboard-证书和程序)。
 
 ## 9. 常见问题
 

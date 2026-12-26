@@ -535,7 +535,10 @@ sys.exit(subprocess.run([tools[name], *args]).returncode)
 
     def test_verify_host_opts_in_to_certificate_validation(self):
         self.assert_success(self.install('node', None, '--dry-run',
-                                         '--verify-host', 'node.example.test'))
+                                         '--verify-host', 'node.example.test', '--verify-host', '127.0.0.1'))
+        result = self.install('node', self.deploy / 'node-slave-1.zip', '--dry-run',
+                              '--verify-host', '192.0.2.3', '--verify-host', '127.0.0.1')
+        self.assertNotEqual(result.returncode, 0)
         result = self.install('node', None, '--dry-run', '--verify-host', 'wrong.example.test')
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(self.target.exists())

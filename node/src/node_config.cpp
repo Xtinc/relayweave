@@ -78,6 +78,8 @@ ClusterConfig parse_cluster_config(const njson &root)
     result.tcp_port = required_port(cluster, "tcp_port", "cluster");
     result.udp_port = required_port(cluster, "udp_port", "cluster");
     result.network_ports = NodeAddress::from_params(root, "root");
+    if (njson::to_cbor(result.metadata()).size() > max_node_metadata)
+        throw std::invalid_argument("node_id and network_ports exceed the 2 KiB identification budget");
 
     const auto control = required_port(required_object(root, "control", "root"), "port", "control");
     const auto tcp = required_port(required_object(root, "tcp", "root"), "port", "tcp");
@@ -96,12 +98,12 @@ NodeConfig load_node_config(const std::filesystem::path &path)
     using namespace config;
     const auto root = load_json(path);
 
-    reject_unknown_fields(root, {"log", "consumer_services", "bandwidth_mbps", "control", "cluster", "tcp",
+    reject_unknown_fields(root, {"log", "bandwidth_mbps", "control", "cluster", "tcp",
                                  "udp", "certificate", "channel", "network_ports"}, "root");
     const auto &control = required_object(root, "control", "root");
     reject_unknown_fields(
         control,
-        {"address", "port", "max_connections", "max_services", "max_services_per_session"},
+        {"address", "port", "max_connections", "max_services", "max_services_per_session", "dashboard_admin_id"},
         "control");
     const auto &udp = required_object(root, "udp", "root");
     reject_unknown_fields(udp,
@@ -116,6 +118,12 @@ NodeConfig load_node_config(const std::filesystem::path &path)
     result.bandwidth_mbps = require_unsigned(root, "bandwidth_mbps", true);
     result.cluster = parse_cluster_config(root);
 
+    if (control.contains("dashboard_admin_id"))
+    {
+        result.control.dashboard_admin_id = required_string(control, "dashboard_admin_id", "control");
+        if (result.cluster.role != ClusterConfig::Role::Master || !valid_device_id(result.control.dashboard_admin_id))
+            throw std::invalid_argument("dashboard_admin_id requires a valid device ID on the Master");
+    }
     result.control.address = required_string(control, "address", "control");
     result.control.port = required_port(control, "port", "control");
     result.control.max_connections = static_cast<std::size_t>(optional_unsigned(
@@ -149,7 +157,6 @@ NodeConfig load_node_config(const std::filesystem::path &path)
     }
 
     const auto base = configuration_directory(path);
-    result.consumer_services = consumer_services(root);
     result.revoked_file = required_file(certificate, "revoked_file", base, "certificate");
     result.ca_file = required_file(certificate, "ca_file", base, "certificate");
     result.server_ca_file = required_file(certificate, "server_ca_file", base, "certificate");

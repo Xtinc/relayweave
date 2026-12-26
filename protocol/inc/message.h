@@ -155,6 +155,12 @@ enum class CtrlCommand : std::uint32_t
     ServiceLocated,
     ServiceList,
     ServiceListed,
+
+    Revocation = 0x08000000u,
+    RevocationQuery,
+    RevocationUpdate,
+    RevocationSnapshot,
+    RevocationResult,
 };
 
 constexpr CtrlCommand ctrl_command_group(CtrlCommand command) noexcept

@@ -46,7 +46,7 @@ class Forwarder
      */
     void start();
     /** @brief Apply a new policy and close denied sessions on transfer_io. */
-    void reload_revocations();
+    asio::awaitable<void> apply_revocations(const njson &policy);
     /**
      * @brief Publish service availability; a changed location cancels its old UDP associations.
      * @param service Service name and transport.
@@ -70,10 +70,10 @@ class Forwarder
     /**
      * @brief Match a business message or create its producer session on transfer_io.
      * @param route Primary control source and logical business Node.
-     * @param message Owned message, routed by source Node and either Consumer request ID or endpoint UUID.
-     * @pre AgentControl has validated that message parameters are an object before posting to transfer_io.
+     * @param command Decoded relay command.
+     * @param params Message parameters validated as an object before posting to transfer_io.
      */
-    void relay_message(ServerRoute route, CtrlMessage message);
+    void relay_message(const ServerRoute &route, CtrlCommand command, const njson &params);
     /** @brief Stop admission and cancel all listeners, idle expiry and sessions once on transfer_io. */
     void stop();
 

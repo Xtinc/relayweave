@@ -107,7 +107,7 @@ while true; do
     node_id=$REPLY
     [[ "$node_id" != all && "$node_id" =~ $id_pattern ]] || { echo "Invalid Node ID." >&2; continue; }
     [[ ! -v 'nodes[${node_id,,}]' ]] || { echo "Duplicate Node ID." >&2; continue; }
-    ask "IP addresses/DNS names for $node_id (comma-separated)"
+    ask "IP addresses/DNS names for $node_id (comma-separated, include 127.0.0.1 for local Dashboard access)"
     if ! sans=$(node_sans "$REPLY"); then
         echo "Invalid or duplicate addresses; add this Node again." >&2
         continue

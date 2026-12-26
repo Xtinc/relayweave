@@ -13,12 +13,13 @@ main thread. Auto-reconnects with exponential backoff, mirroring RelayAgent.
 from __future__ import annotations
 
 import logging
-import re
+import selectors
 import socket
 import ssl
 import threading
 import time
 import uuid
+from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
 
 from history_store import HistoryStore
@@ -26,10 +27,12 @@ from flow_map import RELAY_PROTOCOLS, FlowCollection, validate_relays
 from proxy_protocol import (
     CtrlMessage,
     HEADER_LENGTH,
-    MAX_PAYLOAD_LENGTH,
     QUEUE_DELAY_UNSET,
     MessageReceiver,
+    frame_length,
     pack_frame,
+    valid_device_id,
+    valid_fingerprint,
 )
 
 
@@ -145,6 +148,7 @@ class NodeSnapshot:
     node_id: str
     uptime_ms: int | None = None
     agents: tuple[dict, ...] = ()
+    revocation_version: int | None = None
     service_traffic: dict[str, ServiceTraffic] = field(default_factory=dict)
     service_traffic_updated: float = 0.0
     last_round: int = 0
@@ -161,6 +165,7 @@ class Snapshot:
     """Latest cluster view observed through one control connection."""
 
     entry_node_id: str = ""
+    dashboard_admin: bool = False
     connected: bool = False
     connecting: bool = False
     last_error: str = ""
@@ -195,7 +200,7 @@ class ProxyControlClient:
         self.key_file = key_file
         # An empty server_name falls back to the connection host. For an IP
         # address, Python verifies the IP SAN without sending a DNS SNI name.
-        self.server_name = host if server_name is None else server_name
+        self.server_name = server_name or host
         self.poll_interval = poll_interval
         self.connect_timeout = connect_timeout
         self.handshake_timeout = handshake_timeout
@@ -206,18 +211,16 @@ class ProxyControlClient:
         self._history_store = history_store
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self._socket: ssl.SSLSocket | None = None
+        self._wakeup: socket.socket | None = None
+        self._outgoing: dict[int, tuple[float, bytes]] = {}
         self._next_request_id = 1
+        self._revocation_requests: dict[int, Future] = {}
         self._round_number = 0
         self._rounds: dict[int, tuple[int, float]] = {}
         self._discarded_topology: set[int] = set()
         self._flows = FlowCollection()
         self._receiver = MessageReceiver()
         self._member_ids: set[str] | None = None
-        # Serializes writes: the reader thread answers pings while the poller
-        # thread issues cluster queries; both share one SSL socket.
-        self._send_lock = threading.Lock()
-
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
@@ -228,9 +231,24 @@ class ProxyControlClient:
 
     def stop(self) -> None:
         self._stop.set()
-        self._close_socket()
+        with self._lock:
+            self._wake()
         if self._thread:
             self._thread.join()
+
+    def _node_connected(self, report: NodeSnapshot | None) -> bool:
+        return self._snapshot.connected and report is not None and self._round_number - report.last_round < 3
+
+    def health(self) -> dict:
+        """Use only current membership and report ages, without loading chart history."""
+        with self._lock:
+            members = self._member_ids if self._member_ids is not None else self._nodes
+            connected = sum(self._node_connected(self._nodes.get(key)) for key in members)
+            return {
+                "ok": self._snapshot.entry_node_id in members and connected == len(members),
+                "connected_nodes": connected,
+                "total_nodes": len(members),
+            }
 
     def snapshot(
         self, queue_since: float | None, traffic_since: float | None, *,
@@ -252,11 +270,7 @@ class ProxyControlClient:
                     if report is None
                     else replace(report, service_traffic=dict(report.service_traffic))
                 )
-                node.connected = (
-                    report is not None
-                    and self._snapshot.connected
-                    and self._round_number - report.last_round < 3
-                )
+                node.connected = self._node_connected(report)
                 node.last_error = (
                     ""
                     if node.connected
@@ -264,18 +278,7 @@ class ProxyControlClient:
                     or ("no service report" if report is None else "no report for three collection rounds")
                 )
                 nodes[node_id] = node
-            snap = Snapshot(
-                entry_node_id=self._snapshot.entry_node_id,
-                connected=self._snapshot.connected,
-                connecting=self._snapshot.connecting,
-                last_error=self._snapshot.last_error,
-                peer=self._snapshot.peer,
-                nodes=nodes,
-                topology=topology,
-                journal=self._snapshot.journal,
-                journal_version=self._snapshot.journal_version,
-                flow_map=self._flows.snapshot(self._snapshot.connected),
-            )
+            snap = replace(self._snapshot, nodes=nodes, flow_map=self._flows.snapshot(self._snapshot.connected))
         for node in snap.nodes.values():
             node.queue_history = [
                 QueueSample(*row)
@@ -297,20 +300,18 @@ class ProxyControlClient:
             }
         return snap
 
-
     def _allocate_request_id(self) -> int:
+        # Called under _lock by the poller and HTTP handlers.
         rid = self._next_request_id
         self._next_request_id += 1
-        if self._next_request_id == 0:
-            self._next_request_id = 1
-        return rid if rid != 0 else self._allocate_request_id()
+        return rid
 
     def _set(self, **kwargs) -> None:
         with self._lock:
             for key, value in kwargs.items():
                 setattr(self._snapshot, key, value)
 
-    def _mark_session_connected(self, node_id: str) -> None:
+    def _mark_session_connected(self, node_id: str, admin: bool = False) -> None:
         with self._lock:
             # A new control session must not make reports from the old session
             # look current. Keep discovered nodes, but require a fresh report
@@ -318,11 +319,11 @@ class ProxyControlClient:
             self._round_number += 3
             self._rounds.clear()
             self._discarded_topology.clear()
-            self._receiver = MessageReceiver()
             self._member_ids = None
             self._flows = FlowCollection()
             self._snapshot.topology = None
             self._snapshot.entry_node_id = node_id
+            self._snapshot.dashboard_admin = admin
             self._snapshot.connected = True
             self._snapshot.connecting = False
             self._snapshot.last_error = ""
@@ -344,31 +345,21 @@ class ProxyControlClient:
 
     def _connect(self) -> ssl.SSLSocket:
         ctx = self._build_ssl_context()
-        raw = socket.create_connection((self.host, self.port), timeout=self.connect_timeout)
-        raw.settimeout(self.handshake_timeout)
-        sock = None
-        try:
-            sock = ctx.wrap_socket(raw, server_hostname=self.server_name or self.host)
-        except Exception:
-            (sock or raw).close()
-            raise
-        return sock
+        with socket.create_connection((self.host, self.port), timeout=self.connect_timeout) as raw:
+            raw.settimeout(self.handshake_timeout)
+            return ctx.wrap_socket(raw, server_hostname=self.server_name)
 
-    def _identify_server(self, sock: ssl.SSLSocket) -> str:
-        """Perform the current control-channel identity handshake.
-
-        RelayAgent does this before treating a connection as usable. The reply
-        intentionally has no request_id, so it must be consumed before the
-        normal reader/pending-request machinery starts.
-        """
+    def _identify_server(self, sock: ssl.SSLSocket) -> tuple[str, bool]:
+        """Finish identification before accepting requests on this connection."""
+        self._receiver = MessageReceiver()
         deadline = time.monotonic() + self.handshake_timeout
         self._send(sock, CtrlMessage("server.identify", {}))
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("server.identify timed out")
-            sock.settimeout(remaining)
-            message = self._read_message(sock)
+            header = self._recv_exact(sock, HEADER_LENGTH, deadline)
+            length = frame_length(header)
+            message = self._receiver.receive(self._recv_exact(sock, length, deadline))
+            if message is None:
+                continue
             if message.command == "ping":
                 self._send(sock, CtrlMessage("pong"))
                 continue
@@ -377,146 +368,190 @@ class ProxyControlClient:
             node_id = message.params.get("node_id")
             if not isinstance(node_id, str) or not node_id:
                 raise ValueError("server.identified did not contain a valid node_id")
-            sock.settimeout(None)
-            return node_id
+            return node_id, message.params.get("dashboard_admin") is True
 
-    def _read_message(self, sock: ssl.SSLSocket) -> CtrlMessage:
-        while True:
-            header = self._recv_exact(sock, HEADER_LENGTH)
-            length = int.from_bytes(header, "big")
-            if not (1 <= length <= MAX_PAYLOAD_LENGTH):
-                raise ValueError(f"Invalid payload length in frame: {length}")
-            message = self._receiver.receive(self._recv_exact(sock, length))
-            if message is not None:
-                return message
+    def _wake(self) -> None:
+        # Called under _lock. A full buffer already guarantees a wakeup.
+        if self._wakeup is not None:
+            try:
+                self._wakeup.send(b"x")
+            except BlockingIOError:
+                pass
+
+    def revocations(self, edit: dict | None = None) -> dict:
+        """Queue on the current session only. The HTTP thread never touches TLS."""
+        deadline = time.monotonic() + self.handshake_timeout
+        command = "revocation.query" if edit is None else "revocation.update"
+        reply = Future()
+        with self._lock:
+            if not self._snapshot.connected or self._stop.is_set():
+                raise EOFError("Dashboard is disconnected")
+            if not self._snapshot.dashboard_admin:
+                raise PermissionError("Read-only Dashboard")
+            request_id = self._allocate_request_id()
+            frame = pack_frame(CtrlMessage(command, {**(edit or {}), "request_id": request_id}))
+            self._outgoing[request_id] = (deadline, frame)
+            self._revocation_requests[request_id] = reply
+            self._wake()
+        try:
+            result = reply.result(timeout=max(0, deadline - time.monotonic()))
+            self._validate_result(result)
+            return result
+        finally:
+            with self._lock:
+                self._outgoing.pop(request_id, None)
+                self._revocation_requests.pop(request_id, None)
+
+    def _validate_result(self, result: dict) -> None:
+        error = result.get("error")
+        if "error" in result and (not isinstance(error, str) or not error):
+            raise ValueError("Invalid revocation error")
+        if "policy" not in result and error:
+            raise PermissionError(error)
+        policy = result.get("policy")
+        if not isinstance(policy, dict) or not self._unsigned(policy, "version", 2**64 - 1):
+            raise ValueError("Invalid revocation policy version")
+        for key, valid in (("disabled_ids", valid_device_id), ("revoked_fingerprints", valid_fingerprint)):
+            entries = policy.get(key)
+            if not isinstance(entries, list) or not all(map(valid, entries)) or len(set(entries)) != len(entries):
+                raise ValueError(f"Invalid {key}")
+        if len(policy["disabled_ids"]) + len(policy["revoked_fingerprints"]) > 960:
+            raise ValueError("Oversized revocation policy")
 
     @staticmethod
-    def _recv_exact(sock: ssl.SSLSocket, length: int) -> bytes:
+    def _recv_exact(sock: ssl.SSLSocket, length: int, deadline: float) -> bytes:
         result = bytearray()
         while len(result) < length:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("server.identify timed out")
+            sock.settimeout(remaining)
             chunk = sock.recv(length - len(result))
             if not chunk:
                 raise EOFError("server closed the control channel")
             result.extend(chunk)
         return bytes(result)
 
-    def _close_socket(self) -> None:
+    def _disconnect(self, reason: str) -> None:
         with self._lock:
-            sock = self._socket
-        if sock is not None:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            sock.close()
+            self._snapshot.connected = self._snapshot.connecting = self._snapshot.dashboard_admin = False
+            self._snapshot.last_error = reason
+            self._outgoing.clear()
+            for reply in self._revocation_requests.values():
+                reply.set_exception(EOFError(reason or "Dashboard disconnected"))
+            self._revocation_requests.clear()
+            if self._wakeup is not None:
+                self._wakeup.close()
+                self._wakeup = None
 
     def _run(self) -> None:
         backoff = 0.5
-        max_backoff = 10.0
         while not self._stop.is_set():
-            sock = None
+            sock = wake = None
+            reason = ""
             try:
                 self._set(connecting=True, last_error="")
                 sock = self._connect()
+                if self._stop.is_set():
+                    break
+                node_id, admin = self._identify_server(sock)
+                if self._stop.is_set():
+                    break
+                wake, notify = socket.socketpair()
                 with self._lock:
-                    self._socket = sock
-                if self._stop.is_set():
-                    break
-                node_id = self._identify_server(sock)
-                if self._stop.is_set():
-                    break
-                self._mark_session_connected(node_id)
+                    self._wakeup = notify
+                    notify.setblocking(False)
+                self._mark_session_connected(node_id, admin)
                 backoff = 0.5
-                self._session_loop(sock)
+                self._session_loop(sock, wake)
             except Exception as exc:  # noqa: BLE001
-                if self._stop.is_set():
-                    break
-                self._set(connected=False, connecting=False, last_error=str(exc))
+                if not self._stop.is_set():
+                    reason = str(exc)
+                    logging.getLogger(__name__).warning("Control connection failed: %s", exc,
+                        exc_info=not isinstance(exc, (OSError, EOFError)))
             finally:
+                self._disconnect(reason)
+                if wake is not None:
+                    wake.close()
                 if sock is not None:
-                    self._close_socket()
-                    with self._lock:
-                        if self._socket is sock:
-                            self._socket = None
-            if self._stop.is_set():
-                break
-            self._set(connected=False, connecting=False)
+                    sock.close()
             if self._stop.wait(backoff):
                 break
-            backoff = min(backoff * 2, max_backoff)
+            backoff = min(backoff * 2, 10.0)
 
-    def _session_loop(self, sock: ssl.SSLSocket) -> None:
-        """Run a reader thread + periodic poller over one established session.
-
-        The reader thread drains frames continuously (so server pings are
-        answered immediately and status reports are accepted); the poller
-        sends one non-blocking server.cluster request on each cadence.
-        """
-        session_dead = threading.Event()
-        sock.settimeout(None)  # blocking recv; reader thread owns it
-        reader = threading.Thread(
-            target=self._reader_loop, args=(sock, session_dead), name="proxy-reader", daemon=True
-        )
-        reader.start()
-        next_poll = time.monotonic()
-        try:
-            while not self._stop.is_set() and not session_dead.is_set():
-                now = time.monotonic()
-                if now >= next_poll:
-                    self._poll_once(sock)
-                    next_poll = now + self.poll_interval
-                # Sleep in small slices so stop/session death wake us promptly.
-                self._stop.wait(timeout=0.25)
-                if session_dead.is_set():
-                    raise EOFError("reader detected peer closed the control channel")
-        finally:
-            self._close_socket()
-            reader.join()
-            with self._lock:
-                if self._socket is sock:
-                    self._socket = None
-
-    def _reader_loop(self, sock: ssl.SSLSocket, session_dead: threading.Event) -> None:
+    def _session_loop(self, sock: ssl.SSLSocket, wake: socket.socket) -> None:
+        """One TLS owner handles polling, HTTP requests, heartbeats and replies."""
         buf = bytearray()
-        try:
+        idle_timeout = 3 * max(self.poll_interval, self.handshake_timeout)
+        next_poll = time.monotonic()
+        deadline = next_poll + idle_timeout
+        with selectors.DefaultSelector() as selector:
+            selector.register(wake, selectors.EVENT_READ)
+            selector.register(sock, selectors.EVENT_READ)
             while not self._stop.is_set():
-                try:
-                    chunk = sock.recv(4096)
-                except (ssl.SSLWantReadError, socket.timeout):
-                    continue
-                except OSError:
+                now = time.monotonic()
+                if now >= deadline:
+                    raise TimeoutError("Control channel idle, reconnecting")
+                if now >= next_poll:
+                    next_poll = now + self.poll_interval
+                    self._poll_once(sock)
+                # TLS can have decrypted bytes even when the descriptor isn't readable.
+                pending = sock.pending()
+                timeout = 0 if pending else max(0, min(next_poll, deadline) - time.monotonic())
+                ready = selector.select(timeout)
+                if self._stop.is_set():
                     break
+                for key, _ in ready:
+                    if key.fileobj is wake:
+                        wake.recv(4096)
+                        self._send_queued(sock)
+                    else:
+                        pending = True
+                if not pending:
+                    continue
+                sock.setblocking(False)
+                try:
+                    chunk = sock.recv(16384)
+                except ssl.SSLWantWriteError:
+                    selector.modify(sock, selectors.EVENT_WRITE)
+                    continue
+                except (ssl.SSLWantReadError, BlockingIOError):
+                    selector.modify(sock, selectors.EVENT_READ)
+                    continue
+                selector.modify(sock, selectors.EVENT_READ)
                 if not chunk:
-                    break  # peer closed
+                    raise EOFError("Server closed the control channel")
                 buf.extend(chunk)
-                while True:
-                    msg = self._try_read_one(buf)
-                    if msg is None:
-                        break
-                    try:
-                        self._handle_message(sock, msg)
-                    except OSError:
-                        session_dead.set()
-                        return
-        except Exception:  # noqa: BLE001
-            pass
-        finally:
-            session_dead.set()
+                if self._consume_frames(sock, buf):
+                    deadline = time.monotonic() + idle_timeout
 
-    def _try_read_one(self, buf: bytearray) -> CtrlMessage | None:
-        """Consume available frames and return one complete logical message, if ready."""
-        while len(buf) >= HEADER_LENGTH:
-            length = int.from_bytes(buf[:HEADER_LENGTH], "big")
-            if not (1 <= length <= MAX_PAYLOAD_LENGTH):
-                raise ValueError(f"Invalid payload length in frame: {length}")
-            if len(buf) < HEADER_LENGTH + length:
-                return None
-            payload = bytes(buf[HEADER_LENGTH : HEADER_LENGTH + length])
-            del buf[: HEADER_LENGTH + length]
-            message = self._receiver.receive(payload)
-            if message is not None:
-                return message
-        return None
+    def _consume_frames(self, sock: ssl.SSLSocket, buf: bytearray) -> bool:
+        progress = False
+        while (payload := self._pop_frame(buf)) is not None:
+            msg = self._receiver.receive(payload)
+            if msg is None:
+                progress |= self._receiver.assembling
+                continue
+            try:
+                self._handle_message(sock, msg)
+            except ValueError as error:
+                if msg.command not in ("server.status.reported", "topology.snapshot"):
+                    raise
+                logging.getLogger(__name__).warning("Discarding %s: %s", msg.command, error)
+                continue
+            progress = True
+        return progress
+
+    @staticmethod
+    def _pop_frame(buf: bytearray) -> bytes | None:
+        if len(buf) < HEADER_LENGTH:
+            return None
+        length = frame_length(buf[:HEADER_LENGTH])
+        if len(buf) < HEADER_LENGTH + length:
+            return None
+        payload = bytes(buf[HEADER_LENGTH : HEADER_LENGTH + length])
+        del buf[: HEADER_LENGTH + length]
+        return payload
 
     def _handle_message(self, sock: ssl.SSLSocket, msg: CtrlMessage) -> None:
         if msg.command == "ping":
@@ -524,22 +559,39 @@ class ProxyControlClient:
             return
         if msg.command == "pong":
             return
-        if msg.command == "server.status.reported" and msg.params:
-            self._record_status(msg.params)
-        elif msg.command == "topology.snapshot" and msg.params:
-            try:
-                self._record_topology(msg.params)
-            except ValueError as error:
-                logging.getLogger(__name__).warning("Discarding topology response: %s", error)
+        if msg.command == "revocation.result":
+            params = msg.params or {}
+            request_id = self._unsigned(params, "request_id", 2**64 - 1)
+            with self._lock:
+                reply = self._revocation_requests.pop(request_id, None)
+                if reply is not None:
+                    reply.set_result(params)
+        elif msg.command == "server.status.reported":
+            self._record_status(msg.params or {})
+        elif msg.command == "topology.snapshot":
+            self._record_topology(msg.params or {})
 
     def _send(self, sock: ssl.SSLSocket, message: CtrlMessage) -> None:
-        frame = pack_frame(message)
-        with self._send_lock:
-            sock.sendall(frame)
+        sock.settimeout(self.handshake_timeout)
+        sock.sendall(pack_frame(message))
+
+    def _send_queued(self, sock: ssl.SSLSocket) -> None:
+        # Bound each batch so a busy HTTP server cannot starve reads or heartbeats.
+        with self._lock:
+            batch, self._outgoing = self._outgoing, {}
+        for request_id, (deadline, frame) in batch.items():
+            with self._lock:
+                if request_id not in self._revocation_requests or self._stop.is_set():
+                    continue
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                continue
+            sock.settimeout(remaining)
+            sock.sendall(frame)  # Any partial write must end this session.
 
     def _poll_once(self, sock: ssl.SSLSocket) -> None:
-        request_id = self._allocate_request_id()
         with self._lock:
+            request_id = self._allocate_request_id()
             self._round_number += 1
             round_number = self._round_number
             self._flows.begin(request_id, round_number)
@@ -619,9 +671,8 @@ class ProxyControlClient:
             raise ValueError("server.status.reported.agents must be an array")
         snapshot = []
         for agent in agents:
-            if (not isinstance(agent, dict) or set(agent) != {"id", "peer", "connected_at", "expires_at"}
-                    or not isinstance(agent["id"], str)
-                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", agent["id"])
+            if (not isinstance(agent, dict) or set(agent) != {"id", "peer", "connected_at", "expires_at", "fingerprint"}
+                    or not valid_fingerprint(agent["fingerprint"]) or not valid_device_id(agent["id"])
                     or not isinstance(agent["peer"], str) or not agent["peer"]):
                 raise ValueError("invalid online Agent")
             for field in ("connected_at", "expires_at"):
@@ -637,6 +688,9 @@ class ProxyControlClient:
         uptime_ms = self._unsigned(params, "uptime_ms")
         relays = validate_relays(node_id, params.get("relays"))
         agents = self._agents(params.get("agents"))
+        version = self._unsigned(params, "revocation_version", 2**64 - 1)
+        if not version:
+            raise ValueError("revocation_version must be positive")
 
         batch = None
         if "journal" in params:
@@ -656,7 +710,7 @@ class ProxyControlClient:
             protocol = entry.get("protocol")
             if not isinstance(name, str) or not name:
                 raise ValueError("server.status.reported service name must be a non-empty string")
-            if protocol not in RELAY_PROTOCOLS:
+            if not isinstance(protocol, str) or protocol not in RELAY_PROTOCOLS:
                 raise ValueError("server.status.reported service protocol is invalid")
             if name in by_service:
                 raise ValueError("server.status.reported repeats a service")
@@ -688,16 +742,13 @@ class ProxyControlClient:
 
         with self._lock:
             round_info = self._rounds.get(request_id)
-            current = self._nodes.get(node_id)
-            if round_info is not None and (self._member_ids is None or node_id in self._member_ids):
-                self._flows.record(request_id, node_id, relays)
-            if (
-                round_info is None
-                or (self._member_ids is not None and node_id not in self._member_ids)
-                or (current is not None and current.last_round >= round_info[0])
-            ):
+            if round_info is None or (self._member_ids is not None and node_id not in self._member_ids):
                 return
+            self._flows.record(request_id, node_id, relays)
             round_number = round_info[0]
+            current = self._nodes.get(node_id)
+            if current is not None and current.last_round >= round_number:
+                return
 
         timestamp = time.time()
         self._history_store.append_traffic(
@@ -708,14 +759,13 @@ class ProxyControlClient:
                 for name, traffic in by_service.items()
             ],
         )
+        # Only the control thread publishes reports and changes membership.
         with self._lock:
-            current = self._nodes.get(node_id)
-            if current is not None and current.last_round >= round_number:
-                return
             node = NodeSnapshot(
                 node_id=node_id,
                 uptime_ms=uptime_ms,
                 agents=agents,
+                revocation_version=version,
                 service_traffic=by_service,
                 service_traffic_updated=timestamp,
                 last_round=round_number,
@@ -724,16 +774,8 @@ class ProxyControlClient:
                 self._merge_journal(node, current, batch)
             self._nodes[node_id] = node
 
-    @staticmethod
-    def _nullable_unsigned(params: dict, name: str, maximum: int | None = None) -> int | None:
-        value = params.get(name)
-        if value is None:
-            return None
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            raise ValueError(f"topology.snapshot.{name} must be null or an unsigned integer")
-        if maximum is not None and value > maximum:
-            raise ValueError(f"topology.snapshot.{name} is out of range")
-        return value
+    def _nullable_unsigned(self, params: dict, name: str, maximum: int | None = None) -> int | None:
+        return None if params.get(name) is None else self._unsigned(params, name, maximum)
 
     @staticmethod
     def _nullable_number(params: dict, name: str) -> float | None:
@@ -749,18 +791,16 @@ class ProxyControlClient:
 
     def _record_topology(self, params: dict) -> None:
         request_id = self._unsigned(params, "request_id")
-        with self._lock:
-            if request_id not in self._rounds or request_id in self._discarded_topology:
-                return
+        round_info = self._rounds.get(request_id)
+        if round_info is None or request_id in self._discarded_topology:
+            return
         try:
-            self._record_topology_snapshot(params)
+            self._record_topology_snapshot(params, request_id, round_info[1])
         except ValueError:
-            with self._lock:
-                self._discarded_topology.add(request_id)  # Terminate this topology request.
+            self._discarded_topology.add(request_id)  # Terminate this topology request.
             raise
 
-    def _record_topology_snapshot(self, params: dict) -> None:
-        request_id = self._unsigned(params, "request_id")
+    def _record_topology_snapshot(self, params: dict, request_id: int, requested_at: float) -> None:
         epoch = self._unsigned(params, "epoch")
         version = self._unsigned(params, "snapshot_version")
         created_age_ms = self._unsigned(params, "created_age_ms")
@@ -771,6 +811,8 @@ class ProxyControlClient:
         raw_links = params.get("links")
         if not isinstance(raw_nodes, list) or not isinstance(raw_links, list):
             raise ValueError("topology.snapshot nodes and links must be arrays")
+        if len(raw_nodes) > 1024 or len(raw_nodes) + len(raw_links) > 65536:
+            raise ValueError("topology.snapshot exceeds the entry limit")
 
         nodes: list[TopologyNode] = []
         for entry in raw_nodes:
@@ -801,6 +843,10 @@ class ProxyControlClient:
                 )
             )
 
+        member_ids = {node.node_id for node in nodes}
+        if len(member_ids) != len(nodes):
+            raise ValueError("topology.snapshot repeats a node")
+
         links: list[TopologyLink] = []
         for entry in raw_links:
             if not isinstance(entry, dict):
@@ -809,6 +855,8 @@ class ProxyControlClient:
             destination = entry.get("destination")
             if not isinstance(source, str) or not source or not isinstance(destination, str) or not destination:
                 raise ValueError("topology.snapshot link identity is invalid")
+            if source == destination or source not in member_ids or destination not in member_ids:
+                raise ValueError("topology.snapshot link references an invalid node")
             mean = self._nullable_number(entry, "rtt_ms")
             jitter = self._nullable_number(entry, "jitter_ms")
             if mean is not None and jitter is not None:
@@ -850,28 +898,13 @@ class ProxyControlClient:
                 )
             )
 
+        if len({(link.source, link.destination) for link in links}) != len(links):
+            raise ValueError("topology.snapshot repeats a directed link")
+        elapsed = max(0.0, time.monotonic() - requested_at)
+        if elapsed >= 10.0 or elapsed + created_age_ms / 1000.0 >= 15.0:
+            self._discarded_topology.add(request_id)
+            return
         with self._lock:
-            round_info = self._rounds.get(request_id)
-            if round_info is None:
-                return
-            elapsed = max(0.0, time.monotonic() - round_info[1])
-            if elapsed >= 10.0 or elapsed + created_age_ms / 1000.0 >= 15.0:
-                self._discarded_topology.add(request_id)
-                return
-            if len(nodes) + len(links) > 65536:
-                raise ValueError("topology.snapshot exceeds the entry limit")
-            if len(nodes) > 1024 or len({node.node_id for node in nodes}) != len(nodes):
-                raise ValueError("topology.snapshot repeats a node")
-            if len({(link.source, link.destination) for link in links}) != len(links):
-                raise ValueError("topology.snapshot repeats a directed link")
-            node_ids = {node.node_id for node in nodes}
-            if any(
-                link.source == link.destination
-                or link.source not in node_ids
-                or link.destination not in node_ids
-                for link in links
-            ):
-                raise ValueError("topology.snapshot link references an invalid node")
             current = self._snapshot.topology
             if current is not None:
                 if current.epoch == epoch and current.version >= version:
@@ -880,13 +913,12 @@ class ProxyControlClient:
                 if current.epoch != epoch and request_id <= current.last_request_id:
                     return
             received_at = time.time()
-            member_ids = {node.node_id for node in nodes}
             self._nodes = {
                 node_id: node for node_id, node in self._nodes.items() if node_id in member_ids
             }
             self._member_ids = member_ids
             self._flows.topology(member_ids, epoch)
-            origin = self._rounds[request_id][1] - created_age_ms / 1000.0
+            origin = requested_at - created_age_ms / 1000.0
             self._snapshot.topology = TopologySnapshot(
                 epoch=epoch,
                 version=version,

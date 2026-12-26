@@ -29,6 +29,13 @@ struct ClusterConfig
     std::uint16_t tcp_port = 0;
     std::uint16_t udp_port = 0;
     NodeAddress network_ports;
+
+    njson metadata() const
+    {
+        auto params = network_ports.to_params();
+        params["node_id"] = node_id;
+        return params;
+    }
 };
 
 /** @brief Set service byte rates and burst sizes; a zero rate disables that direction's limit. */
@@ -48,6 +55,7 @@ struct ControlNodeConfig
     std::size_t max_connections = 1024;
     std::size_t max_services = 256;
     std::size_t max_services_per_session = 16;
+    std::string dashboard_admin_id;
 };
 
 /** @brief Configure the shared TCP data listener for TCP/TLS services, setup deadlines, capacity, and limits. */
@@ -83,7 +91,6 @@ struct NodeConfig
     DatagramNodeConfig datagram;
     std::filesystem::path ca_file;
     std::filesystem::path revoked_file;
-    std::unordered_set<std::string> consumer_services;
     std::filesystem::path server_ca_file;
     std::filesystem::path certificate_chain;
     std::filesystem::path private_key;

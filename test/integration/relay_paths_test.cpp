@@ -177,6 +177,7 @@ asio::awaitable<std::shared_ptr<TLSChannel>> connect_control(asio::ssl::context 
                                  asio::cancel_after(2s, asio::use_awaitable));
     auto channel = std::make_shared<TLSChannel>(std::move(socket), ssl, TLSChannelRole::C, test_tls::defaults);
     co_await channel->start("localhost");
+    co_await test_tls::identify(*channel);
     co_return channel;
 }
 

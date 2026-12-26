@@ -1,5 +1,6 @@
 """Deterministic accounting and local two-process tests for udp_soak.py."""
 import csv
+from contextlib import contextmanager
 import itertools
 import json
 import os
@@ -168,7 +169,8 @@ raise SystemExit(s.main())
 
 @unittest.skipUnless(os.getenv("UDP_SOAK_LOOPBACK") == "1", "set UDP_SOAK_LOOPBACK=1 for UDP sockets")
 class LocalPair(unittest.TestCase):
-    def test_injected_loss_and_missing_final(self):
+    @contextmanager
+    def run_pair(self, script, *options):
         with tempfile.TemporaryDirectory() as tmp, socket.socket(type=socket.SOCK_DGRAM) as one, \
                 socket.socket(type=socket.SOCK_DGRAM) as two:
             one.bind((soak.LOCAL, 0))
@@ -180,17 +182,36 @@ class LocalPair(unittest.TestCase):
             processes = []
             try:
                 for i, site in enumerate(("wh", "sh")):
-                    args = [sys.executable, "-B", "-c", INJECT, "--site", site, "--listen", ports[i],
-                            "--forward", ports[1-i], "--duration", "4s", "--mbps", "0.4", "--size", "1000",
+                    args = [sys.executable, "-B", "-c", script, "--site", site, "--listen", ports[i],
+                            "--forward", ports[1-i], *options,
                             "--warmup", "1", "--drain", "1", "--wait", "6", "--loss-pct", "1",
                             "--gap-ms", "300", "--out", str(base / site)]
                     processes.append(subprocess.Popen(args, cwd=str(Path(__file__).resolve().parent)))
-                codes = [p.wait(timeout=15) for p in processes]
+                codes = [p.wait(timeout=30) for p in processes]
             finally:
                 for process in processes:
                     if process.poll() is None:
                         process.terminate()
                         process.wait(timeout=5)
+            yield base, codes
+
+    def test_silent_recovery_keeps_sender_port(self):
+        script = """
+import udp_soak as s
+plan = s.plan
+s.plan = lambda args: plan(args)[-2:]
+raise SystemExit(s.main())
+"""
+        with self.run_pair(script, "--quick") as (base, codes):
+            for site in ("wh", "sh"):
+                before, after = [json.loads((base / site / stage / "summary.json").read_text())
+                                 for stage in ("01", "02")]
+                self.assertEqual(before["sender_port"], after["sender_port"])
+                self.assertGreater(after["rx"]["unique"], 0)
+            self.assertEqual(codes, [0, 0])
+
+    def test_injected_loss_and_missing_final(self):
+        with self.run_pair(INJECT, "--duration", "4s", "--mbps", "0.4", "--size", "1000") as (base, codes):
             self.assertEqual(codes, [1, 1])
             reports = [(base / site / "report.md").read_text(encoding="utf-8") for site in ("wh", "sh")]
             self.assertEqual(reports[0], reports[1])

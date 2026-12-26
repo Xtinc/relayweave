@@ -1,11 +1,54 @@
 #include "peer_identity.h"
+#include "random_id.h"
+#include <algorithm>
+#include <fstream>
+#include <limits>
+#include <memory>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
-#include <algorithm>
-#include <memory>
 
 namespace
 {
+void check_capacity(std::size_t size)
+{
+    if (size > max_revocations)
+        throw std::invalid_argument("Revocation list exceeds " + std::to_string(max_revocations) + " entries");
+}
+
+void check_entry(const std::string &value, bool device_id)
+{
+    if (device_id)
+    {
+        if (!valid_device_id(value))
+            throw std::invalid_argument("Invalid disabled device ID");
+    }
+    else if (!valid_fingerprint(value))
+        throw std::invalid_argument("Expected lowercase SHA-256 fingerprint");
+}
+
+void save_policy(const njson &policy, const std::filesystem::path &path)
+{
+    if (path.empty())
+        return;
+    auto temp = path;
+    temp += "." + std::to_string(generate_random_id()) + ".tmp";
+    try
+    {
+        std::ofstream file;
+        file.exceptions(std::ios::failbit | std::ios::badbit);
+        file.open(temp);
+        file << policy.dump(2) << '\n';
+        file.close();
+        std::filesystem::rename(temp, path);
+    }
+    catch (...)
+    {
+        std::error_code ignored;
+        std::filesystem::remove(temp, ignored);
+        throw std::ios_base::failure("Could not persist revocation list");
+    }
+}
+
 bool alphanumeric(char c)
 {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
@@ -53,6 +96,11 @@ bool valid_device_id(std::string_view id)
            std::ranges::all_of(id.substr(1), [](char c) { return alphanumeric(c) || c == '-' || c == '_' || c == '.'; });
 }
 
+bool valid_fingerprint(std::string_view digest)
+{
+    return digest.size() == 64 && digest.find_first_not_of("0123456789abcdef") == digest.npos;
+}
+
 PeerIdentity peer_identity(SSL *ssl)
 {
     auto *cert = SSL_get0_peer_certificate(ssl);
@@ -80,58 +128,95 @@ PeerIdentity certificate_identity(X509 *cert)
     return {parse_role(uri.substr(0, colon)), std::string(uri.substr(colon + 1)), fingerprint(cert), expires_at(cert)};
 }
 
-std::unordered_set<std::string> consumer_services(const njson &root)
-{
-    std::unordered_set<std::string> result;
-    if (auto it = root.find("consumer_services"); it != root.end())
-    {
-        for (const auto &entry : it->get_ref<const njson::array_t &>())
-        {
-            const auto &name = entry.get_ref<const std::string &>();
-            if (config::check_illegal_service_name(name) || !result.insert(name).second)
-                throw std::invalid_argument("Invalid or duplicate consumer service");
-        }
-    }
-    return result;
-}
-
-bool PeerIdentity::can_consume(const std::string &service, RelayProtocol protocol,
-                               const std::unordered_set<std::string> &allowed) const
-{
-    return role == PeerRole::Agent ||
-           (role == PeerRole::Consumer && is_encrypted(protocol) && allowed.contains(service));
-}
-
 Revocations::Revocations(const std::filesystem::path &path)
 {
     if (path.empty())
         return;
-    const auto root = config::load_json(path);
-    config::reject_unknown_fields(root, {"version", "disabled_ids", "revoked_fingerprints"}, "revocations");
-    version_ = config::require_unsigned(root, "version", true);
-    for (const auto &entry : root.at("disabled_ids").get_ref<const njson::array_t &>())
-    {
-        const auto &id = entry.get_ref<const std::string &>();
-        if (!valid_device_id(id))
-            throw std::invalid_argument("Invalid disabled device ID");
-        ids_.insert(id);
-    }
-    for (const auto &entry : root.at("revoked_fingerprints").get_ref<const njson::array_t &>())
-    {
-        const auto &digest = entry.get_ref<const std::string &>();
-        if (digest.size() != 64 || digest.find_first_not_of("0123456789abcdef") != digest.npos)
-            throw std::invalid_argument("Expected lowercase SHA-256 fingerprint");
-        fingerprints_.insert(digest);
-    }
+    if (!std::filesystem::exists(path))
+        version_ = 0; // A new Consumer cache must accept the first snapshot, including version 1.
+    else
+        parse(config::load_json(path));
 }
 
-void Revocations::reload(const std::filesystem::path &path)
+void Revocations::parse(const njson &root)
 {
-    Revocations next(path);
-    if (next.version_ < version_ ||
-        (next.version_ == version_ && (next.ids_ != ids_ || next.fingerprints_ != fingerprints_)))
+    config::reject_unknown_fields(root, {"version", "disabled_ids", "revoked_fingerprints"}, "revocations");
+    version_ = config::require_unsigned(root, "version", true);
+    const auto &ids = root.at("disabled_ids").get_ref<const njson::array_t &>();
+    const auto &fingerprints = root.at("revoked_fingerprints").get_ref<const njson::array_t &>();
+    check_capacity(ids.size() + fingerprints.size());
+    const auto load = [&](const njson::array_t &entries, bool device_id) {
+        auto &items = device_id ? ids_ : fingerprints_;
+        for (const auto &entry : entries)
+        {
+            const auto &value = entry.get_ref<const std::string &>();
+            check_entry(value, device_id);
+            if (!items.insert(value).second)
+                throw std::invalid_argument(device_id ? "Duplicate disabled device ID" : "Duplicate revoked fingerprint");
+        }
+    };
+    load(ids, true);
+    load(fingerprints, false);
+}
+
+njson Revocations::snapshot() const
+{
+    return njson{{"version", version_}, {"disabled_ids", ids_}, {"revoked_fingerprints", fingerprints_}};
+}
+
+bool Revocations::apply(const njson &policy, const std::filesystem::path &path)
+{
+    Revocations next(std::filesystem::path{});
+    next.parse(policy);
+    if (next.version_ <= version_)
+    {
+        if (next.version_ == version_ && next.ids_ == ids_ && next.fingerprints_ == fingerprints_)
+            return false;
         throw std::invalid_argument("Revocation changes require a newer version");
+    }
+
+    save_policy(policy, path);
     *this = std::move(next);
+    PROXY_INFO_PRINT("Revocations applied version=%llu", static_cast<unsigned long long>(version_));
+    return true;
+}
+
+njson Revocations::update(const njson &request, const std::filesystem::path &path, const PeerIdentity &admin)
+{
+    config::reject_unknown_fields(request, {"request_id", "version", "action", "value"}, "revocation.update");
+    if (config::require_unsigned(request, "version", true) != version_)
+        throw std::invalid_argument("Stale version. Refresh and retry.");
+    const auto action = config::required_string(request, "action", "revocation.update");
+    const auto value = config::required_string(request, "value", "revocation.update");
+    const bool device_id = action == "disable" || action == "enable";
+    if (!device_id && action != "revoke" && action != "unrevoke")
+        throw std::invalid_argument("Unknown revocation action");
+    const bool adding = action == "disable" || action == "revoke";
+    if (adding && value == (device_id ? admin.id : admin.fingerprint))
+        throw std::invalid_argument("Cannot revoke the active Dashboard credential");
+
+    check_entry(value, device_id);
+    if (version_ == std::numeric_limits<std::uint64_t>::max())
+        throw std::invalid_argument("Revocation version exhausted");
+
+    auto next = *this;
+    auto &items = device_id ? next.ids_ : next.fingerprints_;
+    if (adding)
+    {
+        if (!items.insert(value).second)
+            throw std::invalid_argument("Already listed");
+        check_capacity(next.ids_.size() + next.fingerprints_.size());
+    }
+    else if (!items.erase(value))
+        throw std::invalid_argument("Not listed");
+
+    ++next.version_;
+    auto policy = next.snapshot();
+    save_policy(policy, path);
+    *this = std::move(next);
+    PROXY_INFO_PRINT("Revocation admin=%s action=%s value=%s version=%llu", admin.id.c_str(), action.c_str(),
+                     value.c_str(), static_cast<unsigned long long>(version_));
+    return policy;
 }
 
 bool Revocations::denied(const PeerIdentity &peer) const

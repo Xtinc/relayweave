@@ -11,6 +11,7 @@
 #include <openssl/ssl.h>
 #include <stdexcept>
 #include <thread>
+#include <unordered_set>
 
 namespace
 {
@@ -212,8 +213,6 @@ int main()
         proxy.start();
 
         NodeConfig node_config = make_test_node_config();
-        node_config.consumer_services = {"proxy-http", "proxy-socks5"};
-        const auto allowed = node_config.consumer_services;
         node_config.control.address = "127.0.0.1";
         node_config.control.port = control_port;
         node_config.control.max_services = 8;
@@ -228,10 +227,10 @@ int main()
         node.start();
 
         auto producer_config = make_test_agent_config(control_port);
-        producer_config.consumer_services = allowed;
+        const std::unordered_set<std::string> allowed{"test-consumer"};
         producer_config.services = {
-            {"proxy-http", "127.0.0.1", proxy_http_port, RelayProtocol::Tls},
-            {"proxy-socks5", "127.0.0.1", proxy_socks_port, RelayProtocol::Tls},
+            {"proxy-http", "127.0.0.1", proxy_http_port, RelayProtocol::Tls, allowed},
+            {"proxy-socks5", "127.0.0.1", proxy_socks_port, RelayProtocol::Tls, allowed},
         };
         RelayAgent producer(control_io, transfer_tcp_io, producer_context, std::move(producer_config));
 

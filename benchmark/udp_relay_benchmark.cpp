@@ -75,7 +75,7 @@ struct Sockets
         const auto deadline = bench::Clock::now() + 5s;
         auto accept = [&]() -> asio::awaitable<void> {
             co_await server.handshake(downstream, deadline);
-            co_await server.confirm(downstream);
+            co_await server.confirm(downstream, deadline);
         };
         bench::Timer setup;
         relay_bench::run(io, client.handshake(upstream, deadline) && accept());

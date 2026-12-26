@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import gzip
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 import json
 import math
 import socket
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from werkzeug.exceptions import BadRequest
 
@@ -52,21 +54,14 @@ class NetworkPortsTests(unittest.TestCase):
 
 
 class _Socket:
-    def __init__(self, reply: CtrlMessage | None = None):
-        self.incoming = bytearray(pack_frame(reply)) if reply else bytearray()
+    def __init__(self):
         self.outgoing = bytearray()
-        self.timeout = None
 
     def settimeout(self, timeout) -> None:
-        self.timeout = timeout
+        pass
 
     def sendall(self, data: bytes) -> None:
         self.outgoing.extend(data)
-
-    def recv(self, length: int) -> bytes:
-        result = bytes(self.incoming[:length])
-        del self.incoming[:length]
-        return result
 
 
 def _status(
@@ -80,6 +75,7 @@ def _status(
             "request_id": request_id,
             "node_id": node_id,
             "uptime_ms": uptime_ms,
+            "revocation_version": 1,
             "relays": [],
             "agents": [],
             "services": [
@@ -230,7 +226,7 @@ class DashboardConfigTest(unittest.TestCase):
 
     def test_zoom_snapshot_queries_selected_interval(self) -> None:
         calls = []
-        snap = SimpleNamespace(nodes={}, connected=True, connecting=False, entry_node_id="entry",
+        snap = SimpleNamespace(nodes={}, connected=True, connecting=False, entry_node_id="entry", dashboard_admin=False,
                                peer="entry:443", last_error="", topology=None,
                                journal=(), journal_version="", flow_map=FlowCollection().snapshot(True))
         client = SimpleNamespace(snapshot=lambda *args, **kwargs: calls.append((args, kwargs)) or snap)
@@ -259,7 +255,7 @@ class DashboardConfigTest(unittest.TestCase):
             nodes={},
             connected=True,
             connecting=False,
-            entry_node_id="entry",
+            entry_node_id="entry", dashboard_admin=False,
             peer="127.0.0.1:18443",
             last_error="",
             topology=None,
@@ -304,6 +300,44 @@ class DashboardConfigTest(unittest.TestCase):
                     self.assertEqual(http.get("/api/snapshot?" + query).status_code, 400)
             collector.snapshot.assert_not_called()
 
+    def test_revocation_api(self):
+        with patch.object(dashboard_module, "_client") as collector:
+            http = dashboard_module.app.test_client()
+            policy = dict(version=2**60, disabled_ids=["old"], revoked_fingerprints=[])
+            collector.revocations.return_value = dict(policy=policy)
+            url = "/api/revocations"
+            self.assertEqual(http.get(url).json["policy"]["version"], str(2**60))
+            collector.reset_mock()
+            edit = dict(version=str(2**60), action="disable", value="phone")
+            origin = {"Origin": "http://localhost"}
+            self.assertEqual(http.post(url, json=edit).status_code, 403)
+            self.assertEqual(http.post(url, json=edit, headers={"Origin": "http://foreign"}).status_code, 403)
+            self.assertEqual(http.get(url, base_url="http://foreign").status_code, 403)
+            for invalid in [dict(action="delete"), dict(value=""), dict(value=[]), dict(value="a" * 65), dict(action="revoke"),
+                            dict(action="revoke", value="A" * 64), dict(version=True)]:
+                response = http.post(url, json={**edit, **invalid}, headers=origin)
+                self.assertEqual(response.status_code, 400)
+                self.assertTrue(response.json["error"])
+            invalid_json = http.post(url, data="{", headers=origin, content_type="application/json")
+            self.assertEqual(invalid_json.status_code, 400)
+            self.assertTrue(invalid_json.is_json)
+            collector.revocations.assert_not_called()
+            self.assertEqual(http.post(url, json=edit, headers=origin).status_code, 200)
+            collector.revocations.assert_called_once_with(dict(edit, version=2**60))
+            revoke = dict(edit, action="revoke", value="a" * 64)
+            self.assertEqual(http.post(url, json=revoke, headers=origin).status_code, 200)
+            collector.revocations.assert_called_with(dict(revoke, version=2**60))
+            collector.revocations.return_value = dict(policy=policy, error="Stale version")
+            self.assertEqual(http.post(url, json=edit, headers=origin).status_code, 409)
+            collector.revocations.return_value = dict(policy=policy, error_code="storage", error="Could not persist")
+            self.assertEqual(http.post(url, json=edit, headers=origin).status_code, 503)
+            collector.revocations.side_effect = ValueError()
+            self.assertEqual(http.get(url).status_code, 502)
+            collector.revocations.side_effect = PermissionError()
+            self.assertEqual(http.get(url).status_code, 403)
+            collector.revocations.side_effect = EOFError()
+            self.assertEqual(http.get(url).status_code, 503)
+
     def test_snapshot_includes_accessor_locations(self) -> None:
         traffic = SimpleNamespace(
             service="ssh",
@@ -321,6 +355,7 @@ class DashboardConfigTest(unittest.TestCase):
             last_error="",
             uptime_ms=1000,
             agents=(),
+            revocation_version=1,
             service_traffic={"ssh": traffic},
             service_traffic_updated=100.0,
             traffic_history={},
@@ -344,10 +379,11 @@ class ClusterPollingTest(unittest.TestCase):
         clock.start()
         self.addCleanup(clock.stop)
 
-    def make_client(self, directory: str) -> ProxyControlClient:
-        store = HistoryStore(Path(directory) / "history.sqlite3")
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        store = HistoryStore(Path(directory.name) / "history.sqlite3")
         self.addCleanup(store.close)
-        return ProxyControlClient(
+        self.client = ProxyControlClient(
             host="127.0.0.1",
             port=18443,
             ca_file="unused",
@@ -356,646 +392,757 @@ class ClusterPollingTest(unittest.TestCase):
             history_store=store,
         )
 
-    def test_identity_handshake_precedes_cluster_queries(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            client = self.make_client(directory)
-            sock = _Socket(CtrlMessage("server.identified", {"node_id": "node-a", "network_ports": [{"label": "default", "address": "127.0.0.1"}]}))
-            try:
-                self.assertEqual(client._identify_server(sock), "node-a")
-                length = int.from_bytes(sock.outgoing[:HEADER_LENGTH], "big")
-                request = from_cbor(bytes(sock.outgoing[HEADER_LENGTH : HEADER_LENGTH + length]))
-                self.assertEqual(request, CtrlMessage("server.identify", {}))
-                self.assertIsNone(sock.timeout)
-            finally:
-                client.stop()
-                client._history_store.close()
+    def test_health_requires_a_current_report(self):
+        client = self.client
+        client._mark_session_connected("master")
+        sock = _Socket()
+        with patch.object(dashboard_module, "_client", client), dashboard_module.app.test_client() as http:
+            self.assertFalse(http.get("/api/health").get_json()["ok"])
+            client._poll_once(sock)
+            client._handle_message(sock, _status(_request_id(sock.outgoing), "slave"))
+            self.assertFalse(http.get("/api/health").get_json()["ok"])
+            client._handle_message(sock, _status(_request_id(sock.outgoing), "master"))
+            self.assertTrue(http.get("/api/health").get_json()["ok"])
+            client._mark_session_connected("master")
+            self.assertFalse(http.get("/api/health").get_json()["ok"])
+
+    def test_health_uses_live_members_without_loading_history(self):
+        client = self.client
+        client._mark_session_connected("node-a")
+        sock = _Socket()
+        client._poll_once(sock)
+        request_id = _request_id(sock.outgoing)
+        client._handle_message(sock, _topology(request_id))
+        client._handle_message(sock, _status(request_id, "node-a"))
+        with patch.object(dashboard_module, "_client", client), dashboard_module.app.test_client() as http, \
+                patch.object(client._history_store, "queue_history") as queue_history, \
+                patch.object(client._history_store, "traffic_history") as traffic_history:
+            self.assertEqual(http.get("/api/health").json, dict(ok=False, connected_nodes=1, total_nodes=2))
+            client._handle_message(sock, _status(request_id, "node-b"))
+            self.assertEqual(http.get("/api/health").json, dict(ok=True, connected_nodes=2, total_nodes=2))
+            for _ in range(3):
+                client._poll_once(sock)
+            self.assertEqual(http.get("/api/health").json, dict(ok=False, connected_nodes=0, total_nodes=2))
+            queue_history.assert_not_called()
+            traffic_history.assert_not_called()
+
+    @staticmethod
+    def read_frame(sock):
+        read = ProxyControlClient._recv_exact
+        deadline = time.monotonic() + 2
+        length = int.from_bytes(read(sock, HEADER_LENGTH, deadline), "big")
+        return from_cbor(read(sock, length, deadline))
+
+    def connection(self):
+        # Use real selectable descriptors and record every operation on the TLS stand-in.
+        wire, peer = socket.socketpair()
+        self.addCleanup(peer.close)
+        self.addCleanup(wire.close)
+        peer.settimeout(2)
+        calls = []
+        sock = Mock()
+        for method in ("recv", "sendall", "setblocking", "settimeout", "close", "fileno", "pending"):
+            operation = getattr(wire, method, lambda: 0)
+            def record(*args, operation=operation):
+                calls.append(threading.get_ident())
+                return operation(*args)
+            getattr(sock, method).side_effect = record
+        return peer, sock, calls
+
+    def identify(self, peer, admin=True):
+        self.assertEqual(self.read_frame(peer), CtrlMessage("server.identify", {}))
+        peer.sendall(pack_frame(CtrlMessage("server.identified", {"node_id": "master", "dashboard_admin": admin})))
+        self.assertEqual(self.read_frame(peer).command, "server.cluster")
+        self.assertEqual(self.read_frame(peer).command, "topology.query")
+
+    def session(self, *, admin=True):
+        peer, sock, calls = self.connection()
+        self.client._connect = Mock(side_effect=[sock, EOFError("end of test")])
+        self.client.start()
+        self.addCleanup(self.client.stop)
+        self.identify(peer, admin)
+        return peer, sock, calls
+
+    def test_idle_reconnect_ignores_incomplete_frame_and_successful_writes(self):
+        client = self.client
+        client.handshake_timeout = client.poll_interval = .05
+        with self.assertLogs("proxy_client", level="WARNING") as logs:
+            peer, sock, _ = self.session()
+            peer.sendall(b"\x00")
+            self.assertEqual(self.read_frame(peer).command, "server.cluster")
+            while peer.recv(4096):
+                pass
+            self.assertFalse(client.health()["ok"])
+            sock.close.assert_called_once()
+            for _ in range(200):
+                if client._connect.call_count > 1:
+                    break
+                time.sleep(.01)
+            self.assertGreater(client._connect.call_count, 1)
+            client.stop()
+        self.assertIn("idle", logs.output[0])
+
+    def test_short_poll_interval_keeps_responsive_session_alive(self):
+        client = self.client
+        client.handshake_timeout = client.poll_interval = .05
+        peer, sock, _ = self.session()
+        for request_id in range(1, 5):
+            peer.sendall(pack_frame(_status(request_id, "master")))
+            self.assertEqual(self.read_frame(peer).params["request_id"], request_id + 1)
+            self.assertEqual(self.read_frame(peer).command, "topology.query")
+        self.assertTrue(client.health()["ok"])
+        client.stop()
+        sock.close.assert_called_once()
+
+    def test_failed_identification_closes_before_retry(self):
+        client = self.client
+        sock = Mock()
+        sock.recv.return_value = b""
+        with patch.object(client, "_connect", return_value=sock), \
+                patch.object(client._stop, "wait", return_value=True), \
+                self.assertLogs("proxy_client", level="WARNING"):
+            client._run()
+        sock.close.assert_called_once()
+        self.assertFalse(client._snapshot.connected or client._snapshot.connecting)
+        self.assertIn("closed", client._snapshot.last_error)
+
+    def test_partial_identification_does_not_extend_deadline(self):
+        client = self.client
+        sock = Mock()
+        sock.recv.return_value = b"\x00"
+        with patch("proxy_client.time.monotonic", side_effect=[0, 1, 4, 6]), self.assertRaises(TimeoutError):
+            client._identify_server(sock)
+        self.assertEqual(sock.recv.call_count, 2)
+
+    def test_management_write_failure_is_recorded_and_not_replayed(self):
+        client = self.client
+        peer, replacement, _ = self.connection()
+        _, sock, _ = self.session()
+        client._connect = Mock(return_value=replacement)
+        sock.sendall.side_effect = BrokenPipeError("partial management write")
+        with self.assertLogs("proxy_client", level="WARNING"), self.assertRaisesRegex(EOFError, "partial management"):
+            client.revocations(dict(version=1, action="disable", value="offline"))
+        self.assertEqual(client._snapshot.last_error, "partial management write")
+        self.assertFalse(client._revocation_requests or client._outgoing)
+        self.identify(peer)
+        peer.sendall(pack_frame(CtrlMessage("ping")))
+        self.assertEqual(self.read_frame(peer).command, "pong")
+        client.stop()
+        sock.close.assert_called_once()
+
+    def test_reader_logs_invalid_frame(self):
+        client = self.client
+        peer, _, _ = self.session()
+        with self.assertLogs("proxy_client", level="WARNING") as errors:
+            peer.sendall(bytes(HEADER_LENGTH))
+            self.assertEqual(peer.recv(1), b"")
+        self.assertIn("Invalid payload length", errors.output[0])
+        self.assertIn("Invalid payload length", client._snapshot.last_error)
+
+    @staticmethod
+    def result(request, version):
+        policy = dict(version=version, disabled_ids=[], revoked_fingerprints=[])
+        return pack_frame(CtrlMessage("revocation.result", dict(request_id=request.params["request_id"], policy=policy)))
+
+    def test_single_owner_heartbeat_and_out_of_order_management_replies(self):
+        client = self.client
+        with ThreadPoolExecutor(2) as workers:
+            client.poll_interval = 30
+            peer, _, calls = self.session()
+            query = workers.submit(client.revocations)
+            first = self.read_frame(peer)
+            edit = workers.submit(client.revocations, dict(version=1, action="disable", value="offline"))
+            second = self.read_frame(peer)
+            self.assertEqual((first.command, second.command), ("revocation.query", "revocation.update"))
+            self.assertEqual({first.params["request_id"], second.params["request_id"]}, {2, 3})
+            peer.sendall(pack_frame(CtrlMessage("ping")))
+            self.assertEqual(self.read_frame(peer).command, "pong")
+            bad = _status(1, "slave")
+            bad.params["agents"] = [dict(id="phone", peer="127.0.0.1:1234", fingerprint="bad",
+                                         connected_at=1, expires_at=2)]
+            with self.assertLogs("proxy_client", level="WARNING"):
+                peer.sendall(pack_frame(bad) + self.result(second, 2) + self.result(first, 1))
+                self.assertEqual(edit.result(timeout=2)["policy"]["version"], 2)
+                self.assertEqual(query.result(timeout=2)["policy"]["version"], 1)
+            self.assertFalse(client._nodes)
+            client.stop()
+            self.assertEqual(set(calls), {client._thread.ident})
+
+    def test_queue_timeout_late_reply_and_disconnect(self):
+        client = self.client
+        with ThreadPoolExecutor(1) as workers:
+            with self.assertRaises(EOFError):
+                client.revocations()
+            peer, _, _ = self.session()
+            client.handshake_timeout = .1
+            with patch.object(client, "_wake"), self.assertRaises(FutureTimeout):
+                client.revocations(dict(version=1, action="disable", value="expired"))
+            self.assertFalse(client._outgoing)
+            pending = workers.submit(client.revocations)
+            expired = self.read_frame(peer)
+            self.assertEqual(expired.command, "revocation.query")
+            with self.assertRaises(FutureTimeout):
+                pending.result(timeout=2)
+            client.handshake_timeout = 5
+            pending = workers.submit(client.revocations)
+            current = self.read_frame(peer)
+            peer.sendall(self.result(expired, 1) + self.result(current, 2))
+            self.assertEqual(pending.result(timeout=2)["policy"]["version"], 2)
+            pending = workers.submit(client.revocations)
+            self.read_frame(peer)
+            client.stop()
+            with self.assertRaises(EOFError):
+                pending.result(timeout=2)
+            self.assertFalse(client._revocation_requests)
+
+    def test_read_only_session_keeps_monitoring(self):
+        client = self.client
+        peer, _, _ = self.session(admin=False)
+        with self.assertRaises(PermissionError):
+            client.revocations()
+        peer.sendall(pack_frame(CtrlMessage("ping")))
+        self.assertEqual(self.read_frame(peer).command, "pong")
+        self.assertFalse(client.snapshot(None, None).dashboard_admin)
+
+    def test_invalid_policy_does_not_break_management_session(self):
+        client = self.client
+        with ThreadPoolExecutor(1) as workers:
+            peer, _, _ = self.session()
+            for invalid in (None, {}, dict(version=True, disabled_ids=[], revoked_fingerprints=[]),
+                            dict(version=1, disabled_ids=["bad id"], revoked_fingerprints=[]),
+                            dict(version=1, disabled_ids=[{}], revoked_fingerprints=[]),
+                            dict(version=1, disabled_ids=["a", "a"], revoked_fingerprints=[]),
+                            dict(version=1, disabled_ids=[], revoked_fingerprints=["bad"])):
+                pending = workers.submit(client.revocations)
+                query = self.read_frame(peer)
+                peer.sendall(pack_frame(CtrlMessage("revocation.result", {
+                    "request_id": query.params["request_id"], "policy": invalid})))
+                with self.assertRaises(ValueError):
+                    pending.result(timeout=2)
+            self.assertTrue(client._snapshot.connected)
 
     def test_journal_overlap_restart_and_snapshot_cache(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            client = self.make_client(directory)
-            client._set(connected=True)
-            def collect(instance, seqs, dropped=0):
-                sock = _Socket()
-                client._poll_once(sock)
-                query = _messages(sock.outgoing)[0].params
-                reply = _status(query["request_id"], "node-a")
-                reply.params["journal"] = dict(instance=instance, next_seq=seqs[-1]+1, dropped=dropped,
-                    entries=[dict(seq=i, time_ms=1000+i, uptime_ms=i, level="warn",
-                                  code="queue.delay", detail="TCP") for i in seqs])
-                client._handle_message(sock, reply)
-                return query["journal_after"]
+        client = self.client
+        client._set(connected=True)
+        def collect(instance, seqs, dropped=0):
+            sock = _Socket()
+            client._poll_once(sock)
+            query = _messages(sock.outgoing)[0].params
+            reply = _status(query["request_id"], "node-a")
+            reply.params["journal"] = dict(instance=instance, next_seq=seqs[-1]+1, dropped=dropped,
+                entries=[dict(seq=i, time_ms=1000+i, uptime_ms=i, level="warn",
+                              code="queue.delay", detail="TCP") for i in seqs])
+            client._handle_message(sock, reply)
+            return query["journal_after"]
 
-            instance = 2**64 - 1
-            self.assertEqual(collect(instance, [1, 2]), {})
-            self.assertEqual(collect(instance, [2, 3]), {"node-a": {"instance": instance, "seq": 2}})
-            self.assertEqual(collect(7, [1]), {"node-a": {"instance": instance, "seq": 3}})
-            with patch.object(dashboard_module, "_client", client):
-                http = dashboard_module.app.test_client()
-                response = http.get("/api/snapshot").json
-                self.assertEqual(len(response["events"]), 4)
-                self.assertEqual(response["events"][0]["instance"], str(instance))
-                overview = http.get("/api/snapshot?include_events=0").json
-                self.assertIsNone(overview["events"])
-                self.assertEqual(overview["journal_version"], response["journal_version"])
-                url = "/api/snapshot?journal_version=" + response["journal_version"]
-                self.assertIsNone(http.get(url).json["events"])
-                collect(7, list(range(10, 266)), 9)
-                changed = http.get(url).json
-                self.assertEqual(changed["nodes"][0]["journal_dropped"], 9)
-                self.assertEqual(changed["events"][0]["seq"], "265")
-                collect(8, list(range(1, 257)))
-                self.assertEqual(len(http.get(url).json["events"]), 512)
-            client._history_store.close()
+        instance = 2**64 - 1
+        self.assertEqual(collect(instance, [1, 2]), {})
+        self.assertEqual(collect(instance, [2, 3]), {"node-a": {"instance": instance, "seq": 2}})
+        self.assertEqual(collect(7, [1]), {"node-a": {"instance": instance, "seq": 3}})
+        with patch.object(dashboard_module, "_client", client):
+            http = dashboard_module.app.test_client()
+            response = http.get("/api/snapshot").json
+            self.assertEqual(len(response["events"]), 4)
+            self.assertEqual(response["events"][0]["instance"], str(instance))
+            overview = http.get("/api/snapshot?include_events=0").json
+            self.assertIsNone(overview["events"])
+            self.assertEqual(overview["journal_version"], response["journal_version"])
+            url = "/api/snapshot?journal_version=" + response["journal_version"]
+            self.assertIsNone(http.get(url).json["events"])
+            collect(7, list(range(10, 266)), 9)
+            changed = http.get(url).json
+            self.assertEqual(changed["nodes"][0]["journal_dropped"], 9)
+            self.assertEqual(changed["events"][0]["seq"], "265")
+            collect(8, list(range(1, 257)))
+            self.assertEqual(len(http.get(url).json["events"]), 512)
 
     def test_invalid_journal_does_not_discard_status(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            client = self.make_client(directory)
-            sock = _Socket()
-            client._set(connected=True)
-            client._poll_once(sock)
-            reply = _status(_request_id(sock.outgoing), "node-a")
-            reply.params["journal"] = dict(instance=1, next_seq=2, dropped=0, entries=[{}])
-            with self.assertLogs("proxy_client", level="WARNING"):
-                client._handle_message(sock, reply)
-            snap = client.snapshot(None, None)
-            self.assertTrue(snap.nodes["node-a"].connected)
-            self.assertIsNone(snap.nodes["node-a"].journal_cursor)
-            self.assertFalse(snap.journal)
-            client._history_store.close()
+        client = self.client
+        sock = _Socket()
+        client._set(connected=True)
+        client._poll_once(sock)
+        reply = _status(_request_id(sock.outgoing), "node-a")
+        reply.params["journal"] = dict(instance=1, next_seq=2, dropped=0, entries=[{}])
+        with self.assertLogs("proxy_client", level="WARNING"):
+            client._handle_message(sock, reply)
+        snap = client.snapshot(None, None)
+        self.assertTrue(snap.nodes["node-a"].connected)
+        self.assertIsNone(snap.nodes["node-a"].journal_cursor)
+        self.assertFalse(snap.journal)
 
     def test_one_round_accepts_multiple_nodes(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            client = self.make_client(directory)
-            sock = _Socket()
-            try:
-                client._set(connected=True)
-                client._poll_once(sock)
-                request_id = _request_id(sock.outgoing)
-                client._handle_message(sock, _status(request_id, "node-a"))
-                client._handle_message(sock, _status(request_id, "node-b"))
-                snapshot = client.snapshot(None, None)
-                self.assertEqual(set(snapshot.nodes), {"node-a", "node-b"})
-                self.assertTrue(all(node.connected for node in snapshot.nodes.values()))
-                self.assertEqual(snapshot.nodes["node-a"].service_traffic["ssh"].rx_bytes, 10)
-                self.assertEqual(
-                    snapshot.nodes["node-a"].service_traffic["ssh"].accessors,
-                    {"192.0.2.10:49152": 2, "192.0.2.11:49153": 1},
-                )
-                self.assertEqual(len(snapshot.nodes["node-a"].queue_history), 0)
-            finally:
-                client.stop()
-                client._history_store.close()
+        client = self.client
+        sock = _Socket()
+        client._set(connected=True)
+        client._poll_once(sock)
+        request_id = _request_id(sock.outgoing)
+        client._handle_message(sock, _status(request_id, "node-a"))
+        client._handle_message(sock, _status(request_id, "node-b"))
+        snapshot = client.snapshot(None, None)
+        self.assertEqual(set(snapshot.nodes), {"node-a", "node-b"})
+        self.assertTrue(all(node.connected for node in snapshot.nodes.values()))
+        self.assertEqual(snapshot.nodes["node-a"].service_traffic["ssh"].rx_bytes, 10)
+        self.assertEqual(
+            snapshot.nodes["node-a"].service_traffic["ssh"].accessors,
+            {"192.0.2.10:49152": 2, "192.0.2.11:49153": 1},
+        )
+        self.assertEqual(len(snapshot.nodes["node-a"].queue_history), 0)
 
     def test_flow_round_can_complete_after_newer_node_metrics(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            client = self.make_client(directory)
-            sock = _Socket()
-            try:
-                client._set(connected=True)
-                client._poll_once(sock)
-                first = _request_id(sock.outgoing)
-                client._handle_message(sock, _topology(first))
-                head = _status(first, "node-a")
-                head.params["relays"] = [dict(mode="multi", role="ingress", epoch=11,
-                    flow_id=2**64-1, service="ssh", protocol="tcp", agent_peer="192.0.2.1:99",
-                    path=["node-a", "node-b"])]
-                client._handle_message(sock, head)
-                sock.outgoing.clear()
-                client._poll_once(sock)
-                newer = _request_id(sock.outgoing)
-                client._handle_message(sock, _status(newer, "node-b", 999))
-                tail = _status(first, "node-b", 123)
-                tail.params["relays"] = [dict(mode="multi", role="egress", epoch=11,
-                    flow_id=2**64-1, service="ssh", protocol="tcp", agent_peer="[2001:db8::1]:55")]
-                client._handle_message(sock, tail)
-                snap = client.snapshot(None, None)
-                self.assertEqual(snap.nodes["node-b"].uptime_ms, 999)
-                self.assertEqual(snap.flow_map["flow_count"], 1)
-                self.assertEqual(snap.flow_map["routes"][0]["businesses"][0]["flow_id"], str(2**64-1))
-                client._handle_message(sock, tail)
-                self.assertEqual(client.snapshot(None, None).flow_map["flow_count"], 1)
-                client._handle_message(sock, _status(newer, "node-a"))
-                self.assertEqual(client.snapshot(None, None).flow_map["flow_count"], 0)
-                client._set(connected=False)
-                self.assertEqual(client.snapshot(None, None).flow_map["state"], "disconnected")
-            finally:
-                client.stop()
-                client._history_store.close()
+        client = self.client
+        sock = _Socket()
+        client._set(connected=True)
+        client._poll_once(sock)
+        first = _request_id(sock.outgoing)
+        client._handle_message(sock, _topology(first))
+        head = _status(first, "node-a")
+        head.params["relays"] = [dict(mode="multi", role="ingress", epoch=11,
+            flow_id=2**64-1, service="ssh", protocol="tcp", agent_peer="192.0.2.1:99",
+            path=["node-a", "node-b"])]
+        client._handle_message(sock, head)
+        sock.outgoing.clear()
+        client._poll_once(sock)
+        newer = _request_id(sock.outgoing)
+        client._handle_message(sock, _status(newer, "node-b", 999))
+        tail = _status(first, "node-b", 123)
+        tail.params["relays"] = [dict(mode="multi", role="egress", epoch=11,
+            flow_id=2**64-1, service="ssh", protocol="tcp", agent_peer="[2001:db8::1]:55")]
+        client._handle_message(sock, tail)
+        snap = client.snapshot(None, None)
+        self.assertEqual(snap.nodes["node-b"].uptime_ms, 999)
+        self.assertEqual(snap.flow_map["flow_count"], 1)
+        self.assertEqual(snap.flow_map["routes"][0]["businesses"][0]["flow_id"], str(2**64-1))
+        client._handle_message(sock, tail)
+        self.assertEqual(client.snapshot(None, None).flow_map["flow_count"], 1)
+        client._handle_message(sock, _status(newer, "node-a"))
+        self.assertEqual(client.snapshot(None, None).flow_map["flow_count"], 0)
+        client._set(connected=False)
+        self.assertEqual(client.snapshot(None, None).flow_map["state"], "disconnected")
 
     def test_dtls_service_and_flow_filter(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            client = self.make_client(directory)
-            sock = _Socket()
-            try:
-                client._set(connected=True)
-                client._poll_once(sock)
-                request_id = _request_id(sock.outgoing)
-                client._handle_message(sock, _topology(request_id))
-                head = _status(request_id, "node-a")
-                head.params["services"][0]["protocol"] = "dtls"
-                head.params["relays"] = [dict(mode="single", service="ssh", protocol="dtls", uuid=1,
-                                               consumer_peer="192.0.2.1:99", producer_peer="192.0.2.2:55")]
-                client._handle_message(sock, head)
-                client._handle_message(sock, _status(request_id, "node-b"))
-                with patch.object(dashboard_module, "_client", client):
-                    http = dashboard_module.app.test_client()
-                    self.assertIn(b'<option value="dtls">DTLS</option>', http.get("/").data)
-                    for protocol, expected in (("dtls", 1), ("udp", 0)):
-                        response = http.get("/api/snapshot?flow_protocol=" + protocol)
-                        self.assertEqual(response.status_code, 200)
-                        self.assertEqual(response.json["flow_map"]["visible_route_count"], expected)
-            finally:
-                client.stop()
-                client._history_store.close()
+        client = self.client
+        sock = _Socket()
+        client._set(connected=True)
+        client._poll_once(sock)
+        request_id = _request_id(sock.outgoing)
+        client._handle_message(sock, _topology(request_id))
+        head = _status(request_id, "node-a")
+        head.params["services"][0]["protocol"] = "dtls"
+        head.params["relays"] = [dict(mode="single", service="ssh", protocol="dtls", uuid=1,
+                                       consumer_peer="192.0.2.1:99", producer_peer="192.0.2.2:55")]
+        client._handle_message(sock, head)
+        client._handle_message(sock, _status(request_id, "node-b"))
+        with patch.object(dashboard_module, "_client", client):
+            http = dashboard_module.app.test_client()
+            self.assertIn(b'<option value="dtls">DTLS</option>', http.get("/").data)
+            for protocol, expected in (("dtls", 1), ("udp", 0)):
+                response = http.get("/api/snapshot?flow_protocol=" + protocol)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json["flow_map"]["visible_route_count"], expected)
 
     def test_authenticated_devices_and_stale_status(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            client = self.make_client(directory)
-            sock = _Socket()
-            try:
-                client._set(connected=True)
-                client._poll_once(sock)
-                message = _status(_request_id(sock.outgoing), "node-a")
-                agent = dict(id="phone-1", peer="127.0.0.1:1200", connected_at=100, expires_at=200 + 7 * 86400)
-                del message.params["agents"]
-                with self.assertRaises(ValueError):
-                    client._handle_message(sock, message)
-                for invalid in [None, [dict(agent, id="bad\n")], [dict(agent, expires_at=-1)],
-                                [dict(agent, connected_at=True)], [dict(agent, expires_at=253402300800)],
-                                [dict(agent, connected_at=-1)], [dict(agent, peer="")],
-                                [dict(agent, extra=1)]]:
-                    message.params["agents"] = invalid
-                    with self.assertRaises(ValueError):
-                        client._handle_message(sock, message)
-                same_second = dict(agent, id="phone-2", expires_at=100)
-                clock_skew = dict(agent, id="phone-3", expires_at=99)
-                message.params["agents"] = [agent.copy(), same_second, clock_skew]
+        client = self.client
+        sock = _Socket()
+        client._set(connected=True)
+        client._poll_once(sock)
+        message = _status(_request_id(sock.outgoing), "node-a")
+        del message.params["revocation_version"]
+        for version in (None, 0, 2**64):
+            if version is not None:
+                message.params["revocation_version"] = version
+            with self.assertRaises(ValueError):
                 client._handle_message(sock, message)
-                message.params["agents"][0]["id"] = "changed"
-                node = client.snapshot(None, None).nodes["node-a"]
-                self.assertEqual(_node_snapshot(node, 200)["agents"], [
-                    dict(agent, remaining_days=7), dict(same_second, remaining_days=0),
-                    dict(clock_skew, remaining_days=0),
-                ])
-                client._set(connected=False)
-                node = client.snapshot(None, None).nodes["node-a"]
-                self.assertEqual(_node_snapshot(node, 200)["agents"], [])
-            finally:
-                client.stop()
-                client._history_store.close()
+        message.params["revocation_version"] = 9
+        agent = dict(fingerprint="a" * 64, id="phone-1", peer="127.0.0.1:1200", connected_at=100, expires_at=200 + 7 * 86400)
+        del message.params["agents"]
+        with self.assertRaises(ValueError):
+            client._handle_message(sock, message)
+        missing = agent.copy()
+        del missing["fingerprint"]
+        for invalid in [None, [missing], [dict(agent, id="bad\n")], [dict(agent, expires_at=-1)],
+                        [dict(agent, connected_at=True)], [dict(agent, expires_at=253402300800)],
+                        [dict(agent, connected_at=-1)], [dict(agent, peer="")],
+                        [dict(agent, fingerprint="bad")], [dict(agent, extra=1)]]:
+            message.params["agents"] = invalid
+            with self.assertRaises(ValueError):
+                client._handle_message(sock, message)
+        same_second = dict(agent, id="phone-2", expires_at=100)
+        clock_skew = dict(agent, id="phone-3", expires_at=99)
+        message.params["agents"] = [agent.copy(), same_second, clock_skew]
+        client._handle_message(sock, message)
+        message.params["agents"][0]["id"] = "changed"
+        node = client.snapshot(None, None).nodes["node-a"]
+        self.assertEqual(_node_snapshot(node, 200)["revocation_version"], "9")
+        self.assertEqual(_node_snapshot(node, 200)["agents"], [
+            dict(agent, remaining_days=7), dict(same_second, remaining_days=0),
+            dict(clock_skew, remaining_days=0),
+        ])
+        client._set(connected=False)
+        node = client.snapshot(None, None).nodes["node-a"]
+        self.assertEqual(_node_snapshot(node, 200)["agents"], [])
 
     def test_status_requires_relays_without_committing_metrics(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            client = self.make_client(directory)
-            sock = _Socket()
-            try:
-                client._poll_once(sock)
-                message = _status(_request_id(sock.outgoing), "node-a")
-                del message.params["relays"]
-                with self.assertRaises(ValueError):
-                    client._handle_message(sock, message)
-                self.assertEqual(client.snapshot(None, None).nodes, {})
-            finally:
-                client.stop()
-                client._history_store.close()
+        client = self.client
+        sock = _Socket()
+        client._poll_once(sock)
+        message = _status(_request_id(sock.outgoing), "node-a")
+        del message.params["relays"]
+        with self.assertRaises(ValueError):
+            client._handle_message(sock, message)
+        self.assertEqual(client.snapshot(None, None).nodes, {})
 
     def test_poll_collects_a_complete_topology_snapshot(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            client = self.make_client(directory)
-            sock = _Socket()
-            try:
-                client._set(connected=True)
-                client._poll_once(sock)
-                messages = _messages(bytes(sock.outgoing))
-                self.assertEqual(
-                    [message.command for message in messages],
-                    ["server.cluster", "topology.query"],
-                )
-                topology_request = messages[1].params["request_id"]
-                client._handle_message(sock, _status(topology_request, "stale-node"))
-                self.assertIn("stale-node", client.snapshot(None, None).nodes)
-                client._handle_message(sock, _topology(topology_request))
-                topology = client.snapshot(None, None).topology
-                self.assertIsNotNone(topology)
-                self.assertEqual(topology.version, 7)
-                self.assertTrue(all(node.available == .25 for node in topology.nodes))
-                self.assertEqual({node.node_id for node in topology.nodes}, {"node-a", "node-b"})
-                self.assertEqual(
-                    {(link.source, link.destination) for link in topology.links},
-                    {("node-a", "node-b"), ("node-b", "node-a")},
-                )
-                self.assertEqual(
-                    client._history_store.queue_history("node-a", None)[0][1:],
-                    (1, 2, 3),
-                )
-                self.assertNotIn("stale-node", client.snapshot(None, None).nodes)
-                client._mark_session_connected("new-entry")
-                self.assertIsNone(client.snapshot(None, None).topology)
-            finally:
-                client.stop()
-                client._history_store.close()
+        client = self.client
+        sock = _Socket()
+        client._set(connected=True)
+        client._poll_once(sock)
+        messages = _messages(bytes(sock.outgoing))
+        self.assertEqual(
+            [message.command for message in messages],
+            ["server.cluster", "topology.query"],
+        )
+        topology_request = messages[1].params["request_id"]
+        client._handle_message(sock, _status(topology_request, "stale-node"))
+        self.assertIn("stale-node", client.snapshot(None, None).nodes)
+        client._handle_message(sock, _topology(topology_request))
+        topology = client.snapshot(None, None).topology
+        self.assertIsNotNone(topology)
+        self.assertEqual(topology.version, 7)
+        self.assertTrue(all(node.available == .25 for node in topology.nodes))
+        self.assertEqual({node.node_id for node in topology.nodes}, {"node-a", "node-b"})
+        self.assertEqual(
+            {(link.source, link.destination) for link in topology.links},
+            {("node-a", "node-b"), ("node-b", "node-a")},
+        )
+        self.assertEqual(
+            client._history_store.queue_history("node-a", None)[0][1:],
+            (1, 2, 3),
+        )
+        self.assertNotIn("stale-node", client.snapshot(None, None).nodes)
+        client._mark_session_connected("new-entry")
+        self.assertIsNone(client.snapshot(None, None).topology)
 
     def test_topology_age_includes_request_and_assembly_time(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            client = self.make_client(directory)
-            sock = _Socket()
-            try:
-                client._set(connected=True)
-                with patch("proxy_client.time.monotonic", return_value=100.0):
-                    client._poll_once(sock)
-                request = _request_id(sock.outgoing)
-                message = _topology(request)
-                message.params["created_age_ms"] = 0
-                for node in message.params["nodes"]:
-                    node["report_age_ms"] = 14000
-                with patch("proxy_client.time.monotonic", return_value=102.0):
-                    client._handle_message(sock, message)
-                topology = client.snapshot(None, None).topology
-                rendered = dashboard_module._topology_snapshot(topology, 102.0, True)
-                self.assertEqual(rendered["age_s"], 2.0)
-                self.assertFalse(rendered["stale"])
-                self.assertTrue(all(not link["usable"] for link in rendered["links"]))
-                self.assertTrue(all(node["control_queue_delay_us"] is None for node in rendered["nodes"]))
-                self.assertTrue(all(node["available"] is None for node in rendered["nodes"]))
-                self.assertAlmostEqual(rendered["links"][0]["quality_score"], 100 * math.exp(-0.25))
-                self.assertFalse(dashboard_module._topology_snapshot(topology, 100.0, False)["links"][0]["usable"])
-                self.assertTrue(dashboard_module._topology_snapshot(topology, 115.0, True)["stale"])
-            finally:
-                client.stop()
-                client._history_store.close()
+        client = self.client
+        sock = _Socket()
+        client._set(connected=True)
+        with patch("proxy_client.time.monotonic", return_value=100.0):
+            client._poll_once(sock)
+        request = _request_id(sock.outgoing)
+        message = _topology(request)
+        message.params["created_age_ms"] = 0
+        for node in message.params["nodes"]:
+            node["report_age_ms"] = 14000
+        with patch("proxy_client.time.monotonic", return_value=102.0):
+            client._handle_message(sock, message)
+        topology = client.snapshot(None, None).topology
+        rendered = dashboard_module._topology_snapshot(topology, 102.0, True)
+        self.assertEqual(rendered["age_s"], 2.0)
+        self.assertFalse(rendered["stale"])
+        self.assertTrue(all(not link["usable"] for link in rendered["links"]))
+        self.assertTrue(all(node["control_queue_delay_us"] is None for node in rendered["nodes"]))
+        self.assertTrue(all(node["available"] is None for node in rendered["nodes"]))
+        self.assertAlmostEqual(rendered["links"][0]["quality_score"], 100 * math.exp(-0.25))
+        self.assertFalse(dashboard_module._topology_snapshot(topology, 100.0, False)["links"][0]["usable"])
+        self.assertTrue(dashboard_module._topology_snapshot(topology, 115.0, True)["stale"])
 
     def test_node_headroom_is_published_to_api_and_invalidated_on_expiry(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            client = self.make_client(directory)
-            sock = _Socket()
-            try:
-                client._set(connected=True)
-                with patch("proxy_client.time.monotonic", return_value=100.0):
-                    client._poll_once(sock)
-                    request = _request_id(sock.outgoing)
-                    client._handle_message(sock, _topology(request))
-                    for node in ("node-a", "node-b"):
-                        client._handle_message(sock, _status(request, node))
-                with patch.object(dashboard_module, "_client", client), patch("dashboard.time.monotonic", return_value=101.0):
-                    response = dashboard_module.app.test_client().get("/api/snapshot")
-                self.assertEqual(response.status_code, 200)
-                self.assertTrue(all(node["available"] == .25 for node in response.json["topology"]["nodes"]))
-                stations = response.json["flow_map"]["nodes"]
-                self.assertEqual(len(stations), 2)
-                self.assertTrue(all(node["available"] == .25 and node["connection_count"] == 0 for node in stations))
-                self.assertIn('25%', response.json["flow_map"]["svg"])
-                with patch.object(dashboard_module, "_client", client), patch("dashboard.time.monotonic", return_value=116.0):
-                    expired = dashboard_module.app.test_client().get("/api/snapshot").json
-                self.assertTrue(all(node["available"] is None for node in expired["flow_map"]["nodes"]))
-                self.assertNotIn('class="flow-capacity"', expired["flow_map"]["svg"])
-            finally:
-                client.stop()
-                client._history_store.close()
+        client = self.client
+        sock = _Socket()
+        client._set(connected=True)
+        with patch("proxy_client.time.monotonic", return_value=100.0):
+            client._poll_once(sock)
+            request = _request_id(sock.outgoing)
+            client._handle_message(sock, _topology(request))
+            for node in ("node-a", "node-b"):
+                client._handle_message(sock, _status(request, node))
+        with patch.object(dashboard_module, "_client", client), patch("dashboard.time.monotonic", return_value=101.0):
+            response = dashboard_module.app.test_client().get("/api/snapshot")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(all(node["available"] == .25 for node in response.json["topology"]["nodes"]))
+        stations = response.json["flow_map"]["nodes"]
+        self.assertEqual(len(stations), 2)
+        self.assertTrue(all(node["available"] == .25 and node["connection_count"] == 0 for node in stations))
+        self.assertIn('25%', response.json["flow_map"]["svg"])
+        with patch.object(dashboard_module, "_client", client), patch("dashboard.time.monotonic", return_value=116.0):
+            expired = dashboard_module.app.test_client().get("/api/snapshot").json
+        self.assertTrue(all(node["available"] is None for node in expired["flow_map"]["nodes"]))
+        self.assertNotIn('class="flow-capacity"', expired["flow_map"]["svg"])
 
     def test_headroom_validation_and_unknown_capacity(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            client = self.make_client(directory)
-            sock = _Socket()
-            try:
-                for value in (-.1, 1.1, float("nan"), float("inf"), True, "0.5"):
-                    with self.subTest(value=value):
-                        sock.outgoing.clear()
-                        client._poll_once(sock)
-                        message = _topology(_request_id(sock.outgoing))
-                        message.params["nodes"][0]["available"] = value
-                        with self.assertRaises(ValueError):
-                            client._record_topology_snapshot(message.params)
+        client = self.client
+        sock = _Socket()
+        for value in (-.1, 1.1, float("nan"), float("inf"), True, "0.5"):
+            with self.subTest(value=value):
                 sock.outgoing.clear()
                 client._poll_once(sock)
                 message = _topology(_request_id(sock.outgoing))
-                message.params["nodes"][0]["available"] = None
-                message.params["nodes"][1].pop("available")
-                client._record_topology_snapshot(message.params)
-                self.assertTrue(all(node.available is None for node in client.snapshot(None, None).topology.nodes))
-            finally:
-                client.stop()
-                client._history_store.close()
+                message.params["nodes"][0]["available"] = value
+                with self.assertRaises(ValueError):
+                    client._handle_message(sock, message)
+        sock.outgoing.clear()
+        client._poll_once(sock)
+        message = _topology(_request_id(sock.outgoing))
+        message.params["nodes"][0]["available"] = None
+        message.params["nodes"][1].pop("available")
+        client._handle_message(sock, message)
+        self.assertTrue(all(node.available is None for node in client.snapshot(None, None).topology.nodes))
 
     def test_expired_topology_request_or_snapshot_is_not_published(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            client = self.make_client(directory)
-            sock = _Socket()
-            try:
-                for created_age, finish in ((0, 110.0), (14000, 101.0)):
-                    sock.outgoing.clear()
-                    with patch("proxy_client.time.monotonic", return_value=100.0):
-                        client._poll_once(sock)
-                    request = _request_id(sock.outgoing)
-                    message = _topology(request)
-                    message.params["created_age_ms"] = created_age
-                    with patch("proxy_client.time.monotonic", return_value=finish):
-                        client._handle_message(sock, message)
-                    self.assertIsNone(client.snapshot(None, None).topology)
-            finally:
-                client.stop()
-                client._history_store.close()
+        client = self.client
+        sock = _Socket()
+        for created_age, finish in ((0, 110.0), (14000, 101.0)):
+            sock.outgoing.clear()
+            with patch("proxy_client.time.monotonic", return_value=100.0):
+                client._poll_once(sock)
+            request = _request_id(sock.outgoing)
+            message = _topology(request)
+            message.params["created_age_ms"] = created_age
+            with patch("proxy_client.time.monotonic", return_value=finish):
+                client._handle_message(sock, message)
+            self.assertIsNone(client.snapshot(None, None).topology)
 
     def test_topology_delayed_old_epoch_cannot_replace_new_epoch(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            client = self.make_client(directory)
-            sock = _Socket()
-            try:
-                client._poll_once(sock)
-                older = _request_id(sock.outgoing)
-                sock.outgoing.clear()
-                client._poll_once(sock)
-                newer = _request_id(sock.outgoing)
-                message = _topology(newer)
-                message.params["epoch"] = 22
-                client._handle_message(sock, message)
-                client._handle_message(sock, _topology(older, version=999))
-                self.assertEqual(client.snapshot(None, None).topology.epoch, 22)
-                self.assertEqual(client.snapshot(None, None).topology.last_request_id, newer)
-            finally:
-                client.stop()
-                client._history_store.close()
+        client = self.client
+        sock = _Socket()
+        client._poll_once(sock)
+        older = _request_id(sock.outgoing)
+        sock.outgoing.clear()
+        client._poll_once(sock)
+        newer = _request_id(sock.outgoing)
+        message = _topology(newer)
+        message.params["epoch"] = 22
+        client._handle_message(sock, message)
+        client._handle_message(sock, _topology(older, version=999))
+        self.assertEqual(client.snapshot(None, None).topology.epoch, 22)
+        self.assertEqual(client.snapshot(None, None).topology.last_request_id, newer)
 
     def test_same_version_reply_advances_epoch_watermark(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            client = self.make_client(directory)
-            sock = _Socket()
-            try:
-                requests = []
-                for _ in range(3):
-                    sock.outgoing.clear()
-                    client._poll_once(sock)
-                    requests.append(_request_id(sock.outgoing))
-                for request in (requests[0], requests[2]):
-                    message = _topology(request)
-                    message.params["epoch"] = 22
-                    client._handle_message(sock, message)
-                client._handle_message(sock, _topology(requests[1], version=999))
-                topology = client.snapshot(None, None).topology
-                self.assertEqual(topology.epoch, 22)
-                self.assertEqual(topology.last_request_id, requests[2])
-            finally:
-                client.stop()
-                client._history_store.close()
+        client = self.client
+        sock = _Socket()
+        requests = []
+        for _ in range(3):
+            sock.outgoing.clear()
+            client._poll_once(sock)
+            requests.append(_request_id(sock.outgoing))
+        for request in (requests[0], requests[2]):
+            message = _topology(request)
+            message.params["epoch"] = 22
+            client._handle_message(sock, message)
+        client._handle_message(sock, _topology(requests[1], version=999))
+        topology = client.snapshot(None, None).topology
+        self.assertEqual(topology.epoch, 22)
+        self.assertEqual(topology.last_request_id, requests[2])
 
     def test_rtt_pair_is_complete_or_unknown(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            client = self.make_client(directory)
-            sock = _Socket()
-            try:
-                client._poll_once(sock)
-                params = _topology(_request_id(sock.outgoing)).params
-                first, second = params["links"]
-                for invalid in (575, 1501):
-                    first["mtu"] = invalid
-                    with self.assertRaises(ValueError):
-                        client._record_topology_snapshot(params)
-                first["mtu"] = 1300
-                for field in ("rtt_ms", "jitter_ms"):
-                    first[field] = None
-                    with self.assertRaisesRegex(ValueError, "rtt_ms and jitter_ms"):
-                        client._record_topology_snapshot(params)
-                    first[field] = 0.0
-                second.update(rtt_ms=None, jitter_ms=None, age_ms=None, loss_rate=1.0,
-                              quality={"cost": None, "confidence": 0.0, "usable": False})
-                client._record_topology_snapshot(params)
-                topology = client.snapshot(None, None).topology
-                rendered = dashboard_module._topology_snapshot(topology, time.monotonic(), True)
-                self.assertEqual([link["mtu"] for link in rendered["links"]], [1300, None])
-                self.assertEqual([(link["rtt_ms"], link["jitter_ms"]) for link in rendered["links"]],
-                                 [(0.0, 0.0), (None, None)])
-            finally:
-                client.stop()
-                client._history_store.close()
+        client = self.client
+        sock = _Socket()
+
+        def report(**fields):
+            sock.outgoing.clear()
+            client._poll_once(sock)
+            message = _topology(_request_id(sock.outgoing))
+            first, second = message.params["links"]
+            first.update({"mtu": 1300, "rtt_ms": 0.0, "jitter_ms": 0.0, **fields})
+            second.update(rtt_ms=None, jitter_ms=None, age_ms=None, loss_rate=1.0,
+                          quality={"cost": None, "confidence": 0.0, "usable": False})
+            client._handle_message(sock, message)
+
+        for invalid in (575, 1501):
+            with self.assertRaises(ValueError):
+                report(mtu=invalid)
+        for field in ("rtt_ms", "jitter_ms"):
+            with self.assertRaisesRegex(ValueError, "rtt_ms and jitter_ms"):
+                report(**{field: None})
+        report()
+        topology = client.snapshot(None, None).topology
+        rendered = dashboard_module._topology_snapshot(topology, time.monotonic(), True)
+        self.assertEqual([link["mtu"] for link in rendered["links"]], [1300, None])
+        self.assertEqual([(link["rtt_ms"], link["jitter_ms"]) for link in rendered["links"]],
+                         [(0.0, 0.0), (None, None)])
 
     def test_quality_validation_aborts_request(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            client = self.make_client(directory)
-            sock = _Socket()
-            try:
-                for quality in (
-                    {"cost": None, "confidence": 0.5, "usable": True},
-                    {"cost": 10.0, "confidence": 2.0, "usable": True},
-                    {"cost": 10.0, "confidence": 0.5, "usable": True, "score": 90.0},
-                ):
-                    sock.outgoing.clear()
-                    client._poll_once(sock)
-                    request = _request_id(sock.outgoing)
-                    message = _topology(request)
-                    message.params["links"][0]["quality"] = quality
-                    with self.assertLogs("proxy_client", level="WARNING"):
-                        client._handle_message(sock, message)
-                    client._handle_message(sock, _topology(request))
-                    self.assertIsNone(client.snapshot(None, None).topology)
-            finally:
-                client.stop()
-                client._history_store.close()
+        client = self.client
+        sock = _Socket()
+        for quality in (
+            {"cost": None, "confidence": 0.5, "usable": True},
+            {"cost": 10.0, "confidence": 2.0, "usable": True},
+            {"cost": 10.0, "confidence": 0.5, "usable": True, "score": 90.0},
+        ):
+            sock.outgoing.clear()
+            client._poll_once(sock)
+            request = _request_id(sock.outgoing)
+            message = _topology(request)
+            message.params["links"][0]["quality"] = quality
+            with self.assertRaises(ValueError):
+                client._handle_message(sock, message)
+            client._handle_message(sock, _topology(request))
+            self.assertIsNone(client.snapshot(None, None).topology)
 
     def test_topology_rejects_links_to_unknown_nodes(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            client = self.make_client(directory)
-            sock = _Socket()
-            try:
-                client._set(connected=True)
-                client._poll_once(sock)
-                request = _messages(bytes(sock.outgoing))[1].params["request_id"]
-                message = _topology(request)
-                message.params["links"][0]["destination"] = "missing-node"
-                with self.assertRaisesRegex(ValueError, "invalid node"):
-                    client._record_topology(message.params)
-            finally:
-                client.stop()
-                client._history_store.close()
+        client = self.client
+        sock = _Socket()
+        client._set(connected=True)
+        client._poll_once(sock)
+        request = _messages(bytes(sock.outgoing))[1].params["request_id"]
+        message = _topology(request)
+        message.params["links"][0]["destination"] = "missing-node"
+        with self.assertRaisesRegex(ValueError, "invalid node"):
+            client._record_topology(message.params)
 
     def test_topology_member_history_is_available_before_service_report(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            client = self.make_client(directory)
-            sock = _Socket()
-            try:
-                client._set(connected=True)
-                client._poll_once(sock)
-                request_id = _request_id(sock.outgoing)
-                with patch("proxy_client.time.time", return_value=90.0):
-                    client._handle_message(sock, _status(request_id, "node-a"))
-                with patch("proxy_client.time.time", return_value=100.0):
-                    client._handle_message(
-                        sock, _topology(request_id)
-                    )
+        client = self.client
+        sock = _Socket()
+        client._set(connected=True)
+        client._poll_once(sock)
+        request_id = _request_id(sock.outgoing)
+        with patch("proxy_client.time.time", return_value=90.0):
+            client._handle_message(sock, _status(request_id, "node-a"))
+        with patch("proxy_client.time.time", return_value=100.0):
+            client._handle_message(
+                sock, _topology(request_id)
+            )
 
-                http = dashboard_module.app.test_client()
-                with (
-                    patch.object(dashboard_module, "_client", client),
-                    patch("dashboard.time.time", return_value=101.0),
-                ):
-                    response = http.get("/api/snapshot")
-                self.assertEqual(response.status_code, 200)
-                data = response.json
-                nodes = {node["node_id"]: node for node in data["nodes"]}
-                self.assertEqual(set(nodes), {"node-a", "node-b"})
-                pending = nodes["node-b"]
-                self.assertIsNone(pending["uptime_s"])
-                self.assertEqual(pending["service_traffic"], [])
-                self.assertFalse(pending["connected"])
-                self.assertEqual(pending["history"], [{"t": 100.0, "cqd": 1, "tcp_qd": 2, "udp_qd": 3}])
-                self.assertEqual((data["connected_nodes"], data["total_nodes"]), (1, 2))
-                self.assertEqual(data["history_cursor"], 100.0)
+        http = dashboard_module.app.test_client()
+        with (
+            patch.object(dashboard_module, "_client", client),
+            patch("dashboard.time.time", return_value=101.0),
+        ):
+            response = http.get("/api/snapshot")
+        self.assertEqual(response.status_code, 200)
+        data = response.json
+        nodes = {node["node_id"]: node for node in data["nodes"]}
+        self.assertEqual(set(nodes), {"node-a", "node-b"})
+        pending = nodes["node-b"]
+        self.assertIsNone(pending["uptime_s"])
+        self.assertEqual(pending["service_traffic"], [])
+        self.assertFalse(pending["connected"])
+        self.assertEqual(pending["history"], [{"t": 100.0, "cqd": 1, "tcp_qd": 2, "udp_qd": 3}])
+        self.assertEqual((data["connected_nodes"], data["total_nodes"]), (1, 2))
+        self.assertEqual(data["history_cursor"], 100.0)
 
-                with patch("proxy_client.time.time", return_value=110.0):
-                    client._handle_message(sock, _status(request_id, "node-b"))
-                with (
-                    patch.object(dashboard_module, "_client", client),
-                    patch("dashboard.time.time", return_value=111.0),
-                ):
-                    data = http.get("/api/snapshot?history_after=100").json
-                node = next(node for node in data["nodes"] if node["node_id"] == "node-b")
-                self.assertEqual(node["uptime_s"], 1.234)
-                self.assertEqual(node["service_traffic"][0]["service"], "ssh")
-                self.assertTrue(node["connected"])
-                self.assertEqual(node["history"], [])
-                self.assertEqual(len(client.snapshot(None, None).nodes["node-b"].queue_history), 1)
-                self.assertEqual((data["connected_nodes"], data["total_nodes"]), (2, 2))
+        with patch("proxy_client.time.time", return_value=110.0):
+            client._handle_message(sock, _status(request_id, "node-b"))
+        with (
+            patch.object(dashboard_module, "_client", client),
+            patch("dashboard.time.time", return_value=111.0),
+        ):
+            data = http.get("/api/snapshot?history_after=100").json
+        node = next(node for node in data["nodes"] if node["node_id"] == "node-b")
+        self.assertEqual(node["uptime_s"], 1.234)
+        self.assertEqual(node["service_traffic"][0]["service"], "ssh")
+        self.assertTrue(node["connected"])
+        self.assertEqual(node["history"], [])
+        self.assertEqual(len(client.snapshot(None, None).nodes["node-b"].queue_history), 1)
+        self.assertEqual((data["connected_nodes"], data["total_nodes"]), (2, 2))
 
-                remaining = _topology(request_id, version=8)
-                remaining.params["links"] = []
-                remaining.params["nodes"] = remaining.params["nodes"][:1]
-                client._handle_message(sock, remaining)
-                self.assertEqual(set(client.snapshot(None, None).nodes), {"node-a"})
-            finally:
-                client.stop()
-                client._history_store.close()
+        remaining = _topology(request_id, version=8)
+        remaining.params["links"] = []
+        remaining.params["nodes"] = remaining.params["nodes"][:1]
+        client._handle_message(sock, remaining)
+        self.assertEqual(set(client.snapshot(None, None).nodes), {"node-a"})
 
     def test_snapshot_reads_persisted_samples_before_client_start(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            client = self.make_client(directory)
-            sock = _Socket()
-            try:
-                client._set(connected=True)
-                client._poll_once(sock)
-                client._handle_message(
-                    sock,
-                    _status(_request_id(sock.outgoing), "node-a"),
-                )
-                client._history_store.append_queue("node-a", 100.0, 11, 12, 13)
-                client._history_store.append_traffic("node-a", 100.0, [("ssh", 15, 16)])
+        client = self.client
+        sock = _Socket()
+        client._set(connected=True)
+        client._poll_once(sock)
+        client._handle_message(
+            sock,
+            _status(_request_id(sock.outgoing), "node-a"),
+        )
+        client._history_store.append_queue("node-a", 100.0, 11, 12, 13)
+        client._history_store.append_traffic("node-a", 100.0, [("ssh", 15, 16)])
 
-                snapshot = client.snapshot(None, None).nodes["node-a"]
-                self.assertEqual(snapshot.queue_history[0].timestamp, 100.0)
-                self.assertEqual(snapshot.traffic_history["ssh"][0].timestamp, 100.0)
-            finally:
-                client.stop()
-                client._history_store.close()
+        snapshot = client.snapshot(None, None).nodes["node-a"]
+        self.assertEqual(snapshot.queue_history[0].timestamp, 100.0)
+        self.assertEqual(snapshot.traffic_history["ssh"][0].timestamp, 100.0)
 
     def test_status_requires_service_accessors(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            client = self.make_client(directory)
-            sock = _Socket()
-            try:
-                client._set(connected=True)
-                client._poll_once(sock)
-                request_id = _request_id(sock.outgoing)
-                with self.assertRaisesRegex(ValueError, "service accessors must be an object"):
-                    client._handle_message(
-                        sock, _without_accessors(_status(request_id, "node-a"))
-                    )
-                self.assertNotIn("node-a", client.snapshot(None, None).nodes)
-            finally:
-                client.stop()
-                client._history_store.close()
+        client = self.client
+        sock = _Socket()
+        client._set(connected=True)
+        client._poll_once(sock)
+        request_id = _request_id(sock.outgoing)
+        with self.assertRaisesRegex(ValueError, "service accessors must be an object"):
+            client._handle_message(
+                sock, _without_accessors(_status(request_id, "node-a"))
+            )
+        self.assertNotIn("node-a", client.snapshot(None, None).nodes)
 
     def test_fragmented_status_is_published_only_after_assembly(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            client = self.make_client(directory)
-            sock = _Socket()
-            try:
-                client._set(connected=True)
-                client._poll_once(sock)
-                request_id = _request_id(sock.outgoing)
-                message = _status(request_id, "node-a")
-                message.params["services"][0]["accessors"] = {"x" * 150000: 1}
-                frames = pack_frame(message)
-                length = int.from_bytes(frames[:HEADER_LENGTH], "big")
-                buf = bytearray(frames[:HEADER_LENGTH + length])
-                self.assertIsNone(client._try_read_one(buf))
-                self.assertNotIn("node-a", client.snapshot(None, None).nodes)
-                buf.extend(frames[HEADER_LENGTH + length:])
-                complete = client._try_read_one(buf)
-                self.assertIsNotNone(complete)
-                client._handle_message(sock, complete)
-                snapshot = client.snapshot(None, None)
-                self.assertEqual(snapshot.nodes["node-a"].service_traffic["ssh"].accessors, {"x" * 150000: 1})
-                self.assertEqual(len(snapshot.nodes["node-a"].traffic_history["ssh"]), 1)
-            finally:
-                client.stop()
-                client._history_store.close()
+        client = self.client
+        sock = _Socket()
+        client._mark_session_connected("node-a")
+        client._poll_once(sock)
+        message = _status(_request_id(sock.outgoing), "node-a")
+        message.params["services"][0]["accessors"] = {"x" * 150000: 1}
+        frames = pack_frame(message)
+        buf = bytearray()
+        progress = 0
+        for offset in range(0, len(frames), 4096):
+            self.assertNotIn("node-a", client._nodes)
+            buf.extend(frames[offset:offset + 4096])
+            progress += client._consume_frames(sock, buf)
+        self.assertEqual(progress, 3)  # Only complete fragments refresh the idle deadline.
+        node = client.snapshot(None, None).nodes["node-a"]
+        self.assertEqual(node.service_traffic["ssh"].accessors, {"x" * 150000: 1})
+        self.assertEqual(len(node.traffic_history["ssh"]), 1)
 
     def test_duplicate_and_older_reports_are_ignored(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            client = self.make_client(directory)
-            sock = _Socket()
-            try:
-                client._set(connected=True)
-                client._poll_once(sock)
-                first = _request_id(sock.outgoing)
-                client._handle_message(sock, _status(first, "node-a", 1))
-                sock.outgoing.clear()
-                client._poll_once(sock)
-                second = _request_id(sock.outgoing)
-                client._handle_message(sock, _status(second, "node-a", 2))
-                client._handle_message(sock, _status(second, "node-a", 99))
-                client._handle_message(sock, _status(first, "node-a", 98))
-                snapshot = client.snapshot(None, None)
-                self.assertEqual(snapshot.nodes["node-a"].uptime_ms, 2)
-            finally:
-                client.stop()
-                client._history_store.close()
+        client = self.client
+        sock = _Socket()
+        client._set(connected=True)
+        client._poll_once(sock)
+        first = _request_id(sock.outgoing)
+        client._handle_message(sock, _status(first, "node-a", 1))
+        sock.outgoing.clear()
+        client._poll_once(sock)
+        second = _request_id(sock.outgoing)
+        client._handle_message(sock, _status(second, "node-a", 2))
+        client._handle_message(sock, _status(second, "node-a", 99))
+        client._handle_message(sock, _status(first, "node-a", 98))
+        snapshot = client.snapshot(None, None)
+        self.assertEqual(snapshot.nodes["node-a"].uptime_ms, 2)
 
     def test_recent_late_report_is_accepted_until_a_newer_report_exists(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            client = self.make_client(directory)
-            sock = _Socket()
-            try:
-                client._set(connected=True)
-                client._poll_once(sock)
-                first = _request_id(sock.outgoing)
-                for _ in range(2):
-                    sock.outgoing.clear()
-                    client._poll_once(sock)
-                client._handle_message(sock, _status(first, "node-a", 7))
-                snapshot = client.snapshot(None, None)
-                self.assertTrue(snapshot.nodes["node-a"].connected)
-                self.assertEqual(snapshot.nodes["node-a"].uptime_ms, 7)
-            finally:
-                client.stop()
-                client._history_store.close()
+        client = self.client
+        sock = _Socket()
+        client._set(connected=True)
+        client._poll_once(sock)
+        first = _request_id(sock.outgoing)
+        for _ in range(2):
+            sock.outgoing.clear()
+            client._poll_once(sock)
+        client._handle_message(sock, _status(first, "node-a", 7))
+        snapshot = client.snapshot(None, None)
+        self.assertTrue(snapshot.nodes["node-a"].connected)
+        self.assertEqual(snapshot.nodes["node-a"].uptime_ms, 7)
 
     def test_three_missed_rounds_mark_node_offline_until_next_report(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            client = self.make_client(directory)
-            sock = _Socket()
-            try:
-                client._set(connected=True)
-                client._poll_once(sock)
-                client._handle_message(sock, _status(_request_id(sock.outgoing), "node-a"))
-                for _ in range(2):
-                    sock.outgoing.clear()
-                    client._poll_once(sock)
-                self.assertTrue(client.snapshot(None, None).nodes["node-a"].connected)
-                sock.outgoing.clear()
-                client._poll_once(sock)
-                latest = _request_id(sock.outgoing)
-                self.assertFalse(client.snapshot(None, None).nodes["node-a"].connected)
-                client._handle_message(sock, _status(latest, "node-a"))
-                self.assertTrue(client.snapshot(None, None).nodes["node-a"].connected)
-                client._set(connected=False, last_error="entry disconnected")
-                self.assertFalse(client.snapshot(None, None).nodes["node-a"].connected)
-                client._mark_session_connected("entry")
-                self.assertFalse(client.snapshot(None, None).nodes["node-a"].connected)
-                sock.outgoing.clear()
-                client._poll_once(sock)
-                client._handle_message(sock, _status(_request_id(sock.outgoing), "node-a"))
-                self.assertTrue(client.snapshot(None, None).nodes["node-a"].connected)
-            finally:
-                client.stop()
-                client._history_store.close()
+        client = self.client
+        sock = _Socket()
+        client._set(connected=True)
+        client._poll_once(sock)
+        client._handle_message(sock, _status(_request_id(sock.outgoing), "node-a"))
+        for _ in range(2):
+            sock.outgoing.clear()
+            client._poll_once(sock)
+        self.assertTrue(client.snapshot(None, None).nodes["node-a"].connected)
+        sock.outgoing.clear()
+        client._poll_once(sock)
+        latest = _request_id(sock.outgoing)
+        self.assertFalse(client.snapshot(None, None).nodes["node-a"].connected)
+        client._handle_message(sock, _status(latest, "node-a"))
+        self.assertTrue(client.snapshot(None, None).nodes["node-a"].connected)
+        client._set(connected=False, last_error="entry disconnected")
+        self.assertFalse(client.snapshot(None, None).nodes["node-a"].connected)
+        client._mark_session_connected("entry")
+        self.assertFalse(client.snapshot(None, None).nodes["node-a"].connected)
+        sock.outgoing.clear()
+        client._poll_once(sock)
+        client._handle_message(sock, _status(_request_id(sock.outgoing), "node-a"))
+        self.assertTrue(client.snapshot(None, None).nodes["node-a"].connected)
 
 
 class CollectorStopTest(unittest.TestCase):
@@ -1006,7 +1153,6 @@ class CollectorStopTest(unittest.TestCase):
             listener.listen()
             listener.settimeout(3)
             store = HistoryStore(Path(directory) / "history.sqlite3")
-            self.addCleanup(store.close)
             client = ProxyControlClient(
                 host="127.0.0.1", port=listener.getsockname()[1],
                 ca_file=str(data / "tls_channel_test_ca.pem"),

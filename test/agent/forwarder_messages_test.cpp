@@ -88,9 +88,8 @@ asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asi
 
     const auto deliver = [&](CtrlCommand command, njson params) {
         // Match AgentControl's posted transfer callback, without a coroutine catching its exceptions.
-        asio::post(transfer, [&owner, route = ServerRoute{channel, "node"},
-                             message = CtrlMessage(command, std::move(params))]() mutable {
-            owner.relay_message(std::move(route), std::move(message));
+        asio::post(transfer, [&owner, route = ServerRoute{channel, "node"}, command, params = std::move(params)] {
+            owner.relay_message(route, command, params);
         });
     };
     std::uint64_t request = 100;
@@ -196,8 +195,7 @@ asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asi
                                                    std::chrono::steady_clock::now() + 30s);
         for (std::uint64_t id = 10000; id < 11000; ++id)
             sessions.emplace(id, held);
-        owner.relay_message(ServerRoute{channel, "node"},
-                            CtrlMessage(CtrlCommand::RelayOffer, endpoint_params(RelayProtocol::Tcp)));
+        owner.relay_message(ServerRoute{channel, "node"}, CtrlCommand::RelayOffer, endpoint_params(RelayProtocol::Tcp));
         sessions.erase(sessions.lower_bound(10000), sessions.end());
         require(test_access::Forwarder_next_request_id_(owner) == next, "Full Agent allocated a Producer request");
         co_return;

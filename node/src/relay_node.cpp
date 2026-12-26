@@ -15,7 +15,7 @@ RelayNode::RelayNode(asio::io_context &control_io, asio::io_context &transfer_tc
       metrics_(control_executor_, tcp_pipeline_.executor(), datagram_mgr_.executor(), registry_, config_.bandwidth_mbps),
       topology_(control_io, config_.cluster, cluster_mgr_, metrics_, journal_),
       nodelink_mgr_(control_executor_, cluster_data_io.get_executor(), config_, cluster_mgr_, topology_, journal_),
-      control_(registry_, cluster_mgr_, topology_, metrics_, relay_sessions_, config_.cluster, journal_)
+      control_(registry_, cluster_mgr_, topology_, metrics_, relay_sessions_, config_.cluster, journal_, revocations_)
 {
     if (&control_io == &transfer_tcp_io || &control_io == &transfer_udp_io || &transfer_tcp_io == &transfer_udp_io ||
         &cluster_data_io == &control_io || &cluster_data_io == &transfer_tcp_io || &cluster_data_io == &transfer_udp_io)
@@ -24,14 +24,55 @@ RelayNode::RelayNode(asio::io_context &control_io, asio::io_context &transfer_tc
             "Control, TCP transfer, UDP transfer, and cluster data require distinct io_context instances");
     }
 
+    if (!revocations_.version())
+        throw std::invalid_argument("Missing Node revocation list");
     configure_control_tls(cluster_context_, config_.certificate_chain, config_.private_key, config_.server_ca_file);
 }
 
-void RelayNode::reload_revocations()
+void RelayNode::sync_revocations(const njson &policy)
 {
-    revocations_.reload(config_.revoked_file);
-    registry_.disconnect_revoked(revocations_);
-    PROXY_INFO_PRINT("Revocations loaded version=%llu", static_cast<unsigned long long>(revocations_.version()));
+    if (revocations_.apply(policy, config_.revoked_file))
+        publish_revocations(policy);
+}
+
+void RelayNode::publish_revocations(const njson &policy)
+{
+    CtrlMessage message{CtrlCommand::RevocationSnapshot, njson{{"policy", policy}}};
+    auto frame = std::make_shared<const BytesBuf>(WireMessage::pack(std::move(message)));
+    registry_.publish_revocations(revocations_, frame);
+    cluster_mgr_.publish_revocations(frame);
+}
+
+njson RelayNode::manage_revocations(const PeerIdentity &peer, bool admin, CtrlCommand command, const njson &params)
+{
+    njson result{{"request_id", config::require_unsigned(params, "request_id", true)}};
+    if (!admin)
+    {
+        // Read-only Dashboards keep monitoring on this connection.
+        result["error"] = "Unauthorized revocation management";
+        return result;
+    }
+    try
+    {
+        if (command == CtrlCommand::RevocationQuery)
+            config::reject_unknown_fields(params, {"request_id"}, "revocation.query");
+        else
+            result["policy"] = revocations_.update(params, config_.revoked_file, peer);
+    }
+    catch (const std::ios_base::failure &)
+    {
+        result["error_code"] = "storage";
+        result["error"] = "Could not persist revocation list";
+    }
+    catch (const std::exception &e)
+    {
+        result["error"] = std::string_view(e.what()).size() <= 256 ? e.what() : "Invalid revocation request";
+    }
+    if (const auto policy = result.find("policy"); policy != result.end())
+        publish_revocations(*policy);
+    else
+        result["policy"] = revocations_.snapshot();
+    return result;
 }
 
 void RelayNode::start(std::function<void(std::string)> failure_handler)
@@ -159,11 +200,10 @@ asio::awaitable<void> RelayNode::control_accept_loop()
     }
 }
 
-static bool authorized(const PeerIdentity &peer, CtrlCommand command, const njson &params, const NodeConfig &config)
+static bool authorized(const PeerIdentity &peer, CtrlCommand command, const njson &params)
 {
     switch (command)
     {
-    case CtrlCommand::ServerIdentify:
     case CtrlCommand::TopologyQuery:
         return true;
     case CtrlCommand::ServiceRegister:
@@ -171,8 +211,7 @@ static bool authorized(const PeerIdentity &peer, CtrlCommand command, const njso
         return peer.can_produce();
     case CtrlCommand::RelayOpen:
     case CtrlCommand::ServiceLookup:
-        return peer.can_consume(config::message_service(params), config::message_protocol(params),
-                                config.consumer_services);
+        return peer.can_consume(config::message_protocol(params));
     case CtrlCommand::RelayAttach:
     case CtrlCommand::RelayCancel:
         return peer.role != PeerRole::Dashboard;
@@ -181,6 +220,8 @@ static bool authorized(const PeerIdentity &peer, CtrlCommand command, const njso
     case CtrlCommand::ServerCluster:
     case CtrlCommand::ServerTraffic:
     case CtrlCommand::ServerLoad:
+    case CtrlCommand::RevocationQuery:
+    case CtrlCommand::RevocationUpdate:
         return peer.role == PeerRole::Dashboard;
     default:
         return false;
@@ -199,8 +240,30 @@ asio::awaitable<void> RelayNode::run_control_session(SessionId id, ControlSessio
         co_await session->start({});
         handshake_complete = true;
         peer = std::make_shared<PeerIdentity>(session->device_identity());
-        if (revocations_.denied(*peer))
-            throw std::runtime_error("Device revoked or expired");
+        const auto check_admission = [&] {
+            if (!cluster_mgr_.policy_ready())
+                throw std::runtime_error("Waiting for Master revocations");
+            if (revocations_.denied(*peer))
+                throw std::runtime_error("Device revoked or expired");
+        };
+        check_admission();
+        {
+            auto identify = co_await session->async_receive(config_.channel.handshake_timeout);
+            if (identify.type() != CtrlCommand::ServerIdentify || !config::message_params(identify).empty())
+                throw std::invalid_argument("Expected server.identify with empty params");
+        }
+        // Master availability and the policy may change while waiting for identify.
+        check_admission();
+        bool dashboard_admin = false;
+        auto reply = config_.cluster.metadata();
+        if (peer->role == PeerRole::Dashboard)
+        {
+            dashboard_admin = topology_.is_master() && source.is_loopback() && peer->id == config_.control.dashboard_admin_id;
+            reply["dashboard_admin"] = dashboard_admin;
+        }
+        else
+            reply["revocations"] = revocations_.snapshot();
+        session->send(CtrlMessage{CtrlCommand::ServerIdentified, std::move(reply)});
         registry_.authenticate(id, peer);
         admitted = true;
         asio::system_timer expiry(control_executor_, peer->expires_at);
@@ -218,7 +281,9 @@ asio::awaitable<void> RelayNode::run_control_session(SessionId id, ControlSessio
             auto message = co_await session->async_receive();
             if (state_.load() == State::Running)
             {
-                handle_control_message(id, session, *peer, message);
+                if (!cluster_mgr_.policy_ready() || revocations_.denied(*peer))
+                    break;
+                handle_control_message(id, session, *peer, dashboard_admin, message);
             }
         }
     }
@@ -347,14 +412,18 @@ void RelayNode::handle_cluster_message(CtrlCommand command, CtrlMessage message)
 }
 
 void RelayNode::handle_control_message(SessionId id, const ControlSessionPtr &session, const PeerIdentity &peer,
-                                       const CtrlMessage &message)
+                                       bool dashboard_admin, const CtrlMessage &message)
 {
     const auto &params = config::message_params(message);
     const auto command = message.type();
-    if (!authorized(peer, command, params, config_))
+    if (!authorized(peer, command, params))
         throw std::runtime_error("Unauthorized control command: " + message.command);
     switch (command)
     {
+    case CtrlCommand::RevocationQuery:
+    case CtrlCommand::RevocationUpdate:
+        session->send(CtrlMessage{CtrlCommand::RevocationResult, manage_revocations(peer, dashboard_admin, command, params)});
+        return;
     case CtrlCommand::RelayOpen:
     case CtrlCommand::RelayAttach:
     case CtrlCommand::RelayReject:
@@ -366,6 +435,8 @@ void RelayNode::handle_control_message(SessionId id, const ControlSessionPtr &se
             values["agent_session_id"] = id;
             if (command == CtrlCommand::RelayOpen)
             {
+                // Local opens and lookups validate the service in their handlers.
+                config::message_service(params);
                 values["accessor"] = std::string(session->peer());
             }
             if (cluster_mgr_.send(target, CtrlMessage(command, std::move(values))) !=

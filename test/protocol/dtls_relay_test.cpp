@@ -116,9 +116,9 @@ struct Fixture
         return c;
     }
 
-    BytesBuf confirm()
+    BytesBuf confirm(Clock::time_point deadline)
     {
-        auto ack = asio::co_spawn(io, producer.confirm(server), asio::use_future);
+        auto ack = asio::co_spawn(io, producer.confirm(server, deadline), asio::use_future);
         finish(ack);
         auto wire = take(right);
         require(!wire.empty(), "Missing service confirmation");
@@ -127,8 +127,9 @@ struct Fixture
 
     void connect(bool drop_hello = false)
     {
-        auto c = request(Clock::now() + 3s, drop_hello);
-        left.send(asio::buffer(confirm()));
+        const auto deadline = Clock::now() + 3s;
+        auto c = request(deadline, drop_hello);
+        left.send(asio::buffer(confirm(deadline)));
         finish(c);
     }
 
@@ -269,8 +270,9 @@ void confirmation_order()
     for (const bool lose : {false, true})
     {
         Fixture f;
-        auto client = f.request(Clock::now() + 4s, lose);
-        auto ack = f.confirm();
+        const auto deadline = Clock::now() + 4s;
+        auto client = f.request(deadline, lose);
+        auto ack = f.confirm(deadline);
         f.reply(0);
         f.reply(128);
         require(client.wait_for(0ms) != std::future_status::ready, "Early data completed or aborted setup");
@@ -317,8 +319,9 @@ void setup_deadlines()
 {
     {
         Fixture f;
-        auto client = f.request(Clock::now() + 450ms);
-        f.confirm();
+        const auto deadline = Clock::now() + 450ms;
+        auto client = f.request(deadline);
+        f.confirm(deadline);
         const auto stop = Clock::now() + 750ms;
         while (Clock::now() < stop && client.wait_for(0ms) != std::future_status::ready)
         {
@@ -334,7 +337,7 @@ void setup_deadlines()
         const auto end = Clock::now() + 250ms;
         auto client = f.request(end);
         std::this_thread::sleep_until(end);
-        auto ack = asio::co_spawn(f.io, f.producer.confirm(f.server), asio::use_future);
+        auto ack = asio::co_spawn(f.io, f.producer.confirm(f.server, end), asio::use_future);
         expect_error(f, ack, asio::error::timed_out, "service confirmation");
         require(f.take(f.right).empty(), "Expired setup sent a late confirmation");
         expect_error(f, client, asio::error::timed_out, "service confirmation");
@@ -425,9 +428,10 @@ void blocked_setup()
     {
         Fixture f;
         local_pair(f.server, f.right);
-        auto client = f.request(Clock::now() + 250ms);
+        const auto deadline = Clock::now() + 250ms;
+        auto client = f.request(deadline);
         fill(f.server);
-        auto ack = asio::co_spawn(f.io, f.producer.confirm(f.server), asio::use_future);
+        auto ack = asio::co_spawn(f.io, f.producer.confirm(f.server, deadline), asio::use_future);
         expect_error(f, ack, asio::error::timed_out, "service confirmation");
         expect_error(f, client, asio::error::timed_out, "service confirmation");
     }
@@ -441,7 +445,7 @@ void overlapping_confirmation()
     local_pair(f.server, f.right);
     const auto deadline = Clock::now() + 600ms;
     auto client = f.request(deadline);
-    const auto ack = f.confirm();
+    const auto ack = f.confirm(deadline);
     f.io.run_for(350ms);
     const auto retry = f.take(f.left);
     require(!retry.empty(), "Missing duplicate service request");

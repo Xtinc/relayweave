@@ -12,10 +12,12 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import ExitStack
 import gzip
 import json
 import math
+import re
 import signal
 import sys
 import time
@@ -32,6 +34,7 @@ from history_store import HistoryStore, MAX_HISTORY_SECONDS  # noqa: E402
 from flow_map import RELAY_PROTOCOLS, FlowMapRenderer  # noqa: E402
 from ip_location import IpLocationCache  # noqa: E402
 from proxy_client import ProxyControlClient  # noqa: E402
+from proxy_protocol import valid_device_id, valid_fingerprint  # noqa: E402
 from service_runtime import RequestDrain  # noqa: E402
 
 app = Flask(__name__, template_folder="templates", static_folder=None)
@@ -53,6 +56,7 @@ GZIP_MIMETYPES = {
 @app.after_request
 def gzip_response(response):
     """Compress browser-facing text responses without another dependency."""
+    response.headers["X-Frame-Options"] = "DENY"
     response.vary.add("Accept-Encoding")
     if (
         request.method == "HEAD"
@@ -92,6 +96,48 @@ def index():
     )
 
 
+@app.route("/api/revocations", methods=["GET", "POST"])
+def api_revocations():
+    # No browser accounts. Access is restricted at the TLS publisher, before HTTP.
+    if not re.fullmatch(r"(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?", request.host):
+        return jsonify(error="Use the local Dashboard address."), 403
+    edit = None
+    if request.method == "POST":
+        if request.headers.get("Origin") != request.host_url.rstrip("/") or not request.is_json:
+            return jsonify(error="Use a same-origin JSON request."), 403
+        if not request.content_length or request.content_length > 1024:
+            return jsonify(error="Expected a JSON request of at most 1024 bytes."), 400
+        edit = request.get_json(silent=True)
+        if not isinstance(edit, dict) or set(edit) != {"action", "value", "version"}:
+            return jsonify(error="Expected action, value and version."), 400
+        action, value, version = edit["action"], edit["value"], edit["version"]
+        if action not in ("disable", "enable", "revoke", "unrevoke"):
+            return jsonify(error="Unknown device or certificate action."), 400
+        if not isinstance(version, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", version) or int(version) >= 2**64:
+            return jsonify(error="Invalid policy version. Refresh the list."), 400
+        if action in ("disable", "enable"):
+            if not valid_device_id(value):
+                return jsonify(error="Enter a 1–64 character device ID starting with a letter or digit. Allowed punctuation is . _ -"), 400
+        elif not valid_fingerprint(value):
+            return jsonify(error="Enter a SHA-256 fingerprint with 64 lowercase hexadecimal characters."), 400
+        edit["version"] = int(version)
+    assert _client
+    try:
+        result = _client.revocations(edit)
+    except PermissionError:
+        return jsonify(error="Management requires the configured Dashboard on the local Master."), 403
+    except ValueError:
+        return jsonify(error="Master returned an invalid revocation response."), 502
+    except (OSError, EOFError, FutureTimeout):
+        return jsonify(error="Connection interrupted. Refresh to check the current Master policy."), 503
+    policy = dict(result["policy"], version=str(result["policy"]["version"]))
+    response = jsonify(policy=policy, error=result.get("error"))
+    response.headers["Cache-Control"] = "no-store"
+    if result.get("error_code") == "storage":
+        return response, 503
+    return response, 409 if "error" in result else 200
+
+
 @app.route("/api/snapshot")
 def api_snapshot():
     assert _client
@@ -123,19 +169,19 @@ def api_snapshot():
                                      centerlines=request.args.get("flow_centerlines") == "1")
     nodes = [_node_snapshot(node, now) for node in snap.nodes.values()]
     nodes.sort(key=lambda node: node["node_id"])
-    connected_nodes, total_nodes = _cluster_counts(snap)
     send_events = request.args.get("include_events") != "0" and request.args.get("journal_version") != snap.journal_version
     response = jsonify(
         {
             "now": now,
             "history_mode": "delta" if history_after is not None else "full",
             "history_cursor": _history_cursor(snap, history_after),
-            "connected_nodes": connected_nodes,
-            "total_nodes": total_nodes,
+            "connected_nodes": sum(node.connected for node in snap.nodes.values()),
+            "total_nodes": len(snap.nodes),
             "nodes": nodes,
             "journal_version": snap.journal_version,
             "events": snap.journal if send_events else None,
             "entry_connected": snap.connected,
+            "dashboard_admin": snap.dashboard_admin,
             "entry_connecting": snap.connecting,
             "entry_node_id": snap.entry_node_id,
             "entry_peer": snap.peer,
@@ -198,6 +244,7 @@ def _node_snapshot(snap, now: float) -> dict:
     return {
         "key": snap.node_id,
         "node_id": snap.node_id,
+        "revocation_version": str(snap.revocation_version) if snap.revocation_version else None,
         "connected": snap.connected,
         "connecting": False,
         "last_error": snap.last_error,
@@ -278,20 +325,7 @@ def _format_endpoint(address: str, port: int) -> str:
 @app.route("/api/health")
 def api_health():
     assert _client
-    now = time.time()
-    snap = _client.snapshot(now, now)
-    connected, total = _cluster_counts(snap)
-    return jsonify(
-        {
-            "ok": snap.connected and connected == total,
-            "connected_nodes": connected,
-            "total_nodes": total,
-        }
-    )
-
-
-def _cluster_counts(snap) -> tuple[int, int]:
-    return sum(node.connected for node in snap.nodes.values()), len(snap.nodes)
+    return jsonify(_client.health())
 
 
 def _history_until(parameter: str, now: float) -> float:
@@ -361,7 +395,7 @@ def _load_agent_config(path: Path) -> dict:
         "ca_file": certificate_file("ca_file"),
         "cert_file": certificate_file("certificate_chain"),
         "key_file": certificate_file("private_key"),
-        "server_name": certificate.get("server_name", server["host"]),
+        "server_name": certificate.get("server_name"),
         "connect_timeout": float(server.get("connect_timeout_ms", 5000)) / 1000.0,
         "handshake_timeout": float(channel.get("handshake_timeout_ms", 5000)) / 1000.0,
     }
@@ -418,8 +452,7 @@ def main() -> int:
             requests = RequestDrain(app)
             cleanup.callback(requests.close)
             _client.start()
-            tls_name = _client.server_name or _client.host
-            print(f"[dashboard] connecting to {_format_endpoint(_client.host, _client.port)} (TLS name={tls_name})",
+            print(f"[dashboard] connecting to {_format_endpoint(_client.host, _client.port)} (TLS name={_client.server_name})",
                   flush=True)
             print(f"[dashboard] serving http://127.0.0.1:{args.http_port}/", flush=True)
             try:

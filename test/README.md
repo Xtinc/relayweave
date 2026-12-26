@@ -113,7 +113,7 @@ python3 test/integration/path_mtu_chain.py build
 | 配置与协议 | `node_config`、`relay_protocol`、`node_address` | 对有效配置逐项引入非法字段。控制消息覆盖 CBOR 单帧、分片上限与错误恢复，NodeLink 覆盖固定字节序、类型和非法字段，UDP 覆盖会话头和 MTU 预算 |
 | 路由与缓存 | `routing`、`agent_routing`、`topology` | 与穷举路径比较成本、节点预算与等成本选择。检查跨服务共享空结果、15 秒到期、刷新不续期、节点地址和 epoch 变化 |
 | 服务发现 | `node_connection`、`agent_cluster`、`agent_cluster_control` | 主控识别、批量注册与分类重试、本机服务先注册再查询、迟到回复、服务迁移和重连 |
-| 连接与证书 | `tls_channel_mtls`、`tls_x509`、`device_identity` | 关闭超时与引用释放，TLS/DTLS 双向证书、角色、服务范围、吊销重载和到期断连 |
+| 连接与证书 | `tls_channel_mtls`、`tls_x509`、`device_identity` | 关闭超时与引用释放，TLS/DTLS 双向证书、首条命令校验、按角色自动同步、服务白名单（省略、空数组和指定设备）、吊销和到期断连 |
 | 生命周期与容量 | `agent_lifecycle`、`node_shutdown`、`session_transfer`、`node_relay_capacity` | 启动失败回滚、重复停止、迟到事件、取消排空、访问者计数和流式/数据报额度归还 |
 | 集群与共享链路 | `cluster_integration`、`node_links`、`node_flows`、`lnk_channel_flows` | 广播与查询隔离、心跳超时、建链失败回滚、已提交 Flow 空闲后继续转发、控制断开唤醒接收者 |
 | 调度与背压 | `fair_queue`、`lnk_flow_control`、`lnk_flow_receive`、`pooled_buffer` | 生产队列与独立模型对拍，按方向保序、关闭隔离、信用批次、满额收发、载荷与分配器生命周期 |

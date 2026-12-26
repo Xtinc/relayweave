@@ -51,6 +51,8 @@ class ClusterMgr
 
     /** @brief Start once during bootstrap or on control_io; the owner must retain this manager until drainage. */
     void start();
+    bool policy_ready() const noexcept { return room_ || joined_; }
+    void publish_revocations(const SharedControlFrame &frame);
     /**
      * @brief Stop admission and cancel cluster I/O on control_io without waiting for loop completion.
      * @details Keep this manager and its dependencies alive until control_io drains.
@@ -92,6 +94,7 @@ class ClusterMgr
         std::size_t size() const noexcept { return participants_.size(); }
         void deliver_remote(std::string_view source, CtrlMessage message);
         void deliver_local(CtrlMessage message);
+        void publish_revocations(const SharedControlFrame &frame);
         void stop();
 
       private:

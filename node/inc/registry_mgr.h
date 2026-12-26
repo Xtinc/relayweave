@@ -83,11 +83,8 @@ class RegistryMgr
      * @param identity Immutable certificate details shared with the session coroutine.
      */
     void authenticate(SessionId id, std::shared_ptr<const PeerIdentity> identity);
-    /**
-     * @brief Abort denied control channels on control_io.
-     * @param revocations Currently active policy.
-     */
-    void disconnect_revoked(const Revocations &revocations);
+    void publish_revocations(const Revocations &policy, const SharedControlFrame &frame);
+    void disconnect_authenticated();
     /**
      * @brief Snapshot authenticated non-Dashboard sessions on control_io.
      * @return Device entries with Unix timestamps in seconds, empty if none are online.

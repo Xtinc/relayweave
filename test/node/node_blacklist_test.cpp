@@ -445,6 +445,10 @@ asio::awaitable<void> scenario(Fixture &fixture, std::vector<tcp::socket> &pendi
     TLSStream existing(co_await fixture.connect(0), fixture.client_context);
     configure_tls_client(existing, "127.0.0.1");
     co_await existing.async_handshake(asio::ssl::stream_base::client, asio::cancel_after(1s, asio::use_awaitable));
+    const auto identify = WireMessage::pack(CtrlMessage(CtrlCommand::ServerIdentify, njson::object()));
+    co_await asio::async_write(existing, asio::buffer(identify), asio::use_awaitable);
+    require((co_await read_ctrl_frame(existing, std::chrono::steady_clock::now() + 1s)).type() == CtrlCommand::ServerIdentified,
+            "Missing initial control response");
     for (int index = 0; index < 4; ++index)
     {
         for (int attempt = 1; attempt <= 5; ++attempt)

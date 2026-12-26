@@ -217,7 +217,7 @@ def write_json(path, value):
 
 
 class Soak:
-    def __init__(self, a, out, listener, sender):
+    def __init__(self, a, out, listener, sender, sender_drops=0):
         self.a, self.out, self.listener, self.sender = a, out, listener, sender
         self.site = int(a.site == "wh")
         self.peer = "wh" if a.site == "sh" else "sh"
@@ -245,7 +245,9 @@ class Soak:
         self.tx_seconds = array.array("I", [0]) * a.duration
         self.sent = self.slots = self.skipped = self.pings = 0
         self.bad = self.foreign = self.send_errors = self.io_errors = 0
-        self.kernel_drops = {listener: 0, sender: 0}
+        # SO_RXQ_OVFL is cumulative over the socket's lifetime.
+        self.sender_drops = sender_drops
+        self.kernel_drops = {listener: 0, sender: sender_drops}
         self.start = self.peer_total = self.peer_source = None
         self.peer_changes = 0
         self.have_echo = self.peer_ready = self.stop = self.peer_stopped = False
@@ -263,10 +265,13 @@ class Soak:
         self.prev_cpu = time.process_time()
         self.win_rtt, self.win_var = Distribution(), Distribution()
 
+    def stage_drops(self):
+        return sum(self.kernel_drops.values()) - self.sender_drops
+
     def totals(self):
         seen = self.rx.seen
         return (self.sent, seen.unique, seen.duplicates, seen.reordered, self.bad,
-                self.skipped, self.send_errors, self.io_errors, sum(self.kernel_drops.values()))
+                self.skipped, self.send_errors, self.io_errors, self.stage_drops())
 
     def event(self, what, value):
         self.event_writer.writerow((utc(), what, value))
@@ -497,7 +502,7 @@ class Soak:
                      peer_instance=self.remote, config=self.config, sender_enabled=self.tx_active,
                      receiver_enabled=self.rx_active, start_utc=getattr(self, "start_utc", None),
                      end_utc=utc(), preflight_ms=round((self.start - self.first - a.warmup) * 1000)
-                     if self.start else None, forward=a.forward, listen=a.listen,
+                     if self.start else None, forward=a.forward, listen=a.listen, sender_port=self.sender.getsockname()[1],
                      tx=dict(sent=self.sent, skipped=self.skipped, errors=self.send_errors,
                              target_packets=self.limit if self.tx_active else 0,
                              mbps=self.sent * factor if status == "complete" else None,
@@ -511,7 +516,7 @@ class Soak:
                      rtt=dict(probes=self.pings, missing=self.pings - self.echoes.unique, **self.rtt.result()),
                      big_rtt=dict(probes=self.big_pings, missing=self.big_pings - self.big_echoes.unique,
                                   **self.big_rtt.result()),
-                     local=dict(socket_errors=self.io_errors, kernel_drops=sum(self.kernel_drops.values()),
+                     local=dict(socket_errors=self.io_errors, kernel_drops=self.stage_drops(),
                                 foreign=self.foreign, peer_port_changes=self.peer_changes,
                                 rcvbuf=self.listener.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF),
                                 platform=platform.platform(), python=platform.python_version()))
@@ -850,6 +855,7 @@ def execute(a, out):
             raise KeyboardInterrupt
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
+    sender = None
     try:
         for idx, (name, seconds, rate, size, direction) in enumerate(stages, 1):
             current[0] = None
@@ -865,8 +871,11 @@ def execute(a, out):
                 folder.mkdir()
             print("[{}/{}] {}  {}s  {} Mbps  {} B".format(idx, len(stages), name, seconds, rate, size),
                   flush=True)
-            with udp(a.listen, a.buffer) as listener, udp(0, a.buffer) as sender:
-                session = Soak(cfg, folder, listener, sender)
+            with udp(a.listen, a.buffer) as listener:
+                if sender is None:
+                    sender = udp(0, a.buffer)
+                    sender_drops = 0
+                session = Soak(cfg, folder, listener, sender, sender_drops)
                 current[0] = session
                 if not session.prepare():
                     session.finish("interrupted" if session.stop or session.peer_stopped else "preflight_timeout")
@@ -882,12 +891,21 @@ def execute(a, out):
                 if session.stop:
                     raise KeyboardInterrupt
                 current[0] = None
+                if name == "耐久":
+                    # Keep the client's source endpoint bound through the silent interval.
+                    sender_drops = session.kernel_drops[sender]
+                else:
+                    sender.close()
+                    sender = None
             markdown(out, results, len(stages), "")
             del session
     except (KeyboardInterrupt, OSError, ValueError, KeyError) as exc:
         markdown(out, results, len(stages), "第 {} 阶段 {} · {}".format(idx, name, str(exc) or "已中断"))
         print("测试未完成，已保存报告。{}".format(exc), file=sys.stderr)
         return 2
+    finally:
+        if sender is not None:
+            sender.close()
     print("完成 {}".format(out / "report.md"))
     return int(any(r["issues"] for _, r in results))
 

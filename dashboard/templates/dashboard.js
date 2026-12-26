@@ -1601,7 +1601,111 @@ function rateCell(direction, rate, max) {
     <span class="rate-cell ${direction}"><span class="key"></span><span class="metric-value">${fmtBps(rate)}</span></span>
   </td>`;
 }
+let policy = null;
+let policyBusy = false;
+const policyLabels = {disable: "Disable device", enable: "Enable device", revoke: "Revoke certificate", unrevoke: "Restore certificate"};
+
+function renderPolicySync(data) {
+  if (!policy) return;
+  const nodes = data?.nodes || [];
+  const master = nodes.find(n => n.node_id === data.entry_node_id && n.connected);
+  const stale = master && BigInt(master.revocation_version) > BigInt(policy.version);
+  const reports = nodes.map(n => nodeName(n) + " " + (n.connected ? "v" + n.revocation_version : "offline or unreported"));
+  $("policy-sync").textContent = "Loaded version " + policy.version
+    + (stale ? " · Master has a newer version. Refresh the list." : "")
+    + " · Last Node reports: " + (reports.join(" · ") || "pending");
+}
+
+function renderPolicyControls(data) {
+  const admin = data?.dashboard_admin;
+  const refresh = $("policy-refresh");
+  const status = $("policy-status");
+  if (!admin) {
+    policy = null;
+    status.dataset.error = "false";
+    status.textContent = data?.entry_connected ? "Read-only Dashboard. Monitoring is active."
+      : "Waiting for the control connection.";
+  } else if (refresh.hidden) {
+    status.textContent = "Load the Master list to manage device access.";
+  }
+  refresh.hidden = !admin;
+  refresh.textContent = policyBusy ? "Working…" : policy ? "Refresh" : "Manage";
+  $("policy-panel").hidden = !admin || !policy;
+  $("agent-access").hidden = !admin;
+  for (const control of document.querySelectorAll("#revocations button, #policy-form input, #policy-form select, #agent-body button")) {
+    control.disabled = policyBusy || !admin;
+  }
+}
+
+async function managePolicy(action, value) {
+  if (policyBusy || !currentData?.dashboard_admin) return;
+  policyBusy = true;
+  renderPolicyControls(currentData);
+  const status = $("policy-status");
+  status.dataset.error = "false";
+  try {
+    if (action && !policy) {
+      await loadPolicy();
+      if (!currentData?.dashboard_admin) return;
+    }
+    if (action && !window.confirm(policyLabels[action] + "?\n" + value + "\n\nThis affects the whole cluster and may disconnect active sessions.")) return;
+    await loadPolicy(action ? {action, value, version: policy.version} : null);
+    if (action) {
+      $("policy-value").value = "";
+      $("revocations").scrollIntoView({block: "nearest"});
+    }
+  } catch (error) {
+    status.dataset.error = "true";
+    status.textContent = error.message;
+    $("revocations").scrollIntoView({block: "nearest"});
+  } finally {
+    policyBusy = false;
+    renderPolicyControls(currentData);
+  }
+}
+
+async function loadPolicy(edit) {
+  let response;
+  try {
+    response = await fetch("/api/revocations", edit
+      ? {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(edit)}
+      : {cache: "no-store"});
+  } catch {
+    throw new Error(edit ? "Connection lost. Refresh to check whether the change was saved." : "Could not reach the Dashboard.");
+  }
+  if (!response.headers.get("Content-Type")?.includes("application/json")) throw new Error("Request rejected.");
+  const result = await response.json();
+  if (result.policy) {
+    policy = result.policy;
+    const rows = (items, label, action) => items.map(value =>
+      `<tr><td>${label}</td><td>${escapeText(value)}</td><td><button data-action="${action}" data-value="${escapeAttribute(value)}">${policyLabels[action]}</button></td></tr>`).join("");
+    $("policy-body").innerHTML = (rows(policy.disabled_ids, "Disabled", "enable")
+      + rows(policy.revoked_fingerprints, "Revoked", "unrevoke")) || '<tr><td colspan="3" class="empty">No restrictions</td></tr>';
+    renderPolicySync(currentData);
+  }
+  if (!response.ok) throw new Error(result.error || "Request failed.");
+  $("policy-status").textContent = edit
+    ? policyLabels[edit.action] + " · " + edit.value + " · Saved on Master. Check Node versions below."
+    : "Device rules apply to all certificates with that ID.";
+}
+
+$("policy-refresh").onclick = () => managePolicy();
+$("policy-action").onchange = () => {
+  $("policy-value").placeholder = $("policy-action").value === "disable" ? "Device ID" : "64-character SHA-256 fingerprint";
+};
+$("policy-form").onsubmit = event => {
+  event.preventDefault();
+  const action = $("policy-action").value;
+  const value = $("policy-value").value.trim();
+  managePolicy(action, action === "revoke" ? value.toLowerCase() : value);
+};
+$("policy-body").onclick = $("agent-body").onclick = event => {
+  const button = event.target.closest("button[data-action]");
+  if (button) return managePolicy(button.dataset.action, button.dataset.value);
+};
+
 function renderAgents(data) {
+  renderPolicySync(data);
   const sessions = data.nodes.flatMap(node => node.agents.map(agent => ({...agent, node: nodeName(node)})));
   sessions.sort((a, b) => a.expires_at - b.expires_at || a.id.localeCompare(b.id));
   let due = 0;
@@ -1613,8 +1717,11 @@ function renderAgents(data) {
     return `<tr><td>${escapeText(agent.id)}</td><td>${escapeText(agent.node)}</td>
       <td>${escapeText(agent.peer)}</td><td>${fmtUptime(data.now - agent.connected_at)}</td>
       <td>${escapeText(new Date(agent.expires_at * 1000).toLocaleString())}</td>
-      <td>${statePill(tone, remaining)}</td></tr>`;
-  }).join("") || '<tr><td colspan="6" class="empty">No online agents reported</td></tr>';
+      <td>${statePill(tone, remaining)}</td>
+      ${data.dashboard_admin ? `<td><button data-action="disable" data-value="${escapeAttribute(agent.id)}">Disable ID</button>
+        <button data-action="revoke" data-value="${escapeAttribute(agent.fingerprint)}" title="${escapeAttribute(agent.fingerprint)}">Revoke cert</button></td>` : ""}</tr>`;
+  }).join("") || `<tr><td colspan="${data.dashboard_admin ? 7 : 6}" class="empty">No online agents reported</td></tr>`;
+  renderPolicyControls(data);
   $("agent-count").textContent = `${sessions.length} connections · ${due} expiring within 30 days`;
 }
 

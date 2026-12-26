@@ -177,7 +177,7 @@ asio::awaitable<DtlsChannel::Bytes> DtlsChannel::read_record(Socket &socket, Clo
 asio::awaitable<void> DtlsChannel::handshake(Socket &socket, Clock::time_point deadline, Clock::time_point handshake_until,
                                             std::function<void(PeerIdentity)> authorize)
 {
-    auto &timer = setup_timer_.emplace(socket.get_executor(), std::min(handshake_until, deadline));
+    asio::steady_timer timer(socket.get_executor(), std::min(handshake_until, deadline));
     co_await run_setup(timer, perform_handshake(socket), "DTLS handshake");
     auto peer = peer_identity(ssl_.get());
     if (authorize)
@@ -187,10 +187,6 @@ asio::awaitable<void> DtlsChannel::handshake(Socket &socket, Clock::time_point d
 
     timer.expires_at(deadline);
     co_await run_setup(timer, exchange_service(socket), "DTLS service confirmation");
-    if (!producer_)
-    {
-        setup_timer_.reset();
-    }
 }
 
 asio::awaitable<void> DtlsChannel::perform_handshake(Socket &socket)
@@ -245,13 +241,13 @@ asio::awaitable<void> DtlsChannel::exchange_service(Socket &socket)
     }
 }
 
-asio::awaitable<void> DtlsChannel::confirm(Socket &socket)
+asio::awaitable<void> DtlsChannel::confirm(Socket &socket, Clock::time_point deadline)
 {
+    asio::steady_timer timer(socket.get_executor(), deadline);
     auto reply = [&]() -> asio::awaitable<void> {
         co_await write_record(socket, confirmation, control_);
     };
-    co_await run_setup(setup_timer_.value(), reply(), "DTLS service confirmation");
-    setup_timer_.reset();
+    co_await run_setup(timer, reply(), "DTLS service confirmation");
 }
 
 asio::awaitable<bool> DtlsChannel::send(Socket &socket, Bytes payload)

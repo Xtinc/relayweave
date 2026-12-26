@@ -1,6 +1,6 @@
 #include "relay_node.h"
 #include "relayweave_version.h"
-#include "runtime_signals.h"
+#include <csignal>
 #include <future>
 #include <iostream>
 #include <thread>
@@ -60,7 +60,8 @@ int main(int argc, char *argv[])
         SSL_CTX_set_num_tickets(ssl_context.native_handle(), 0);
 
         RelayNode node(control_io, transfer_tcp_io, transfer_udp_io, cluster_data_io, ssl_context, std::move(config));
-        RuntimeSignals signals(signal_io, control_io, [&] { node.reload_revocations(); });
+        asio::signal_set signals(signal_io, SIGINT, SIGTERM);
+        auto signal = signals.async_wait(asio::use_future);
         std::exception_ptr failure;
         bool stopped = false;
         {
@@ -111,6 +112,8 @@ int main(int argc, char *argv[])
                            }))
                     .get();
                 signal_io.run();
+                if (!failure)
+                    signal.get();
             }
             catch (...)
             {

@@ -57,17 +57,15 @@ Forwarder::Forwarder(RelayAgent &agent, asio::any_io_executor executor, asio::ss
     }
 }
 
-void Forwarder::reload_revocations()
+asio::awaitable<void> Forwarder::apply_revocations(const njson &policy)
 {
-    if (config_.revoked_file.empty())
-        return;
-    revocations_.reload(config_.revoked_file);
+    if (!revocations_.apply(policy, config_.revoked_file))
+        co_return;
     for (const auto &[request, relay] : relays_)
     {
         if (relay->peer && revocations_.denied(*relay->peer))
             relay->cancel("peer revoked");
     }
-    PROXY_INFO_PRINT("Revocations loaded version=%llu", static_cast<unsigned long long>(revocations_.version()));
 }
 
 void Forwarder::start()
@@ -359,10 +357,8 @@ void Forwarder::index_endpoint(AgentSession &relay)
     endpoints_.emplace(std::pair{std::string_view(relay.selection.server.node), relay.endpoint->uuid}, &relay);
 }
 
-void Forwarder::relay_message(ServerRoute route, CtrlMessage message)
+void Forwarder::relay_message(const ServerRoute &route, CtrlCommand command, const njson &p)
 {
-    const auto &p = *message.params;
-    const auto command = message.type();
     const auto identity = p.find("uuid");
     const auto uuid = identity != p.end() && identity->is_number_unsigned() ? identity->get<std::uint64_t>() : 0;
     if (!running_)
@@ -431,7 +427,7 @@ void Forwarder::relay_message(ServerRoute route, CtrlMessage message)
         }
         catch (const std::exception &error)
         {
-            relay.fail("invalid " + message.command + ": " + error.what());
+            relay.fail("invalid " + std::string(ctrl_command_name(command)) + ": " + error.what());
         }
     };
 

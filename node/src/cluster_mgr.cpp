@@ -21,6 +21,8 @@ class ClusterMgr::ClusterParticipant
     virtual const NodeAddress &address() const noexcept = 0;
     /** @brief Queue a control message for this participant on control_io. */
     virtual void deliver(CtrlMessage message) = 0;
+    // The local participant already applied this version.
+    virtual void deliver_revocations(const SharedControlFrame &) {}
     /** @brief Request participant shutdown on control_io. */
     virtual void stop() = 0;
 };
@@ -65,6 +67,8 @@ void ClusterMgr::ClusterRoom::leave(ClusterParticipant &participant)
 
 void ClusterMgr::ClusterRoom::deliver_remote(std::string_view source, CtrlMessage message)
 {
+    if (message.command.starts_with("revocation."))
+        throw std::invalid_argument("Only the Master can distribute revocations");
     if (message.command.starts_with("cluster."))
     {
         throw std::invalid_argument("cluster.* commands are reserved");
@@ -201,6 +205,11 @@ class ClusterMgr::ClusterSession : public ClusterParticipant
         channel_->send(std::move(message));
     }
 
+    void deliver_revocations(const SharedControlFrame &frame) override
+    {
+        channel_->send_packed(frame);
+    }
+
     /** @copydoc ClusterParticipant::stop */
     void stop() override
     {
@@ -236,7 +245,8 @@ class ClusterMgr::ClusterSession : public ClusterParticipant
             {
                 address_ = NodeAddress::from_params(params, "cluster.join");
                 node_id_ = std::move(node_id);
-                deliver(CtrlMessage{CtrlCommand::ClusterJoined});
+                deliver(CtrlMessage{CtrlCommand::ClusterJoined,
+                                    njson{{"revocations", manager_.server_.revocations_.snapshot()}}});
                 room.ready(*this);
                 PROXY_INFO_PRINT("Cluster [+] node=%s peer=%.*s address=%s", node_id_.c_str(),
                                  static_cast<int>(channel_->peer().size()), channel_->peer().data(),
@@ -453,22 +463,20 @@ asio::awaitable<void> ClusterMgr::slave_loop()
             co_await master_channel_->start(cluster.address);
             if (!running_)
                 throw asio::system_error(asio::error::operation_aborted);
-            auto member = cluster.network_ports.to_params();
-            member["node_id"] = cluster.node_id;
-            master_channel_->send(CtrlMessage{CtrlCommand::ClusterJoin, std::move(member)});
+            master_channel_->send(CtrlMessage{CtrlCommand::ClusterJoin, cluster.metadata()});
             auto joined = co_await master_channel_->async_receive(config_.channel.handshake_timeout);
             if (!running_)
                 throw asio::system_error(asio::error::operation_aborted);
             if (joined.type() == CtrlCommand::ClusterJoined)
             {
+                server_.sync_revocations(config::message_params(joined).at("revocations"));
+                joined.params.reset(); // Release the initial policy before the long-lived receive loop.
                 joined_ = true;
                 server_.journal_.record(NodeJournal::Level::Info, "cluster.connected", {"Joined master"});
                 PROXY_INFO_PRINT("Cluster [+] node=%s peer=%s:%u", cluster.node_id.c_str(), cluster.address.c_str(),
                                  static_cast<unsigned int>(cluster.control_port));
                 while (running_)
-                {
                     receive(co_await master_channel_->async_receive());
-                }
             }
             else
             {
@@ -512,6 +520,7 @@ asio::awaitable<void> ClusterMgr::slave_loop()
             joined_ = false;
             if (running_)
             {
+                server_.registry_.disconnect_authenticated();
                 receive(CtrlMessage{CtrlCommand::ClusterError, njson{{"reason", "cluster control disconnected"}}});
             }
         }
@@ -652,6 +661,18 @@ ClusterMgr::SendResult ClusterMgr::send(std::string target, CtrlMessage message)
     return SendResult::NotConnected;
 }
 
+void ClusterMgr::ClusterRoom::publish_revocations(const SharedControlFrame &frame)
+{
+    for (const auto &[_, member] : members_)
+        member->deliver_revocations(frame);
+}
+
+void ClusterMgr::publish_revocations(const SharedControlFrame &frame)
+{
+    if (room_)
+        room_->publish_revocations(frame);
+}
+
 ClusterMgr::SendResult ClusterMgr::broadcast(CtrlMessage message)
 {
     return send(std::string(cluster_broadcast_target), std::move(message));
@@ -664,9 +685,15 @@ void ClusterMgr::receive(CtrlMessage message)
         return;
     }
 
+    const auto command = message.type();
+    if (joined_ && command == CtrlCommand::RevocationSnapshot)
+    {
+        // A failed policy sync must unwind slave_loop and disconnect its clients.
+        server_.sync_revocations(config::message_params(message).at("policy"));
+        return;
+    }
     try
     {
-        const auto command = message.type();
         if (command != CtrlCommand::ClusterError)
         {
             static_cast<void>(config::required_string(config::message_params(message), "source", message.command));

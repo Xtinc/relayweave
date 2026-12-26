@@ -158,11 +158,14 @@ asio::awaitable<CtrlMessage> read_ctrl_frame(Stream &stream, std::chrono::steady
     co_return CtrlMessage::deserialize(payload);
 }
 
+// A broadcast can share one encoded message (including all fragments) until every write completes.
+using SharedControlFrame = std::shared_ptr<const BytesBuf>;
+
 class TLSChannel : public std::enable_shared_from_this<TLSChannel>
 {
     using tcp = asio::ip::tcp;
     using time_point = std::chrono::steady_clock::time_point;
-    using write_channel = asio::experimental::channel<void(asio::error_code, BytesBuf)>;
+    using write_channel = asio::experimental::channel<void(asio::error_code, SharedControlFrame)>;
     using receive_channel = asio::experimental::channel<void(asio::error_code, CtrlMessage)>;
     using signal_channel = asio::experimental::channel<void(asio::error_code)>;
 
@@ -197,6 +200,7 @@ class TLSChannel : public std::enable_shared_from_this<TLSChannel>
     asio::awaitable<CtrlMessage> async_receive(
         std::chrono::steady_clock::duration timeout = std::chrono::steady_clock::duration::max());
     void send(CtrlMessage message);
+    void send_packed(SharedControlFrame frame);
     asio::any_io_executor executor() const noexcept;
     std::string_view peer() const noexcept;
     /**
@@ -223,7 +227,7 @@ class TLSChannel : public std::enable_shared_from_this<TLSChannel>
     asio::awaitable<void> keepalive(time_point &deadline);
 
     void configure_tls(const std::string &verify_host, const std::optional<std::string> &sni_name);
-    void enqueue_message(BytesBuf message);
+    void enqueue_message(SharedControlFrame message);
     void request_close();
     void finalize_close() noexcept;
     static const char *state_name(State state) noexcept;

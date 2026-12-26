@@ -91,8 +91,8 @@ include(cmake/Packaging.cmake)
                 if role == 'agent':
                     expected.add('start-agent.ps1')
                 if role != 'proxy':
-                    expected.update(('certs/', 'revoked.json'))
                     config = json.loads(archive.read(f'{folder}/{role}.json'))
+                    expected.update(('certs/', config['certificate']['revoked_file']))
                     for key, value in config['certificate'].items():
                         if key not in ('server_name', 'revoked_file'):
                             self.assertTrue(value.startswith('certs/'), value)

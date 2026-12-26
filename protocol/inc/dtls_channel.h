@@ -47,9 +47,10 @@ class DtlsChannel
     /**
      * @brief Acknowledge the verified request after connecting the Producer target.
      * @param socket Connected relay socket.
+     * @param deadline Original absolute deadline passed to handshake().
      * @return Completes after the first reply within the setup deadline. Later retries have no setup timer.
      */
-    asio::awaitable<void> confirm(Socket &socket);
+    asio::awaitable<void> confirm(Socket &socket, Clock::time_point deadline);
 
     /**
      * @brief Encrypt one application datagram without retransmitting lost records.
@@ -86,8 +87,6 @@ class DtlsChannel
     const bool producer_;
     BytesBuf request_;
     std::uint32_t sequence_ = 0;
-    // Reuse one timer through the Producer's first confirmation, then release it.
-    std::optional<asio::steady_timer> setup_timer_;
     std::array<std::uint8_t, UdpLimits::dtls_plaintext> plaintext_;
     Packet control_;
     Packet outgoing_;

@@ -1087,7 +1087,7 @@ Agent 通过 `send()` 和 `receive()` 转发普通 UDP 和 DTLS 业务报文。�
 
 `dtls` 是独立的业务协议，服务注册与查询须精确匹配。Consumer 的本地监听、Producer 的目标套接字和 Node 传输都复用 UDP。两端 Agent 收到 `relay.ready` 后，在各自的 `UdpChannel` 上运行 OpenSSL DTLS 1.2。Asio 负责套接字和定时器，OpenSSL 的数据报 BIO 对保留记录所在的报文边界。Node 无需业务密钥，沿用 UDP 端口、转发、容量与限速，线路统计包含握手和加密开销。
 
-1. Consumer 作为客户端，Producer 作为服务端，复用 §6.1.3 的双向 X.509 校验。握手重传由 OpenSSL 定时器驱动。`DtlsChannel` 在建连期间复用一个定时器。握手阶段采用握手时限与总建立时限中较早的截止时间，服务请求和首次确认沿用总建立截止时间。到期时取消当前阶段的协程，等待在途收发结束后返回 `timed_out`。业务转发前释放该定时器。
+1. Consumer 作为客户端，Producer 作为服务端，复用 §6.1.3 的双向 X.509 校验。握手重传由 OpenSSL 定时器驱动。`DtlsChannel::handshake()` 和 `confirm()` 各自使用局部定时器。握手阶段采用握手时限与总建立时限中较早的截止时间，服务请求和首次确认沿用同一总建立截止时间。到期时取消当前阶段的协程，等待在途收发结束后返回 `timed_out`。
 2. 握手成功后，Consumer 在加密通道内发送 4 个零字节和完整服务名。Producer 核对服务名后才解析并连接目标 UDP 地址，再返回 4 个零字节。Consumer 在总建立时限内每 250 毫秒重试，收到确认后才发送缓存的首包。等待确认时丢弃先到的业务分片，保持本轮重试时间和总截止时间不变。Producer 进入转发后对重复请求只回复确认，不再使用建立期的截止时间。控制记录不交付给应用。
 3. 每份业务报文按 [RFC 6347 §4.1](https://www.rfc-editor.org/rfc/rfc6347.html#section-4.1) 的单记录明文上限 16,384 字节切分。每条记录的明文包含 §5.1.4 的 8 字节分片头和最多 16,376 字节数据，分片头随数据一起认证。非零序号区分业务和控制。空报文发送一条只有分片头的记录。单节点 65,499 字节和多节点 65,467 字节的上限均保留，最多用四条记录。
 4. 加密后每个 BIO 数据报独立走 §5.1.4 的分片流程。接收端先重组密文，再经 DTLS 认证解密，最后重组原始应用数据报。两层序号和双槽重组窗口各自独立。缺片不交付部分数据，不阻塞下一份完整报文。业务层不发送确认、不重传、不保证顺序。
@@ -1368,13 +1368,26 @@ Server CA 只签发 Node 证书，节点间 mTLS 和客户端对 Node 的校验�
 
 Node 证书同时具备 `serverAuth` 和 `clientAuth`。设备证书具有 `clientAuth`，能发布服务的 `producer` 和 `agent` 另具备 `serverAuth`。从已验证的唯一 SAN URI `urn:relayweave:<role>:<id>` 提取角色和 ID，与叶证书 SHA-256 指纹、到期时间组成 `PeerIdentity`。
 
-Node 按身份授权控制指令。`consumer` 限于 `consumer_services` 内的加密服务，`producer` 发布服务，`agent` 可兼任两者并使用明文服务，`dashboard` 可读取监控状态。`server.status.reported` 固定包含 `agents` 数组，按在线非 Dashboard 控制会话报告 `id`、`peer`、`connected_at`、`expires_at`，时间为 Unix 秒。设备数据仅用于实时展示。
+Node 按身份授权控制指令。`consumer` 仅可查询并请求 TLS / DTLS 服务，`producer` 发布服务，`agent` 可兼任两者并使用明文服务，`dashboard` 可读取监控状态。`server.status.reported` 固定包含 `agents` 数组，按在线非 Dashboard 控制会话报告 `id`、`fingerprint`、`peer`、`connected_at`、`expires_at`，时间为 Unix 秒。Node 用 `revocation_version` 报告已应用版本。
 
 #### 6.1.3 Agent 端到端身份与信任边界
 
-Forwarder 的业务 TLS 1.3 和 DTLS 1.2 共用本机控制证书及私钥，独立加载 Client CA，执行双向 X.509 认证并关闭会话恢复。Consumer 校验预期发布者 `peer_id`，Producer 在访问目标前核对角色、允许的服务和加密请求内的服务名。Node 能观察流量大小和时序、选择路由、断开业务，但没有 Agent 的密钥。
+Forwarder 的业务 TLS 1.3 和 DTLS 1.2 共用本机控制证书及私钥，独立加载 Client CA，执行双向 X.509 认证并关闭会话恢复。Consumer 校验预期发布者 `peer_id`，Producer 在访问目标前核对角色、设备 ID 和加密请求内的服务名。Node 能观察流量大小和时序、选择路由、断开业务，但没有 Agent 的密钥。
 
-Node 和 Agent 在会话所属执行域重载 `revoked.json`，按 ID 或证书指纹拒绝并清退命中会话。到期按系统时钟独立触发。详见[证书制作与部署](证书制作与部署.md)。
+发布端按 TLS / DTLS 服务的 `allowed_peer_ids` 核对证书设备 ID。省略时仅允许完整 `agent`，空数组拒绝所有设备，指定后仅允许列出的 `consumer` 或 `agent` 设备。Node 不持有服务白名单，未获授权的设备可能查到服务并建立临时中继，发布端会在连接实际目标前拒绝请求。
+
+吊销清单中设备 ID 和证书指纹合计最多 960 条。每条最多占 66 个 CBOR 字节，`server.identified` 中 `node_id` 和 `network_ports` 组成的对象编码后最多 2 KiB。加上命令和版本等字段，初始化、广播和管理回复都可放入一个 64 KiB 控制帧。其他控制消息沿用原有分片机制。
+
+设备控制连接完成双向 TLS 握手后，首条应用命令必须是 `server.identify {}`。Node 在 TLS 握手完成后立即检查当前吊销清单和 Master 同步状态，收到 `server.identify` 后再次检查，覆盖等待期间的策略变化。未初始化的连接不能注册、查询或打开服务。心跳由传输层独立处理。
+
+- `consumer`、`producer`、`agent` 都会收到 `params.revocations`。Agent 在传输线程应用初始清单，成功后才注册、发现服务。后续更新由 Node 通过同一连接主动推送，每次重连重新同步。
+- `dashboard` 收到节点信息和当前连接的 `dashboard_admin` 标志，不接收清单广播。看板通过监控连接发送管理请求，用 `request_id` 匹配响应。仅 Master 回环来源且证书 ID 匹配 `control.dashboard_admin_id` 的看板可以查询、修改清单。断线后不重放写入。
+
+Agent 和 Slave 在初始吊销清单应用完成后释放握手响应中的临时 JSON，再进入持续接收循环。后续校验使用已生效的策略。
+
+Master 串行校验变更，查询和更新均拒绝未知字段。清单内同一类型不允许重复条目，输出按设备 ID 和指纹分别排序。每次更新只生成一份清单快照，保存成功后用同一份快照广播并回复 Dashboard。查询和被拒绝的更新不触发广播。每个 Node 对一次广播只编码一次，直连业务设备和已加入的 Slave 共用不可变帧。
+
+Slave 与 Master 失联或保存策略失败时关闭已认证会话，重连时从 `cluster.joined` 的 `params.revocations` 同步。Node 和 Agent 按 ID 或证书指纹清退命中会话，证书到期按系统时钟独立触发。详见[证书制作与部署](证书制作与部署.md)。
 
 ### 6.2 身份校验与 SAN 规划规范
 
@@ -1390,7 +1403,7 @@ Master 先通过集群 mTLS 验证对端节点证书，再由 `ClusterRoom::avai
 
 | 通信通道 | 握手类型 | 客户端校验服务端的规则 | 服务端校验客户端的规则 |
 |---|---|---|---|
-| **Agent 对 Agent 业务** | TLS 1.3 / DTLS 1.2 | Client CA、服务端用途、角色及预期设备 ID | Client CA、客户端用途、角色和服务范围。两端检查有效期，Producer 必查吊销，Consumer 按本地清单配置检查。 |
+| **Agent 对 Agent 业务** | TLS 1.3 / DTLS 1.2 | Client CA、服务端用途、角色及预期设备 ID | Client CA、客户端用途、角色和服务白名单。两端检查有效期，两端均检查自动同步的吊销清单。 |
 | **Agent -> Node 控制面 (18443)** | mTLS | 校验 Server 证书由 `server-ca.pem` 签发；校验连接的目标 IP/域名匹配 Server 证书的 SAN 列表。 | 校验 Client 证书由 `client-ca.pem` 签发；检查证书未过期。 |
 | **Node -> Master 集群控制 (18447)** | mTLS | 校验 Master 证书由 `server-ca.pem` 签发；校验 Master 的 SAN。 | 要求 Slave 提供受 Server CA 信任的节点证书。成员标识另按 §6.2.1 检查。 |
 | **Node <-> Node 数据链路 (18448)** | 普通 TCP/UDP | 基于 Master 下发的 Token 和共享连接确认完成配对，数据面采用定长二进制帧头，不运行附加 TLS。 | 基于 Master 下发的 Token 和共享连接确认完成配对。 |
@@ -1736,7 +1749,6 @@ Node 与 Agent 共用可选的 `channel` 配置。握手、断开和心跳间隔
 | **`certificate.ca_file`** | 路径 | 必填 | Client CA 根证书路径。用于在控制端口（18443）校验接入 Agent 的客户端证书。 |
 | **`certificate.server_ca_file`** | 路径 | 必填 | Server CA 根证书路径。用于在集群控制端口（18447）上校验对端 Node 的身份。 |
 | **`certificate.revoked_file`** | 路径 | 必填 | 设备吊销清单。 |
-| **`consumer_services`** | 字符串数组 | 空 | 允许受限 Consumer 消费的加密服务。 |
 | **`certificate.certificate_chain`** | 路径 | 必填 | 本节点的 TLS 证书链文件。 |
 | **`certificate.private_key`** | 路径 | 必填 | 本节点的 TLS 私钥文件。部署权限见[证书制作与部署](证书制作与部署.md)。 |
 | **`cluster.role`** | 字符串 | `"master"` 或 `"slave"` | 集群角色。`master` 负责路径安装协调；`slave` 需配置连接 Master。 |
@@ -1747,6 +1759,7 @@ Node 与 Agent 共用可选的 `channel` 配置。握手、断开和心跳间隔
 | **`cluster.tcp_port`、`udp_port`** | 端口 | 必填 | NodeLink 端口，监听地址分别复用 `tcp.address`、`udp.address`。 |
 | **`control`、`tcp`、`udp` 下的 `address`、`port`** | 字符串、端口 | 必填 | 分别配置 Agent 控制、流式业务、数据报业务入口。 |
 | **`control.max_connections`、`tcp.max_setup_connections`** | 整数 | 省略时各 1024，显式值 1～1000 | 前者限制 Agent 控制连接，Master 还按相同数值单独限制集群连接。后者限制未绑定的业务 TCP 连接。 |
+| **`control.dashboard_admin_id`** | 设备 ID | 默认关闭 | 仅 Master 可配置，指定本机管理看板证书 ID。 |
 | **`control.max_services`、`max_services_per_session`** | 整数 | 默认 256、16，均为 1～256 | 单连接上限不能超过本机上限。 |
 | **`tcp.max_relays`、`udp.max_relays`** | 整数 | 必填，1～10000 | TCP 与 TLS 共用流式额度，UDP 与 DTLS 共用数据报额度。首末节点的多跳会话总数还受 `control.max_connections` 限制。每个节点的 `FlowProtocol` 最多管理 1000 条 Flow。 |
 | **`tcp.setup_timeout_ms`、`udp.setup_timeout_ms`** | 整数 | 默认 10000 | 对应业务的建立期限。TCP 还用该时长限制未绑定连接。 |
@@ -1801,7 +1814,7 @@ RelayAgent 负责声明导出的服务（`services`）或本地监听端口映�
     "connect_timeout_ms": 5000
   },
   "certificate": {
-    "revoked_file": "revoked.json",
+    "revoked_file": "agent-revoked.json",
     "business_ca_file": "certs/client-ca.pem",
     "ca_file": "certs/server-ca.pem",
     "certificate_chain": "certs/client.pem",
@@ -1867,7 +1880,7 @@ RelayAgent 负责声明导出的服务（`services`）或本地监听端口映�
 |---|---|---|
 | **`network_label`** | 字符串 | Node 地址选择标签，缺省 `default`，非空、精确匹配。 |
 | **`server.host` / `port`** | 字符串/整数 | 均必填。主控 Node 的连接地址和端口，示例端口为 18443。 |
-| **`certificate`** | 对象 | 必填 `ca_file`、`business_ca_file`、`certificate_chain`、`private_key`。`services` 非空时必填 `revoked_file`，纯 Consumer 可省略，省略时跳过本地清单加载和重载。可选的 `server_name` 控制 SNI，见 §6.2.1。 |
+| **`certificate`** | 对象 | 必填 `ca_file`、`business_ca_file`、`certificate_chain`、`private_key`。`services` 非空时必填 `revoked_file`，纯 Consumer 可省略，省略时自动使用 `<配置文件名>.revoked.json` 缓存。可选的 `server_name` 控制 SNI，见 §6.2.1。 |
 | **`reconnect.initial_delay_ms`、`max_delay_ms`** | 正整数 | 默认 500、10000。初始重连延迟不能超过最大延迟。 |
 | **`relay.open_timeout_ms`** | 正整数，默认 10000 | 单个业务会话从创建到业务 Ready 的总建立预算，各阶段不续期。 |
 | **`server.connect_timeout_ms`** | 正整数，默认 5000 | DNS/TCP 连接操作上限；业务连接同时受剩余总建立预算限制。 |
@@ -1877,7 +1890,7 @@ RelayAgent 负责声明导出的服务（`services`）或本地监听端口映�
 | **`routing.max_nodes`** | 整数 1～8 (默认 4) | 单条路径允许的最大 Node 数，含入口和目的节点。 |
 | **`services`** | 数组 (Producer 配置) | 最多 256 项，服务名唯一。每项必填 `name`、`target_host`、`target_port` 和 `protocol`。 |
 | **`forwards`** | 数组 (Consumer 配置) | 每项必填 `service`、`listen_address`、`listen_port` 和 `protocol`。TCP 与 TLS 共用监听地址和端口的去重范围，UDP 与 DTLS 共用另一组。 |
-| **`consumer_services`** | 字符串数组 | 允许受限 Consumer 消费的加密服务，默认空。 |
+| **`services[].allowed_peer_ids`** | 设备 ID 数组 | 仅适用于 TLS / DTLS。省略时仅允许完整 `agent`，空数组全部拒绝，非空时仅允许列出的 `consumer` 或 `agent`。 |
 | **`forwards[].peer_id`** | 字符串 | TLS 和 DTLS 必填 Producer 设备 ID，明文协议禁用。 |
 | **`forwards[].path`** | Node ID 数组 (默认 `[]`) | 可选完整优先路径，含入口与服务目的 Node；拓扑和探测判定可用时优先采用，否则自动选路。详见 §4.3.4。 |
 
@@ -1976,8 +1989,8 @@ Node 地址元数据统一为 `network_ports: [{label, address}, ...]`，遵守 
 | `0x05000002` | `TopologyReport` | `"topology.report"` | 节点向 Master 上报链路探测度量 |
 | `0x05000003` | `TopologyQuery` | `"topology.query"` | Agent/Dashboard 查询集群拓扑快照 |
 | `0x05000004` | `TopologySnapshot`| `"topology.snapshot"` | Master 返回全局拓扑图与质量矩阵 |
-| `0x06000001` | `ServerIdentify` | `"server.identify"` | 控制连接身份请求 |
-| `0x06000002` | `ServerIdentified` | `"server.identified"` | 控制连接身份确认 |
+| `0x06000001` | `ServerIdentify` | `"server.identify"` | 设备控制连接首条应用命令，参数为空对象 |
+| `0x06000002` | `ServerIdentified` | `"server.identified"` | 返回节点信息，非 Dashboard 设备同时收到吊销清单 |
 | `0x06000003` | `ServerLoad` | `"server.load"` | 节点负载查询 |
 | `0x06000004` | `ServerLoaded` | `"server.loaded"` | 节点负载回复 |
 | `0x06000005` | `ServerCluster` | `"server.cluster"` | 集群状态查询 |
@@ -1992,6 +2005,10 @@ Node 地址元数据统一为 `network_ports: [{label, address}, ...]`，遵守 
 | `0x07000005` | `ServiceLocated` | `"service.located"` | 返回服务所在的宿主 Node 信息 |
 | `0x07000006` | `ServiceList` | `"service.list"` | 服务列表查询 |
 | `0x07000007` | `ServiceListed` | `"service.listed"` | 服务列表回复 |
+| `0x08000001` | `RevocationQuery` | `"revocation.query"` | Dashboard 向 Master 查询清单，携带非零 `request_id` |
+| `0x08000002` | `RevocationUpdate` | `"revocation.update"` | 携带 `request_id`、当前 `version`、`action`（disable、enable、revoke、unrevoke）和 `value`（ID 或指纹） |
+| `0x08000003` | `RevocationSnapshot` | `"revocation.snapshot"` | 向下游推送完整 `policy` |
+| `0x08000004` | `RevocationResult` | `"revocation.result"` | 回复 `request_id`、当前 `policy` 和可选 `error`。无管理权限的看板只收到请求号和错误，监控连接保留。 |
 
 ---
 

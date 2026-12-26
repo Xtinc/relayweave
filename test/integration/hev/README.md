@@ -35,14 +35,14 @@ unshare -Urnm python3 test/integration/hev/interop.py build "$work/hev/bin/hev-s
 - mapdns 使用 `198.18.0.2:53`、`100.64.0.0/10`、10000 个缓存槽。
   直接向虚拟 DNS 查询 `his.hospital.test` 两次，检查映射稳定且出口尚未收到查询。
   AAAA 查询没有合成记录。生产环境需另行核对地址冲突和应用的 DNS 使用方式。
-- Consumer 将本地 1080 转发至 `lly-sock5` 的 `tls` 服务，Producer 连接出口
+- Consumer 将本地 1080 转发至 `lly-sock5` 的 `tls` 服务，Producer 通过 `allowed_peer_ids` 授权 `test-consumer` 并连接出口
   `127.0.0.1:11080`。目标白名单只允许回环地址的 8080 和 8443，禁止 UDP ASSOCIATE。
   通过 Fake-IP 发起一次 HTTP 和 8 次 HTTPS 请求（并发度 4），校验 Host 和测试域名证书。
   断言出口日志保留目标域名且只有出口 DNS 收到真实 A 查询。原始 Fake-IP 不在白名单中。
 - 分别向 Fake-IP 的 UDP 443、UDP 53 和虚拟 DNS 的 UDP 5353 发送报文。
   检查无回复、隔离网络的 TCP ActiveOpens 计数变化和随后 mapdns 仍然可用。
   原版应有新增 TCP 建连，补丁版应为零。丢弃不产生 ICMP 拒绝回复。
-- 两端 Agent 分别使用独立的 Consumer 和 Producer 证书。Consumer 校验 `peer_id`。在 Producer 禁用该设备并发送 SIGHUP，验证新 HTTPS 连接失败。
+- 两端 Agent 分别使用独立的 Consumer 和 Producer 证书。Consumer 校验 `peer_id`。通过 Dashboard 证书在 Master 禁用该设备，等待 Producer 自动同步，验证新 HTTPS 连接失败。
 
 在本次 Linux arm64 实测中，两版均完成 HTTP 和 HTTPS，出口各收到一次 A 查询。
 三次额外 UDP 发送在原版触发 12 次 TCP 主动建连，在补丁版触发 0 次。

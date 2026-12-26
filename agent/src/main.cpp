@@ -1,7 +1,7 @@
 #include "relay_agent.h"
 #include "relayweave_version.h"
 #include "xfr_channel.h"
-#include "runtime_signals.h"
+#include <csignal>
 #include <algorithm>
 #include <cstdio>
 #include <future>
@@ -60,7 +60,8 @@ int main(int argc, char *argv[])
         PROXY_INFO_PRINT("Agent device=%s", identity.id.c_str());
 
         RelayAgent agent(control_io, transfer_io, ssl_context, std::move(config));
-        RuntimeSignals signals(signal_io, transfer_io, [&] { agent.reload_revocations(); });
+        asio::signal_set signals(signal_io, SIGINT, SIGTERM);
+        auto signal = signals.async_wait(asio::use_future);
         std::exception_ptr failure;
         auto control_work = asio::make_work_guard(control_io);
         auto transfer_work = asio::make_work_guard(transfer_io);
@@ -99,6 +100,7 @@ int main(int argc, char *argv[])
             if (!failure)
             {
                 signal_io.run();
+                signal.get();
             }
         }
         catch (...)

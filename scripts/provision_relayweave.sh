@@ -266,7 +266,6 @@ fi
 for file in "${deployed_files[@]}"; do
     destination=$destination_cert_dir/$file
     if [[ "$certificate_action" == remove ]]; then
-        # Keep the Node/client shared CA when both identities use this directory.
         other_identity=client
         [[ "$role" == node ]] || other_identity=server
         if [[ "$file" == *-ca.pem && ( -e "$destination_cert_dir/$other_identity.pem" ||

@@ -7,8 +7,7 @@
   "certificate": {
     "ca_file": "dashboard-certs/server-ca.pem",
     "certificate_chain": "dashboard-certs/client.pem",
-    "private_key": "dashboard-certs/client.key",
-    "server_name": "203.0.113.10"
+    "private_key": "dashboard-certs/client.key"
   },
   "channel": {
     "handshake_timeout_ms": 5000

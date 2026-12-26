@@ -7,9 +7,8 @@
     "port": 18443,
     "connect_timeout_ms": 5000
   },
-  "consumer_services": ["lly-sock5"],
   "certificate": {
-    "revoked_file": "revoked.json",
+    "revoked_file": "agent-revoked.json",
     "business_ca_file": "certs/client-ca.pem",
     "ca_file": "certs/server-ca.pem",
     "certificate_chain": "certs/client.pem",
@@ -27,6 +26,7 @@
       "name": "lly-sock5",
       "target_host": "127.0.0.1",
       "target_port": 11080,
+      "allowed_peer_ids": ["phone-042", "admin-laptop"],
       "protocol": "tls"
     },
     {

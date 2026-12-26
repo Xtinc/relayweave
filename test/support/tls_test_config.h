@@ -23,6 +23,13 @@ inline constexpr TLSChannelConfig cluster{
     .heartbeat_timeout = 2s,
 };
 
+inline asio::awaitable<void> identify(TLSChannel &channel)
+{
+    channel.send(CtrlMessage{CtrlCommand::ServerIdentify, njson::object()});
+    if ((co_await channel.async_receive(2s)).type() != CtrlCommand::ServerIdentified)
+        throw std::runtime_error("Expected server.identified");
+}
+
 inline asio::awaitable<void> expect_closed(TLSChannel &channel, std::chrono::steady_clock::duration timeout)
 {
     try

@@ -21,6 +21,7 @@ inline asio::awaitable<std::shared_ptr<TLSChannel>> connect_control(asio::ssl::c
                                   asio::cancel_after(1s, asio::use_awaitable));
     auto channel = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::C, test_tls::fast);
     co_await channel->start("127.0.0.1");
+    co_await test_tls::identify(*channel);
     co_return channel;
 }
 

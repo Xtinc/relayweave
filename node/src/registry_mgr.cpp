@@ -56,17 +56,35 @@ void RegistryMgr::authenticate(SessionId id, std::shared_ptr<const PeerIdentity>
     entry.connected_at = std::chrono::system_clock::now();
 }
 
-void RegistryMgr::disconnect_revoked(const Revocations &revocations)
+void RegistryMgr::publish_revocations(const Revocations &policy, const SharedControlFrame &frame)
 {
     for (const auto &[id, entry] : sessions_)
     {
-        if (!entry.identity || !revocations.denied(*entry.identity))
+        if (!entry.identity)
             continue;
         if (auto session = entry.session.lock())
         {
-            PROXY_INFO_PRINT("Control revoked device=%s", entry.identity->id.c_str());
-            session->abort();
+            if (policy.denied(*entry.identity))
+            {
+                PROXY_INFO_PRINT("Control revoked device=%s", entry.identity->id.c_str());
+                session->abort();
+            }
+            else if (entry.identity->role != PeerRole::Dashboard)
+                session->send_packed(frame);
         }
+    }
+}
+
+void RegistryMgr::disconnect_authenticated()
+{
+    // In-flight handshakes check policy_ready() before admission. Aborting one here
+    // would incorrectly count the Master disconnect as a client authentication failure.
+    for (const auto &[_, entry] : sessions_)
+    {
+        if (!entry.identity)
+            continue;
+        if (auto session = entry.session.lock())
+            session->abort();
     }
 }
 
@@ -80,6 +98,7 @@ njson RegistryMgr::agent_report() const
         if (auto session = entry.session.lock())
         {
             report.push_back({{"id", entry.identity->id}, {"peer", session->peer()},
+                              {"fingerprint", entry.identity->fingerprint},
                               {"connected_at", std::chrono::system_clock::to_time_t(entry.connected_at)},
                               {"expires_at", std::chrono::system_clock::to_time_t(entry.identity->expires_at)}});
         }

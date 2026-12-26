@@ -42,7 +42,10 @@ Forwarder 拥有长期本地监听和业务容器，AgentSession 统一一次 TC
 UDP 和 DTLS 的 Consumer 按双向业务空闲超时回收关联（默认 60 秒），所有监听器共用 UDP 建立并发上限（代码固定为 100 个）；受限的新客户端报文直接丢弃。
 单跳和多跳 TCP/TLS 均保留双向半关闭，UDP 和 DTLS 单节点用户载荷上限为 65499 字节、多节点为 65467 字节；服务限速和统计保留在端点，
 共享通道、路径事务、数据热路径和生命周期统一见 [RelayWeave 设计](docs/RelayWeave设计.md)。
-两端 Agent 分别用 TLS 1.3 和 DTLS 1.2 为字节流和数据报提供双向 X.509 认证与加密。每台设备使用独立私钥，Consumer 在 `forwards[].peer_id` 指定预期 Producer ID。Node 只转发这些业务的密文。Node 和发布服务的 Agent 必须配置 `certificate.revoked_file` 并部署[吊销清单](revoked.example.json)。纯 Consumer 可省略该字段。受限 Consumer 可访问的加密服务由入口 Node 和 Producer 的 `consumer_services` 共同限定，默认拒绝。
+两端 Agent 分别用 TLS 1.3 和 DTLS 1.2 为字节流和数据报提供双向 X.509 认证与加密。每台设备使用独立私钥，Consumer 在 `forwards[].peer_id` 指定预期 Producer ID。Node 只转发这些业务的密文。Node 和发布服务的 Agent 必须配置 `certificate.revoked_file` 并部署[吊销清单](revoked.example.json)。纯 Consumer 可省略该字段，首次连接自动创建缓存。Master 保存并分发清单，Node 和 Agent 连接时自动同步。可通过[本机 Dashboard](dashboard/README.md#启用集中吊销)管理吊销。
+
+发布端 Agent 通过每个 TLS / DTLS 服务的 `allowed_peer_ids` 授权。省略时只允许完整 `agent`，空数组拒绝所有设备，指定后仅允许列出的 `consumer` 或 `agent` 设备。详见[证书与授权](docs/证书制作与部署.md)。管理看板请使用[独立 TLS 发布配置](agent/agent.dashboard.example.json)，看板主机不部署通用 Proxy。
+
 TCP/TLS 共用 Node 的 `tcp` 入口，UDP/DTLS 共用 `udp` 入口及相应容量、限速。
 启用 DTLS 时，双方分别将 `services[].protocol` 和 `forwards[].protocol` 设为 `"dtls"`，服务名保持一致。本地应用与目标仍使用普通 UDP。业务包保留边界，允许丢包、乱序，丢失后不重传。
 编译需要 OpenSSL 3.2+。默认 `OPENSSL_USE_STATIC_LIBS=ON`，直接从 `vendor/openssl-<版本>/` 中已有的源码构建静态库，通过 Perl Configure/Make 编译，产物保存在构建目录；关闭 zlib/zstd/Brotli 压缩支持，无需安装或链接这些压缩库。设置 `-DOPENSSL_USE_STATIC_LIBS=OFF` 时，直接使用系统 OpenSSL 动态库，不构建 vendor 源码；系统版本低于 3.2 时配置失败。详见[构建环境](docs/RelayWeave打包与安装.md#2-构建环境)。Node/Agent 须统一升级。
