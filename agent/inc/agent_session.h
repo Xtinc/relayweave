@@ -10,7 +10,7 @@
 class Forwarder;
 
 // State and coroutine entry points belong to Forwarder's transfer executor.
-class AgentSession
+class AgentSession : public std::enable_shared_from_this<AgentSession>
 {
   public:
     AgentSession(Forwarder &owner, std::uint64_t request, ServiceKey service, std::string destination,
@@ -78,6 +78,8 @@ class AgentSession
     void install_endpoint(const njson &params);
     void handle(CtrlCommand command, const njson &params);
     void fail(std::string cause);
+    /** @brief Check the signed peer on transfer_io and arm expiry before service exchange. */
+    void authorize(PeerIdentity identity);
     void close_io();
     void throw_if_cancelled() const;
     asio::awaitable<void> attach();
@@ -116,6 +118,10 @@ class AgentSession
     using Data = std::variant<StreamData, DatagramData>;
     Data data;
     asio::steady_timer changed;
+    /** @brief Borrowed from the immutable forward configuration. */
+    std::string_view expected_peer;
+    std::optional<PeerIdentity> peer;
+    std::optional<asio::system_timer> expiry;
     Phase phase = Phase::Opening;
     bool node_closed = false;
     std::string reason;

@@ -2,12 +2,10 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
 from pathlib import Path
-import secrets
 import signal
 import socket
 import socketserver
@@ -125,50 +123,51 @@ def exercise(args, tmp, stack):
         stack.callback(stop, proc)
         return proc
 
-    password = secrets.token_hex(32)
-    accounts = tmp / "accounts.json"
-    user = dict(username="device", password_sha256=hashlib.sha256(password.encode()).hexdigest())
-    accounts.write_text(json.dumps(dict(users=[user])))
+    revoked = tmp / "revoked.json"
+    revoked.write_text((ROOT / "test/data/revoked.json").read_text())
     listener = dict(address=LOCAL, port=11080, allow_udp=False,
                     allowed_targets=[dict(address=LOCAL, port=port) for port in (8080, 8443)])
-    if not args.anonymous:
-        listener["auth_file"] = accounts.name
     (tmp / "proxy.json").write_text(json.dumps(dict(proxy={}, socks5=listener)))
     # Only the Proxy sees the private DNS server. No host configuration is modified.
     (tmp / "resolv.conf").write_text("nameserver 127.0.0.54\n")
-    proxy = start("proxy", "unshare", "-m", "sh", "-ec",
+    start("proxy", "unshare", "-m", "sh", "-ec",
                   'mount --bind resolv.conf /etc/resolv.conf; exec "$@"', "proxy",
                   args.build / "proxy/relayweave-proxy", "proxy.json")
 
     for name in ("node", "producer", "consumer"):
         role = "node" if name == "node" else "agent"
         config = json.loads((ROOT / role / f"{role}.example.json").read_text())
-        identity = "server" if role == "node" else "client"
+        identity = "server" if role == "node" else name
         prefix = str(ROOT / "test/data/tls_channel_test_")
         config["certificate"] = dict(certificate_chain=prefix + identity + ".pem",
                                      private_key=prefix + identity + ".key", ca_file=prefix + "ca.pem")
+        if name != "consumer":
+            config["certificate"]["revoked_file"] = "revoked.json"
         if role == "node":
             config["network_ports"][0]["address"] = LOCAL
             config["certificate"].update(server_ca_file=prefix + "ca.pem", ca_file=prefix + "client_ca.pem")
         else:
+            config["certificate"]["business_ca_file"] = prefix + "client_ca.pem"
             config["server"]["host"] = LOCAL
             config["services"] = [s for s in config["services"] if name == "producer" and s["name"] == "lly-sock5"]
             if name == "consumer":
-                config["forwards"] = [dict(service="lly-sock5", protocol="tls",
+                config["forwards"] = [dict(service="lly-sock5", protocol="tls", peer_id="test-producer",
                                            listen_address=LOCAL, listen_port=1080)]
         (tmp / (name + ".json")).write_text(json.dumps(config))
-        start(name, args.build / role / ("relayweave-" + role), name + ".json")
+        proc = start(name, args.build / role / ("relayweave-" + role), name + ".json")
+
+        if name == "producer":
+            producer = proc
 
     def ready():
         try:
             with socket.create_connection((LOCAL, 1080), timeout=2) as sock:
                 sock.sendall(b"\x05\x02\x00\x02")
-                return sock.recv(2, socket.MSG_WAITALL) == (b"\x05\x00" if args.anonymous else b"\x05\x02")
+                return sock.recv(2, socket.MSG_WAITALL) == b"\x05\x00"
         except OSError:
             return False
 
     wait_until(ready)
-    credentials = "" if args.anonymous else f"  username: device\n  password: '{password}'\n"
     (tmp / "hev.yml").write_text(f"""tunnel:
   name: rwtest
   mtu: 1500
@@ -178,7 +177,7 @@ socks5:
   port: 1080
   pipeline: false
   udp: 'off'
-{credentials}mapdns:
+mapdns:
   address: 198.18.0.2
   port: 53
   network: 100.64.0.0
@@ -201,7 +200,7 @@ socks5:
     wait_until(lambda: "Proxy [x] socks5" in proxy_log.read_text())
     audit = [line for line in proxy_log.read_text().splitlines() if f"target={NAME}:" in line]
     assert dns.lookups and audit
-    assert all((" user=" not in line if args.anonymous else " user=device " in line) for line in audit)
+    assert "device=test-consumer" in (tmp / "producer.log").read_text()
     print(f"HTTP + 8 HTTPS requests with hostname validation, {dns.lookups} private A lookup(s) at Proxy")
     # No other network users exist here. Upstream 'off' still creates a TCP SOCKS session.
     before = active_opens()
@@ -216,23 +215,11 @@ socks5:
     delta = active_opens() - before
     print(f"Non-mapdns UDP -> {delta} new TCP active opens (stock={args.stock})")
     assert (delta > 0) == args.stock and lookup(1) == ip and hev.poll() is None
-    if not args.anonymous:
-        accounts.write_text('{"users":[{"password_sha256":"' + password)
-        proxy.send_signal(signal.SIGHUP)
-        wait_until(lambda: "SOCKS5 reload failed" in proxy_log.read_text())
-        log = proxy_log.read_text()
-        assert any("[ERR]" in line and "reason=Invalid JSON" in line for line in log.splitlines())
-        assert password not in log and user["password_sha256"] not in log
-        request(ip, 8443, client)
-        accounts.write_text('{"users":[]}')
-        proxy.send_signal(signal.SIGHUP)
-        wait_until(lambda: "credentials reloaded" in proxy_log.read_text())
-        try:
-            request(ip, 8443, client)
-        except (ssl.SSLError, ConnectionResetError):
-            print("Revoked device rejected")
-        else:
-            raise AssertionError("Revoked device still connected")
+    revoked.write_text(json.dumps(dict(version=2, disabled_ids=["test-consumer"], revoked_fingerprints=[])))
+    producer.send_signal(signal.SIGHUP)
+    wait_until(lambda: "Revocations loaded version=2" in (tmp / "producer.log").read_text())
+    assert not ready() and producer.poll() is None
+    print("Revoked device rejected by Producer")
 
 
 if __name__ == "__main__":
@@ -240,7 +227,6 @@ if __name__ == "__main__":
     parser.add_argument("build", type=lambda path: Path(path).resolve())
     parser.add_argument("hev", type=lambda path: Path(path).resolve())
     parser.add_argument("--stock", action="store_true")
-    parser.add_argument("--anonymous", action="store_true")
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
         try:

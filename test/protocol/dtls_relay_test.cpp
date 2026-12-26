@@ -1,6 +1,6 @@
 #include "dtls_channel.h"
 #include "platform.h"
-#include "test_data.h"
+#include "tls_credentials.h"
 #include "tls_channel.h"
 #include <future>
 #include <iostream>
@@ -20,15 +20,6 @@ void require(bool ok, const char *why)
     }
 }
 
-asio::ssl::context identity()
-{
-    asio::ssl::context source(asio::ssl::context::tls);
-    const auto base = test_data::directory() / "tls_channel_test_client";
-    source.use_certificate_chain_file(base.string() + ".pem");
-    source.use_private_key_file(base.string() + ".key", asio::ssl::context::pem);
-    return make_dtls_context(source);
-}
-
 /** @brief A loopback datagram relay with deterministic packet loss between two genuine DTLS endpoints. */
 struct Fixture
 {
@@ -38,13 +29,14 @@ struct Fixture
     udp::socket server{io, loopback};
     udp::socket left{io, loopback};
     udp::socket right{io, loopback};
-    asio::ssl::context context = identity();
+    asio::ssl::context client_context = test_tls::business("consumer", RelayProtocol::Dtls);
+    asio::ssl::context server_context = test_tls::business("producer", RelayProtocol::Dtls);
     UdpChannel outbound;
     UdpChannel inbound;
-    DtlsChannel consumer{context, outbound, false, "echo"};
+    DtlsChannel consumer{client_context, outbound, false, "echo"};
     DtlsChannel producer;
 
-    explicit Fixture(std::string_view service = "echo") : producer(context, inbound, true, service)
+    explicit Fixture(std::string_view service = "echo") : producer(server_context, inbound, true, service)
     {
         client.connect(left.local_endpoint());
         left.connect(client.local_endpoint());
@@ -133,9 +125,9 @@ struct Fixture
         return wire;
     }
 
-    void connect()
+    void connect(bool drop_hello = false)
     {
-        auto c = request(Clock::now() + 3s);
+        auto c = request(Clock::now() + 3s, drop_hello);
         left.send(asio::buffer(confirm()));
         finish(c);
     }
@@ -244,7 +236,7 @@ void minimum_mtu()
     f.outbound.configure(DatagramHeader::encode(42), LnkFrameHeader::maximum_payload);
     f.inbound.configure(DatagramHeader::encode(42), LnkFrameHeader::maximum_payload);
     f.fragment();
-    f.connect();
+    f.connect(true);
 
     const BytesBuf maximum(LnkFrameHeader::maximum_payload, 0x5a);
     const auto fragments = f.send(maximum);

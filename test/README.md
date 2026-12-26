@@ -12,7 +12,7 @@
 | `route/` | 链路质量、路径算法、DNS 探测生命周期、真实 ICMP | `routing`，真实 ICMP 另标 `icmp` |
 | `agent/` | Agent/Session/Forwarder 生命周期、唯一主控制连接、路由组装和缓存 | `agent`，路由相关另标 `routing` |
 | `node/` | 配置/统计、服务注册与会话注销、启动停止、集群控制、共享 NodeLink、Flow、UDP session 路由、拓扑 | `node`，集群相关另标 `cluster` |
-| `proxy/` | HTTP、CONNECT、SOCKS5 TCP/UDP、RFC 1929 认证和吊销、报文边界与关联隔离、配置默认值和容量上限、408/504 超时、停止与监听回滚。Linux 非共享库构建另测 DNS 合并、独立超时和双栈回退 | `proxy`、`unit`、`integration` |
+| `proxy/` | HTTP、CONNECT、SOCKS5 TCP/UDP、无认证协商和出口访问策略、报文边界与关联隔离、配置默认值和容量上限、408/504 超时、停止与监听回滚。Linux 非共享库构建另测 DNS 合并、独立超时和双栈回退 | `proxy`、`unit`、`integration` |
 | `integration/` | 单/多节点 TCP/TLS/UDP/DTLS、恢复、迁移及 Proxy 完整链路 | `end_to_end`、`integration` |
 | `deployment/` | Deb 维护脚本与依赖、CPack ZIP 布局、签发与加密备份、证书安装及回滚 | `deployment`、`integration` |
 | `tools/` | ICMP/TLS 手动诊断、真实 Dashboard 服务 smoke | 手动运行，不注册 CTest |
@@ -100,7 +100,7 @@ cmake --build build --target relayweave_agent relayweave_node
 python3 test/integration/path_mtu_chain.py build
 ```
 
-四段 veth 链路的初始 MTU 依次为 1500、1400、1300、1500。脚本检查两个中继段双向报文的实际 IPv4 长度，并在重组前丢弃 IP 分片。将两段 NodeLink 都调至 1500 后，保持原 UDP 会话活跃，跨过一次周期刷新，检查纯 Producer 向主节点发出的普通 Echo 和 1500 字节刷新包，验证原会话仍发 1300 字节的包，新会话采用 1500 字节。随后将第二段降至 1100，刷新后再次建立 UDP 会话并验证报文大小。全程保留原 TLS 连接并检查双向数据完整性。
+四段 veth 链路的初始 MTU 依次为 1500、1400、1300、1500。脚本检查两个中继段双向报文的实际 IPv4 长度，并在重组前丢弃 IP 分片。将两段 NodeLink 都调至 1500 后，保持原 UDP 会话活跃，跨过一次周期刷新，检查纯 Producer 向主节点发出的普通 Echo 和 1500 字节刷新包，验证原会话仍发 1300 字节的包，新会话采用 1500 字节。随后将第二段降至 1100，刷新后再次建立 UDP 会话并验证报文大小。全程保留原 TLS 连接并检查双向数据完整性。另用独立设备证书在 1300 和 1100 两个 MTU 下建立三跳 DTLS 会话，验证双向长度和完整性。
 
 ## 回归边界与整理原则
 
@@ -133,8 +133,8 @@ python3 test/integration/path_mtu_chain.py build
 - 单节点集成（`relay_integration`）：前半段直接验证控制连接，后半段构造 Agent 做端到端转发。TCP 精确计数在同一有限期限内查询，客户端收包不作为发送完成计费的同步屏障。
 - Agent UDP（`forwarder`、`udp_relay_integration`、`relay_paths`）：单次首包与空首包缓存、建立期间后续包丢弃；同 IP 不同端口、不同 IP、多个监听器与多跳的独立会话及延迟回包；建立并发上限、建立超时、双向 idle、服务变更和停止排空。
 - `udp_relay` 验证双向分片大小固定、首包为业务分片及单字节末片。通过回环套接字检查乱序与重复、超长和无效分片、空包和单片直通、序号回绕、长时间只发小包后恢复分片、两个大报文交错分片按收齐顺序交付、第三个大报文淘汰最旧重组，以及连续缺片后立即交付 131 片的最大报文。
-- `dtls_relay` 使用真实回环 UDP 与双向 RPK。丢弃首个 ClientHello 和服务确认，检查早到业务包不改变重试和超时，跨片发送不重置截止时间。Linux 还用本地数据报套接字填满发送队列，验证握手、服务请求重试、首次确认受阻时的超时和主动取消，以及转发后迟到确认与分片发送的缓冲隔离。数据阶段覆盖密文篡改、重放、记录逆序、缺片后继续交付、最低 MTU 下 132 片重组和超限拒绝。
-- `dtls_relay_integration` 与 `udp_relay_integration` 复用同一组单节点场景，覆盖 16,376 和 16,377 字节记录边界、最大报文、空包、多客户端和空闲回收。`relay_paths` 覆盖多跳和路径回退。运行 `ctest --test-dir build -R 'dtls|udp_relay|tls_rpk|relay_paths' --output-on-failure` 可复测。基准 `benchmark_udp_relay` 同时输出 UDP、DTLS 往返和饱和负载结果，DTLS 握手与服务确认另计。
+- `dtls_relay` 使用真实回环 UDP 与双向 X.509。丢弃首个 ClientHello 和服务确认，检查早到业务包不改变重试和超时，跨片发送不重置截止时间。Linux 还用本地数据报套接字填满发送队列，验证握手、服务请求重试、首次确认受阻时的超时和主动取消，以及转发后迟到确认与分片发送的缓冲隔离。数据阶段覆盖密文篡改、重放、记录逆序、缺片后继续交付、最低 MTU 下 132 片重组和超限拒绝。
+- `dtls_relay_integration` 与 `udp_relay_integration` 复用同一组单节点场景，覆盖 16,376 和 16,377 字节记录边界、最大报文、空包、多客户端和空闲回收。`relay_paths` 覆盖多跳和路径回退。运行 `ctest --test-dir build -R 'dtls|udp_relay|tls_x509|relay_paths' --output-on-failure` 可复测。基准 `benchmark_udp_relay` 同时输出 UDP、DTLS 往返和饱和负载结果，DTLS 握手与服务确认另计。
 - UDP 复制：零长度、4097 字节及最大合法载荷双向保持原样；短头、错误 session、超限包丢弃后仍能处理后续包；两侧 I/O 失败都能排空。`udp_session_routing` 在有界期限内查询精确计数，不将客户端收包当作发送完成统计的屏障；成功和断言失败都先排空 Node 再退出执行器线程，保留原始错误；活动会话的空取消原因不会被后续非空取消或清理错误覆盖。
 - Flow 流控（`lnk_flow_control`）：按本地 TCP 准入、数量上限、UDP 丢包、信用批次、真实 wire 和三跳恢复归类。
   空、1 字节及 257 字节 DATA 按实际长度分配，在三跳双向连续发送超过初始窗口，验证信用扣还、本地占额释放、DATA/FIN 顺序与排空。
@@ -161,8 +161,9 @@ python3 test/integration/path_mtu_chain.py build
 - 多节点 UDP：65467 字节载荷在共享 Link 和多跳路径中双向完整转发；65468 字节在接入时丢弃；最大长度的非法帧不会妨碍后续合法帧；各处队列满立即丢包，不创建 stream 状态或消费确认。
 - 单节点 TLS 和多节点 TCP/TLS：请求半关闭后，服务方仍能完整返回超过两个最大 DATA 载荷的连续字节流，并正常传递反向 EOF。
 - 流式控制绑定：真实 AgentPeer、角色和票据授权，明文数据 socket 只下发连接编号；错角色控制会话不能占用另一角色，重复请求幂等，非法编号不关闭健康控制会话。关闭未绑定 socket 或 Node 停止后回收接入容量。
-- RPK 认证（`tls_rpk`）：共享原客户端密钥的双向握手、TLS 1.3 与 DTLS 1.2 临时密钥交换、正反向错钥与客户端缺钥拒绝、禁止 X.509 回退；控制 mTLS 另由原测试覆盖。
-- TLS 1.3 双向 RPK：DATA/FIN 业务半关闭、反向排空；未收到业务 FIN 的异常截断及非法长度必须失败并排空对向。
+- `tls_x509` 验证独立客户端和服务端证书的 TLS 1.3 与 DTLS 1.2 握手，以及错误 CA、缺少客户端证书和错误 EKU 拒绝。
+- `device_identity` 运行真实 Node 与 Agent，验证启动时的证书角色和有效期检查、服务范围、Producer ID、纯 Consumer 可选清单、吊销、重载失败和证书到期断连。
+- TLS 1.3 双向 X.509：DATA/FIN 业务半关闭、反向排空；未收到业务 FIN 的异常截断及非法长度必须失败并排空对向。
 - 限速与计数：快路径不能重复扣费，失败试扣不能吃掉令牌，预留债务必须累积，空包与无限速不等待；并发计数/采样不丢字节，计数溢出饱和。
 - 控制与生命周期：并发/重复停止、取消后排空、超时、旧 request/epoch、断线恢复、服务迁移及对象释放继续保留独立回归。
 - Relay 数量准入同时验证入口/出口共用多跳额度、关闭未排空仍占用额度、排空后恢复，以及多跳数量上限不限制单跳准入；TCP/TLS 共用流式额度，UDP/DTLS 共用数据报额度。

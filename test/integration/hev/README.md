@@ -21,7 +21,6 @@ git -C "$work/hev" apply "$PWD/test/integration/hev/mapdns-only.patch"
 make -C "$work/hev" -j2
 unshare -Urnm python3 test/integration/hev/interop.py build "$work/stock" --stock
 unshare -Urnm python3 test/integration/hev/interop.py build "$work/hev/bin/hev-socks5-tunnel"
-unshare -Urnm python3 test/integration/hev/interop.py build "$work/hev/bin/hev-socks5-tunnel" --anonymous
 ```
 
 上游版本锁定了四个子模块。只在外部源码目录应用测试补丁。补丁为 `socks5.udp` 增加
@@ -43,8 +42,7 @@ unshare -Urnm python3 test/integration/hev/interop.py build "$work/hev/bin/hev-s
 - 分别向 Fake-IP 的 UDP 443、UDP 53 和虚拟 DNS 的 UDP 5353 发送报文。
   检查无回复、隔离网络的 TCP ActiveOpens 计数变化和随后 mapdns 仍然可用。
   原版应有新增 TCP 建连，补丁版应为零。丢弃不产生 ICMP 拒绝回复。
-- 默认运行使用随机设备密码，随后清空账号表并发送 SIGHUP，验证下一次 HTTPS 建连失败。
-  `--anonymous` 单独验证原有无认证入口。
+- 两端 Agent 分别使用独立的 Consumer 和 Producer 证书。Consumer 校验 `peer_id`。在 Producer 禁用该设备并发送 SIGHUP，验证新 HTTPS 连接失败。
 
 在本次 Linux arm64 实测中，两版均完成 HTTP 和 HTTPS，出口各收到一次 A 查询。
 三次额外 UDP 发送在原版触发 12 次 TCP 主动建连，在补丁版触发 0 次。

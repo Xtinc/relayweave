@@ -6,7 +6,7 @@
 |---|---|---|
 | `business_benchmark.cpp` / `benchmark_business` | 应用经 Consumer Agent、单个 Node、Producer Agent 访问目标 | 首次往返、TCP/TLS 双向吞吐和应用 EOF、UDP 往返分位数 |
 | `tcp_relay_benchmark.cpp` / `benchmark_tcp_relay` | TCP relay 相对直连的转发成本；1400 B / 32 KiB 块 | 双向业务吞吐、块/秒、CPU 时间；直连使用相同生成与校验逻辑 |
-| `tls_relay_benchmark.cpp` / `benchmark_tls_relay` | 两端生产 `relay_tls` 的 TCP ↔ TLS 1.3 RPK ↔ TCP 成本 | 双向业务吞吐、CPU 时间；握手单独计时，记录协商版本和密码套件 |
+| `tls_relay_benchmark.cpp` / `benchmark_tls_relay` | 两端生产 `relay_tls` 的 TCP ↔ TLS 1.3 X.509 ↔ TCP 成本 | 双向业务吞吐、CPU 时间；握手单独计时，记录协商版本和密码套件 |
 | `udp_relay_benchmark.cpp` / `benchmark_udp_relay` | 两端分片封装与重组的往返成本（1400 B / 4096 B）和双向饱和负载（1400 B） | RTT p50/p95/p99、发包/转发 pps、业务吞吐、各方向接收量、丢包率、乱序数 |
 | `flow_benchmark.cpp` / `benchmark_flow` | Flow 复用与多跳转发的开销 | 终点吞吐、每流发送等待 p50/p95/p99、CPU、RSS、各节点逻辑窗口占用与池释放状态 |
 | `congestion_benchmark.cpp` / `benchmark_congestion` | 带宽降低、恢复与单流暂停时的信用流控及背压能力 | 稳态吞吐、收敛时间、超额字节、公平性、健康流进展、缓存上限与排空 |
@@ -48,7 +48,7 @@ build-flow-perf/benchmark/benchmark_business --iterations 1024 --repeats 3 \
 
 | JSON 用例后缀 | 计时范围与校验 |
 |---|---|
-| `first_reply` | 从 TCP 连接或 UDP 首包开始，目标收到并校验 64 字节请求，应用收到并校验 64 字节回复后结束。包含选路、建流、接入和目标访问。TLS 还包括双向 RPK 握手和加密服务名确认，UDP 包括首包缓存与分片协商。 |
+| `first_reply` | 从 TCP 连接或 UDP 首包开始，目标收到并校验 64 字节请求，应用收到并校验 64 字节回复后结束。包含选路、建流、接入和目标访问。TLS 还包括双向 X.509 握手和加密服务名确认，UDP 包括首包缓存与分片协商。 |
 | `duplex` | TCP/TLS 各方向并发传输 `iterations` 个 32 KiB 业务块。按序号、方向和内容校验，双向完整交付后停止，首响和关闭均不计入。 |
 | `application_eof` | 两端应用半关闭写端至两端读到 EOF。额外字节或非正常 EOF 使实验失败。TLS 内部收尾和会话排空可能晚于应用 EOF。 |
 | `roundtrip/1400`、`roundtrip/4096` | 同一 UDP 关联各执行 `iterations` 次单在途往返。目标修改末字节后回复，检查完整内容、源端点稳定性和顺序。每次只计一条请求和一条回复的业务字节，分片及协议头不计入。 |

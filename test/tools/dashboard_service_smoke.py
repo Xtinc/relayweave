@@ -59,6 +59,7 @@ def main() -> None:
         for name, port in [('tcp', tcp), ('udp', udp)]:
             config[name].update(address='127.0.0.1', port=port)
         config['certificate'] = {
+            'revoked_file': str(DATA / 'revoked.json'),
             'server_ca_file': str(DATA / 'tls_channel_test_ca.pem'),
             'ca_file': str(DATA / 'tls_channel_test_client_ca.pem'),
             'certificate_chain': str(DATA / 'tls_channel_test_server.pem'),
@@ -85,6 +86,8 @@ def main() -> None:
             'log': {'debug_enable': True},
             'server': {'host': '127.0.0.1', 'port': control, 'connect_timeout_ms': 1000},
             'certificate': {
+                'revoked_file': str(DATA / 'revoked.json'),
+                'business_ca_file': str(DATA / 'tls_channel_test_client_ca.pem'),
                 'ca_file': str(DATA / 'tls_channel_test_ca.pem'),
                 'certificate_chain': str(DATA / 'tls_channel_test_client.pem'),
                 'private_key': str(DATA / 'tls_channel_test_client.key'),
@@ -95,10 +98,14 @@ def main() -> None:
                 for protocol, port in [('tcp', forward_tcp), ('tls', forward_tls)]
             ],
         }
+        client["forwards"][1]["peer_id"] = "test-agent"
         publisher = dict(client, forwards=[], services=published_services)
         if args.two_nodes:
             client['server'] = dict(client['server'], port=slave_control)
-        collector = {'server': client['server'], 'certificate': client['certificate']}
+        collector = {'server': client['server'], 'certificate': {
+            'ca_file': str(DATA / 'tls_channel_test_ca.pem'),
+            'certificate_chain': str(DATA / 'tls_channel_test_dashboard.pem'),
+            'private_key': str(DATA / 'tls_channel_test_dashboard.key')}}
         (work / 'node.json').write_text(json.dumps(config))
         (work / 'publisher.json').write_text(json.dumps(publisher))
         (work / 'dashboard.json').write_text(json.dumps(collector))
@@ -159,6 +166,8 @@ def main() -> None:
                                     ('dashboard-smoke', 'dashboard-slave'), ('dashboard-slave', 'dashboard-smoke')}
                             )
                         if names == {'dashboard-tcp', 'dashboard-tls'} and topology_ready:
+                            agents = [a for n in snapshot["nodes"] for a in n["agents"]]
+                            assert agents and all(a["id"] == "test-agent" and a["remaining_days"] > 0 for a in agents)
                             events = snapshot["events"]
                             assert {e["node_id"] for e in events if e["code"] == "node.started"} == {
                                 n["node_id"] for n in snapshot["nodes"]}
@@ -258,8 +267,9 @@ def main() -> None:
                     assert line.startswith('[INF]'), 'Relay lifecycle progress leaked out of INF'
                     match = re.search(
                         r'Relay (\[\+\]|\[x\]) (tcp|tls) consumer '
-                        r'service=(\S+) uuid=(\d+)(?: reason=.*)?$', line)
+                        r'service=(\S+) device=(\S+) uuid=(\d+)(?: reason=.*)?$', line)
                     assert match, 'Relay lifecycle fields lack a stable order'
+                    assert match[4] == ('test-agent' if match[2] == 'tls' else '-'), line
                     relay_events.append((match[1], match.groups()[1:]))
             opened = [identity for event, identity in relay_events if event == '[+]']
             closed = [identity for event, identity in relay_events if event == '[x]']

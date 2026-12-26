@@ -1,7 +1,5 @@
 #include "socks5.h"
-#include "tls_channel.h"
 #include <algorithm>
-#include <openssl/crypto.h>
 
 namespace socks5
 {
@@ -109,37 +107,8 @@ asio::awaitable<bool> reply(tcp::socket &client, std::uint8_t code, ProxyDeadlin
     co_return !error;
 }
 
-/** @brief RFC 1929 uses a separate version byte and two byte-counted, nonempty fields. */
-static asio::awaitable<std::string> authenticate(tcp::socket &client, ProxyDeadline deadline, const Socks5Auth &auth)
-{
-    const auto token = asio::cancel_at(deadline, asio::use_awaitable);
-    std::array<std::uint8_t, 2> header;
-    co_await asio::async_read(client, asio::buffer(header), token);
-    if (header[0] != 1 || header[1] == 0)
-    {
-        co_return std::string{};
-    }
-    std::string username(header[1], '\0');
-    std::uint8_t length;
-    std::array<asio::mutable_buffer, 2> fields{asio::buffer(username), asio::buffer(&length, 1)};
-    co_await asio::async_read(client, fields, token);
-    if (!length)
-    {
-        co_return std::string{};
-    }
-    std::array<char, 255> password;
-    ScopeGuard clear([&] { OPENSSL_cleanse(password.data(), length); });
-    co_await asio::async_read(client, asio::buffer(password.data(), length), token);
-    if (!auth.verify(username, {password.data(), length}))
-    {
-        username.clear();
-    }
-    co_return username;
-}
-
 asio::awaitable<std::optional<ProxyRequest>> negotiate(tcp::socket &client,
-                                                       ProxyDeadline deadline, const Socks5Auth &auth,
-                                                       std::string &username)
+                                                       ProxyDeadline deadline)
 {
     const auto token = asio::cancel_at(deadline, asio::use_awaitable);
     std::array<std::uint8_t, 2> greeting;
@@ -151,23 +120,12 @@ asio::awaitable<std::optional<ProxyRequest>> negotiate(tcp::socket &client,
     std::array<std::uint8_t, 1 + 1 + 255 + 2> data;
     co_await asio::async_read(client, asio::buffer(data.data(), greeting[1]), token);
     const auto methods = std::span(data).first(greeting[1]);
-    const std::uint8_t method = auth.file().empty() ? 0 : 2;
-    const bool accepted = std::ranges::find(methods, method) != methods.end();
-    const std::array<std::uint8_t, 2> selection{5, static_cast<std::uint8_t>(accepted ? method : 0xff)};
+    const bool accepted = std::ranges::find(methods, 0) != methods.end();
+    const std::array<std::uint8_t, 2> selection{5, static_cast<std::uint8_t>(accepted ? 0 : 0xff)};
     co_await asio::async_write(client, asio::buffer(selection), token);
     if (!accepted)
     {
         co_return std::nullopt;
-    }
-    if (method == 2)
-    {
-        username = co_await authenticate(client, deadline, auth);
-        const std::array<std::uint8_t, 2> status{1, static_cast<std::uint8_t>(username.empty())};
-        co_await asio::async_write(client, asio::buffer(status), token);
-        if (username.empty())
-        {
-            co_return std::nullopt;
-        }
     }
     std::array<std::uint8_t, 4> command;
     co_await asio::async_read(client, asio::buffer(command), token);

@@ -211,6 +211,18 @@
       </section>
     </div>
 
+    <section class="card table-card" data-views="overview services" aria-labelledby="agents-heading">
+      <div class="card-head">
+        <h2 id="agents-heading"><svg class="icon" aria-hidden="true"><use href="#icon-servers"/></svg>Online agents</h2>
+        <span class="hint" id="agent-count"></span>
+      </div>
+      <div class="table-wrap agent-list"><table class="svc">
+        <thead><tr><th>Device ID</th><th>Node</th><th>Peer</th><th>Connected</th>
+          <th>Certificate expires</th><th>Remaining</th></tr></thead>
+        <tbody id="agent-body"></tbody>
+      </table></div>
+    </section>
+
     <section class="card alerts" data-views="events" hidden>
       <div class="card-head"><h2><svg class="icon" aria-hidden="true"><use href="#icon-alert"/></svg>Active alerts</h2><span id="alert-count" class="hint"></span></div>
       <div id="alerts"></div>

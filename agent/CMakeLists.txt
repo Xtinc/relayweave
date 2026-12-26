@@ -28,6 +28,10 @@ if(NOT WIN32)
         RENAME agent.json
         COMPONENT agent
     )
+    install(FILES "${PROJECT_SOURCE_DIR}/revoked.example.json"
+        DESTINATION usr/share/relayweave-agent
+        COMPONENT agent
+    )
     install(DIRECTORY DESTINATION etc/relayweave/certs COMPONENT agent)
     install(PROGRAMS "${PROJECT_SOURCE_DIR}/scripts/provision_relayweave.sh"
         DESTINATION usr/sbin

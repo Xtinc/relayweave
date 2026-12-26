@@ -22,22 +22,19 @@ Forwarder::DatagramForward::DatagramForward(asio::any_io_executor executor, cons
 
 Forwarder::Forwarder(RelayAgent &agent, asio::any_io_executor executor, asio::ssl::context &ssl_context,
                      const AgentConfig &config)
-    : agent_(agent), executor_(std::move(executor)), config_(config), udp_idle_timer_(executor_)
+    : agent_(agent), executor_(std::move(executor)), config_(config),
+      revocations_(config.revoked_file), udp_idle_timer_(executor_)
 {
-    const auto uses = [&](RelayProtocol protocol) {
-        const auto matches = [protocol](const auto &entry) { return entry.protocol == protocol; };
-        return std::ranges::any_of(config.services, matches) || std::ranges::any_of(config.forwards, matches);
+    const auto prepare = [&](RelayProtocol protocol) {
+        if (!is_encrypted(protocol))
+            return;
+        auto &context = protocol == RelayProtocol::Dtls ? dtls_context_ : tls_context_;
+        if (!context)
+            context.emplace(make_business_context(ssl_context, config.business_ca_file, protocol));
     };
-    if (uses(RelayProtocol::Tls))
-    {
-        configure_tls_rpk(business_context_, ssl_context);
-    }
-    if (uses(RelayProtocol::Dtls))
-    {
-        dtls_context_.emplace(make_dtls_context(ssl_context));
-    }
     for (const auto &service : config.services)
     {
+        prepare(service.protocol);
         services_.emplace(service.name, &service);
     }
 
@@ -48,6 +45,7 @@ Forwarder::Forwarder(RelayAgent &agent, asio::any_io_executor executor, asio::ss
     datagram_forwards_.reserve(datagram_count);
     for (const auto &forward : config.forwards)
     {
+        prepare(forward.protocol);
         if (!is_datagram(forward.protocol))
         {
             stream_forwards_.emplace_back(executor_, forward);
@@ -57,6 +55,19 @@ Forwarder::Forwarder(RelayAgent &agent, asio::any_io_executor executor, asio::ss
             datagram_forwards_.emplace_back(executor_, forward);
         }
     }
+}
+
+void Forwarder::reload_revocations()
+{
+    if (config_.revoked_file.empty())
+        return;
+    revocations_.reload(config_.revoked_file);
+    for (const auto &[request, relay] : relays_)
+    {
+        if (relay->peer && revocations_.denied(*relay->peer))
+            relay->cancel("peer revoked");
+    }
+    PROXY_INFO_PRINT("Revocations loaded version=%llu", static_cast<unsigned long long>(revocations_.version()));
 }
 
 void Forwarder::start()
@@ -179,6 +190,24 @@ void Forwarder::stop()
     }
 }
 
+std::shared_ptr<AgentSession> Forwarder::make_consumer(const ServiceKey &service, const AgentForwardConfig &config)
+{
+    const auto destination = service_nodes_.find(service);
+    if (destination == service_nodes_.end())
+    {
+        if (!is_datagram(service.protocol))
+            PROXY_DEBUG_PRINT("Relay unavailable service=%s/%s", service.service.c_str(),
+                              relay_protocol_name(service.protocol).data());
+        return {};
+    }
+    if (!can_start_relay())
+        return {};
+    auto relay = std::make_shared<AgentSession>(*this, allocate_request_id(next_request_id_), service,
+                                                destination->second, Clock::now() + config_.relay_open_timeout);
+    relay->expected_peer = config.peer_id;
+    return relay;
+}
+
 asio::awaitable<void> Forwarder::accept_stream(StreamForward &forward)
 {
     const ServiceKey service{forward.config.service, forward.config.protocol};
@@ -198,22 +227,11 @@ asio::awaitable<void> Forwarder::accept_stream(StreamForward &forward)
             continue;
         }
 
-        const auto destination = service_nodes_.find(service);
-        if (destination == service_nodes_.end())
+        if (auto relay = make_consumer(service, forward.config))
         {
-            PROXY_DEBUG_PRINT("Relay unavailable service=%s/%s", service.service.c_str(),
-                              relay_protocol_name(service.protocol).data());
-            continue;
+            std::get<AgentSession::StreamData>(relay->data).local = std::move(socket);
+            start_relay(std::move(relay), forward.config.path);
         }
-
-        if (!can_start_relay())
-        {
-            continue;
-        }
-        auto relay = std::make_shared<AgentSession>(*this, allocate_request_id(next_request_id_), service,
-                                                    destination->second, Clock::now() + config_.relay_open_timeout);
-        std::get<AgentSession::StreamData>(relay->data).local = std::move(socket);
-        start_relay(std::move(relay), forward.config.path);
     }
 }
 
@@ -251,15 +269,13 @@ asio::awaitable<void> Forwarder::receive_local_datagrams(DatagramForwardId forwa
         const auto client = forward.clients.find(source);
         if (client == forward.clients.end())
         {
-            const auto destination = service_nodes_.find(service);
-            if (destination == service_nodes_.end() || !can_start_relay() || udp_opening_ >= udp_opening_capacity)
-            {
+            if (udp_opening_ >= udp_opening_capacity)
                 continue;
-            }
             try
             {
-                auto relay = std::make_shared<AgentSession>(*this, allocate_request_id(next_request_id_), service,
-                                                            destination->second, Clock::now() + config_.relay_open_timeout);
+                auto relay = make_consumer(service, forward.config);
+                if (!relay)
+                    continue;
                 relay->forward = forward_id;
                 auto &sockets = std::get<AgentSession::DatagramData>(relay->data);
                 sockets.local_peer = source;

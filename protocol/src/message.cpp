@@ -714,6 +714,19 @@ std::optional<std::uint64_t> DatagramHeader::decode(std::span<const std::uint8_t
     return session_id == 0 ? std::nullopt : std::optional(session_id);
 }
 
+std::string encode_hex(std::span<const std::uint8_t> bytes)
+{
+    constexpr char hex[] = "0123456789abcdef";
+    std::string result;
+    result.reserve(bytes.size() * 2);
+    for (const auto byte : bytes)
+    {
+        result += hex[byte >> 4];
+        result += hex[byte & 15];
+    }
+    return result;
+}
+
 CtrlMessage RelayAttach::to_msg(const RelayAttach &self)
 {
     if (self.role != Producer && self.role != Consumer)
@@ -729,15 +742,7 @@ CtrlMessage RelayAttach::to_msg(const RelayAttach &self)
     njson params{{"role", self.role}, {"uuid", self.uuid}, {"ticket", self.ticket}};
     if (self.connection_id)
     {
-        constexpr char hex[] = "0123456789abcdef";
-        std::string encoded;
-        encoded.reserve(self.connection_id->size() * 2);
-        for (const auto byte : *self.connection_id)
-        {
-            encoded.push_back(hex[byte >> 4]);
-            encoded.push_back(hex[byte & 15]);
-        }
-        params["connection_id"] = std::move(encoded);
+        params["connection_id"] = encode_hex(*self.connection_id);
     }
     return CtrlMessage{CtrlCommand::RelayAttach, std::move(params)};
 }

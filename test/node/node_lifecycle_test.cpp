@@ -127,7 +127,7 @@ void verify_server_start_lifecycle(asio::ssl::context &server_context)
         }
         std::weak_ptr<ControlSession> session;
         if (!sessions.empty())
-            session = sessions.begin()->second;
+            session = sessions.begin()->second.session;
         const bool accepted = !session.expired();
         tcp::socket pending(client);
         pending.connect({asio::ip::address_v4::loopback(), transfer_port});

@@ -50,25 +50,6 @@ void ProxyServer::start()
     }
 }
 
-void ProxyServer::reload_socks5_auth()
-{
-    auto &auth = config_.socks5_auth;
-    if (auth.file().empty())
-    {
-        return;
-    }
-    Socks5Auth next(auth.file());
-    for (const auto &session : sessions_)
-    {
-        if (!session->username_.empty() && !auth.unchanged(session->username_, next))
-        {
-            session->cancel();
-        }
-    }
-    auth = std::move(next);
-    PROXY_INFO_PRINT("SOCKS5 credentials reloaded");
-}
-
 void ProxyServer::stop()
 {
     if (!running_)
@@ -145,10 +126,10 @@ asio::awaitable<void> ProxyServer::accept_loop(Listener &listener)
 
 void ProxyServer::session_finished(ProxySession &session, std::exception_ptr failure)
 {
-    if (failure && session.client_.is_open())
+    if (failure && running_)
     {
-        PROXY_ERROR_PRINT("Proxy session failed %s peer=%s%s reason=%s", session.protocol_name(),
-                          session.peer_.c_str(), session.user_field().c_str(), exception_description(failure).c_str());
+        PROXY_ERROR_PRINT("Proxy session failed %s peer=%s reason=%s", session.protocol_name(),
+                          session.peer_.c_str(), exception_description(failure).c_str());
     }
     const auto slot = session.slot_;
     if (slot + 1 != sessions_.size())

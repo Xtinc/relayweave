@@ -3,7 +3,6 @@
   "socks5": {
     "address": "127.0.0.1",
     "port": 11080,
-    "auth_file": "socks5.users.example.json",
     "allow_udp": false,
     "allowed_targets": [
       { "address": "192.0.2.10", "port": 443 }

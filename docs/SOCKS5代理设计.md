@@ -1,9 +1,9 @@
 # HTTP 与 SOCKS5 代理设计
 
-`relayweave-proxy` 提供两个可独立启用的 TCP 入口。HTTP 入口支持普通 HTTP 请求和 CONNECT 隧道，SOCKS5 入口支持匿名或用户名密码协商、TCP CONNECT 和 UDP ASSOCIATE。
+`relayweave-proxy` 提供两个可独立启用的 TCP 入口。HTTP 入口支持普通 HTTP 请求和 CONNECT 隧道，SOCKS5 入口支持无认证协商、TCP CONNECT 和 UDP ASSOCIATE。
 TCP 和 UDP 的目标地址均可为 IPv4、IPv6 或域名；域名在代理出口解析。
 HTTP 入口不验证客户端身份。SOCKS5 未实现 BIND 和 GSSAPI 认证。
-协议依据为 [RFC 1928](https://www.rfc-editor.org/rfc/rfc1928.txt) 和 [RFC 1929](https://www.rfc-editor.org/rfc/rfc1929)。
+协议依据为 [RFC 1928](https://www.rfc-editor.org/rfc/rfc1928.txt)。
 
 ## 代理入口与 TCP 建连
 
@@ -24,58 +24,18 @@ HTTP 和 SOCKS5 共用一个执行器和连接配额。每个入口接收失败�
 - 成功建连后，协议回复、CONNECT 预读数据或普通 HTTP 上游请求头写入使用新的 `handshake_timeout_ms` 期限。
   HTTP CONNECT 和 SOCKS5 CONNECT 在进入双向 TCP 转发前释放协商缓冲。
 
-## SOCKS5 设备认证与吊销
+## SOCKS5 入口策略与设备身份
 
-原有 [proxy.example.json](../proxy/proxy.example.json) 保持匿名模式。移动设备部署可从
-[proxy.auth.example.json](../proxy/proxy.auth.example.json) 和
-[socks5.users.example.json](../proxy/socks5.users.example.json) 开始。后者仅有禁用的占位账号。
-先替换目标 IP、端口和账号摘要，再启用设备。仅发布 Agent 的 `tls` 服务，避免同时开放不受这些策略限制的 HTTP 或其他入口。
+SOCKS5 只接受方法 `0x00`。客户端未提供该方法时回复 `0xff` 并断开。没有账号表或账号重载。设备身份和吊销由 Node 与加密业务的 Agent 执行，详见[证书制作与部署](证书制作与部署.md)。Proxy 只能看到连接来源和目标。按设备审计使用 Node 和 Agent 的 `device=` 日志。
+
+受限出口参见 [proxy.restricted.example.json](../proxy/proxy.restricted.example.json)。只发布对应的 TLS 服务。入口绑定回环地址仍可被同机其他进程访问，须结合宿主机权限隔离。HTTP 入口独立，不受 SOCKS5 策略约束。
 
 | 配置 | 行为 |
-|---|---|
-| 省略 `socks5.auth_file` | 只选择 `0x00`，兼容已有匿名客户端 |
-| 指定 `socks5.auth_file` | 只选择 `0x02`。客户端即使同时提供 `0x00` 也必须认证。文件路径相对于主配置文件目录 |
+| --- | --- |
 | `socks5.allow_udp` | 默认允许标准 UDP ASSOCIATE。设为 `false` 后返回 `0x02`，不创建 UDP 关联 |
 | `socks5.allowed_targets` | 可选的 TCP 出口白名单。每项为数字 IP 和端口，省略时不限，空数组拒绝所有 CONNECT。配置此项时自动禁用 UDP，显式开启 UDP 会导致配置加载失败 |
 
-白名单对该 SOCKS5 入口的全部账号生效。域名仍由出口系统解析，连接前逐一过滤 IPv4、IPv6 候选地址。
-直接 IP 按相同规则处理。白名单不限制域名查询本身，也不核实同一目标上的 HTTP Host 或 TLS SNI。
-目标被策略拒绝时返回 `0x02`。需要不同权限组时可以分别部署受限入口。
-
-### 配置一台设备
-
-账号文件根对象必须包含 `users` 数组。每项包括唯一的 `username`、64 位十六进制 `password_sha256`
-和可选布尔值 `enabled`（默认 `true`）。用户名区分大小写，只允许 1～255 个可见、无空白的 ASCII 字符
-（`0x21`～`0x7E`）。空格、换行、制表符、其他控制字符和非 ASCII 字符会导致整个账号文件校验失败，包括禁用的账号。
-密码长度为 1～255 字节，不受用户名字符集限制。
-RFC 1929 密码字段使用**独立生成的高熵设备令牌**。服务端只存其 SHA-256 摘要。这是快速摘要，不能用来存储人工选择的弱口令。
-在可信管理终端为每台设备分别生成一份令牌与摘要，下面的命令只将摘要打印到终端。
-
-```sh
-umask 077
-openssl rand -hex 32 | tr -d '\n' > device-001.token
-openssl dgst -sha256 -r device-001.token
-```
-
-将输出第一列填入账号文件，手机使用令牌文件中的 64 个 ASCII 字节作为密码，不能附加换行。
-令牌应通过安全渠道单独交付，避免出现在 APK、命令行参数、日志和版本库中。
-RFC 1929 明文传递凭据，Agent 间的 TLS 不覆盖两侧回环接口。限制本机访问，确保本地监听绑定成功后才启动 hev。
-
-### 禁用、删除和换密
-
-1. 更新账号文件。禁用时设 `enabled: false`，也可以删除该条目。换密时替换摘要。用同目录临时文件原子替换，保留权限。
-2. Linux 使用 `systemctl reload relayweave-proxy` 或给该进程发送 `SIGHUP`。检查服务日志中的 `SOCKS5 credentials reloaded`。发信号成功仅代表请求送达。
-3. 禁用、删除或换密会关闭对应设备已认证的 TCP、UDP 和等待命令的连接。尚未收齐凭据的连接使用新表。其他设备及 HTTP 会话继续工作。
-4. 启动时文件缺失或无效会失败。重载失败会保留全部旧账号及会话，在统一的 `[ERR]` 日志中记录 `SOCKS5 reload failed` 和 `reason=` 原因。修复后须再次重载。有效的空数组会吊销全部设备，入口仍要求认证。
-
-认证成功后，TCP 建连、断连、连接失败及 UDP 关联建立、关闭和拒绝日志附带 `user=<username>`，
-可用 `user=device-001` 追踪设备。匿名和 HTTP 会话不添加该字段。未通过认证的客户端提交的用户名不会用于审计。
-日志不记录密码、令牌或密码摘要，账号文件错误不回显原始 JSON 片段或未知字段名。
-
-重载只读取原路径的账号文件。修改监听、认证模式、文件路径、UDP 开关、目标策略或在不支持 SIGHUP 的平台部署时，需要重启。
-账号文件由管理员维护，服务只需读权限。systemd 单元使用 DynamicUser，需确保服务用户可读文件及其父目录。
-部署脚本只复制主配置，请独立部署账号文件。设备吊销只作用于本 Proxy，若多个出口共享设备权限，须同步更新各实例。
-这不会撤销 Agent 证书或共享 RPK，也不会撤回已投递的请求。登录失败时统一返回非零状态并断开，认证过程与方法选择、命令读取共用原有握手截止时间。
+域名由出口系统解析，连接前逐一过滤 IPv4、IPv6 候选地址。直接 IP 按相同规则处理。白名单不限制域名查询，也不核实同一目标上的 HTTP Host 或 TLS SNI。目标被策略拒绝时返回 `0x02`。
 
 ## DNS 查询与缓存
 
@@ -195,7 +155,7 @@ UDP ASSOCIATE。客户端读取成功回复中的 BND.ADDR/BND.PORT，再直接�
 ## 验证
 
 Linux 真实 TUN 和 hev 的独立互操作步骤见 [路线 B 测试说明](../test/integration/hev/README.md)。
-`socks5_auth_config`、`socks5_auth` 和 `proxy_relay_auth` 覆盖账号校验、方法选择、拒绝降级、热吊销、目标策略和经过 TLS 的域名 CONNECT。
+`socks5_policy` 验证方法选择、目标过滤和 UDP 限制。`proxy_relay_integration` 及 [hev 联调](../test/integration/hev/README.md) 验证经过 TLS 的转发和域名 CONNECT。
 
 启用 `BUILD_TESTING` 并完成构建后，执行 `ctest --test-dir build -L proxy --output-on-failure`。
 

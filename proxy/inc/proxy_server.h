@@ -29,8 +29,6 @@ class ProxyServer
     void start();
     /** @brief Request cancellation on the server executor. Session completions release capacity. */
     void stop();
-    /** @brief On the server executor, replace credentials and cancel revoked sessions. */
-    void reload_socks5_auth();
 
   private:
     /** @brief Own one acceptor and its retry timer until the accept loop drains. */

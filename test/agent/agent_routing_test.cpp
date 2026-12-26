@@ -361,14 +361,25 @@ int main()
         ScopeGuard cleanup([temporary] { std::error_code ignored; std::filesystem::remove(temporary, ignored); });
         Json settings{{"server", {{"host", "127.0.0.1"}, {"port", 18443}}},
             {"certificate", {{"ca_file", (data / "tls_channel_test_ca.pem").string()},
+                             {"business_ca_file", (data / "tls_channel_test_client_ca.pem").string()},
                              {"certificate_chain", (data / "tls_channel_test_client.pem").string()},
                              {"private_key", (data / "tls_channel_test_client.key").string()}}}};
         const auto write_settings = [&] { std::ofstream file(temporary); file << settings; };
         write_settings();
-        require(load_agent_config(temporary).network_label == "default", "Missing Agent network label did not default");
+        const auto consumer = load_agent_config(temporary);
+        require(consumer.network_label == "default", "Missing Agent network label did not default");
+        require(consumer.revoked_file.empty(), "Unexpected default Consumer revocation path");
+        settings["services"] = Json::array();
+        settings["certificate"]["revoked_file"] = "";
+        write_settings();
+        rejects([&] { load_agent_config(temporary); }, "Consumer accepted an empty revocation path");
+        settings["certificate"].erase("revoked_file");
         for (std::size_t i = 0; i < max_registration_services; ++i)
             settings["services"].push_back(Json{{"name", "service-" + std::to_string(i)}, {"protocol", "tcp"},
                                                 {"target_host", "127.0.0.1"}, {"target_port", 80}});
+        write_settings();
+        rejects([&] { load_agent_config(temporary); }, "Producer accepted without a revocation file");
+        settings["certificate"]["revoked_file"] = (data / "revoked.json").string();
         write_settings();
         require(load_agent_config(temporary).services.size() == max_registration_services, "Full batch rejected");
         settings["services"].push_back(Json{{"name", "extra"}, {"protocol", "tcp"},
@@ -427,6 +438,16 @@ int main()
             rejects([&] { load_agent_config(temporary); }, "Malformed configured path was accepted");
         }
         settings["forwards"][1].erase("path");
+        settings["forwards"][1]["protocol"] = "dtls";
+        write_settings();
+        rejects([&] { load_agent_config(temporary); }, "Missing producer ID accepted");
+        settings["forwards"][1]["peer_id"] = "bad id";
+        write_settings();
+        rejects([&] { load_agent_config(temporary); }, "Invalid producer ID accepted");
+        settings["forwards"][1]["peer_id"] = "test-agent";
+        settings["forwards"][1]["protocol"] = "udp";
+        write_settings();
+        rejects([&] { load_agent_config(temporary); }, "Plain UDP accepted a producer ID");
         settings["forwards"][1]["protocol"] = "dtls";
         settings["forwards"][1]["listen_port"] = 10022;
         write_settings();

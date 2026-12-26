@@ -1,5 +1,4 @@
-#include "test_data.h"
-#include "tls_test_config.h"
+#include "agent_test_config.h"
 #include "node_test_config.h"
 #include "proxy_server.h"
 #include "relay_agent.h"
@@ -43,32 +42,6 @@ std::uint16_t unique_port(asio::io_context &io, std::initializer_list<std::uint1
             return port;
         }
     }
-}
-
-void configure_common(asio::ssl::context &context)
-{
-    context.set_options(asio::ssl::context::default_workarounds | asio::ssl::context::no_sslv2 |
-                        asio::ssl::context::no_sslv3 | asio::ssl::context::no_tlsv1 | asio::ssl::context::no_tlsv1_1);
-}
-
-void configure_server(asio::ssl::context &context)
-{
-    const auto data = test_data::directory();
-    configure_common(context);
-    context.use_certificate_chain_file((data / "tls_channel_test_server.pem").string());
-    context.use_private_key_file((data / "tls_channel_test_server.key").string(), asio::ssl::context::pem);
-    context.load_verify_file((data / "tls_channel_test_client_ca.pem").string());
-    require(SSL_CTX_check_private_key(context.native_handle()) == 1, "Server certificate and key do not match");
-}
-
-void configure_client(asio::ssl::context &context)
-{
-    const auto data = test_data::directory();
-    configure_common(context);
-    context.load_verify_file((data / "tls_channel_test_ca.pem").string());
-    context.use_certificate_chain_file((data / "tls_channel_test_client.pem").string());
-    context.use_private_key_file((data / "tls_channel_test_client.key").string(), asio::ssl::context::pem);
-    require(SSL_CTX_check_private_key(context.native_handle()) == 1, "Client certificate and key do not match");
 }
 
 asio::awaitable<void> http_origin_session(tcp::socket socket)
@@ -148,25 +121,18 @@ asio::awaitable<void> http_chain_probe(std::uint16_t proxy_port, std::uint16_t o
             "HTTP response did not traverse the RelayWeave tunnel");
 }
 
-asio::awaitable<void> socks_chain_probe(std::uint16_t proxy_port, std::uint16_t echo_port, bool auth)
+asio::awaitable<void> socks_chain_probe(std::uint16_t proxy_port, std::uint16_t echo_port)
 {
     tcp::socket socket(co_await asio::this_coro::executor);
     co_await socket.async_connect({asio::ip::address_v4::loopback(), proxy_port},
                                   asio::cancel_after(2s, asio::use_awaitable));
-    constexpr std::array<std::uint8_t, 4> greeting{0x05, 0x02, 0x00, 0x02};
+    constexpr std::array<std::uint8_t, 3> greeting{0x05, 0x01, 0x00};
     co_await asio::async_write(socket, asio::buffer(greeting), asio::use_awaitable);
     std::array<std::uint8_t, 2> method{};
     co_await asio::async_read(socket, asio::buffer(method), asio::cancel_after(3s, asio::use_awaitable));
-    require(method[0] == 5 && method[1] == (auth ? 2 : 0), "SOCKS5 handshake did not traverse the tunnel");
-    if (auth)
-    {
-        constexpr std::string_view credentials = "\x01\x06" "device" "\x06" "secret";
-        co_await asio::async_write(socket, asio::buffer(credentials), asio::use_awaitable);
-        co_await asio::async_read(socket, asio::buffer(method), asio::cancel_after(3s, asio::use_awaitable));
-        require(method == std::array<std::uint8_t, 2>{1, 0}, "SOCKS5 authentication failed through the tunnel");
-    }
+    require(method == std::array<std::uint8_t, 2>{0x05, 0x00}, "SOCKS5 handshake did not traverse the tunnel");
 
-    const std::string_view host = auth ? "localhost" : "127.0.0.1";
+    constexpr std::string_view host = "localhost";
     std::vector<std::uint8_t> request{0x05, 0x01, 0x00, 0x03, static_cast<std::uint8_t>(host.size())};
     request.insert(request.end(), host.begin(), host.end());
     request.push_back(static_cast<std::uint8_t>(echo_port >> 8));
@@ -209,16 +175,13 @@ template <typename Probe> void eventually(Probe probe, std::string_view descript
 
 } // namespace
 
-int main(int argc, char **)
+int main()
 {
     try
     {
-        asio::ssl::context server_context(asio::ssl::context::tls_server);
-        asio::ssl::context producer_context(asio::ssl::context::tls_client);
-        asio::ssl::context consumer_context(asio::ssl::context::tls_client);
-        configure_server(server_context);
-        configure_client(producer_context);
-        configure_client(consumer_context);
+        auto server_context = test_tls::endpoint("server", test_tls::client_ca);
+        auto producer_context = test_tls::endpoint("producer");
+        auto consumer_context = test_tls::endpoint("consumer");
 
         asio::io_context control_io(1);
         asio::io_context transfer_tcp_io(1);
@@ -239,14 +202,9 @@ int main(int argc, char **)
         asio::co_spawn(proxy_io, origin_accept_loop(http_origin, true), asio::detached);
         asio::co_spawn(proxy_io, origin_accept_loop(echo_origin, false), asio::detached);
 
-        const bool auth = argc > 1;
         ProxyConfig proxy_config;
-        if (auth)
-        {
-            proxy_config.socks5_auth = Socks5Auth(test_data::directory() / "socks5_users.json");
-            proxy_config.socks5_targets.emplace().insert(echo_origin.local_endpoint());
-            proxy_config.socks5_allow_udp = false;
-        }
+        proxy_config.socks5_targets.emplace().insert(echo_origin.local_endpoint());
+        proxy_config.socks5_allow_udp = false;
         proxy_config.socks5 = {"127.0.0.1", proxy_socks_port};
         proxy_config.http.address = "127.0.0.1";
         proxy_config.http.port = proxy_http_port;
@@ -254,6 +212,8 @@ int main(int argc, char **)
         proxy.start();
 
         NodeConfig node_config = make_test_node_config();
+        node_config.consumer_services = {"proxy-http", "proxy-socks5"};
+        const auto allowed = node_config.consumer_services;
         node_config.control.address = "127.0.0.1";
         node_config.control.port = control_port;
         node_config.control.max_services = 8;
@@ -267,30 +227,19 @@ int main(int argc, char **)
                        std::move(node_config));
         node.start();
 
-        AgentConfig producer_config;
-        producer_config.host = "127.0.0.1";
-        producer_config.port = control_port;
-        producer_config.connect_timeout = 1s;
-        producer_config.reconnect_initial_delay = 50ms;
-        producer_config.reconnect_max_delay = 200ms;
-        producer_config.channel = test_tls::fast;
+        auto producer_config = make_test_agent_config(control_port);
+        producer_config.consumer_services = allowed;
         producer_config.services = {
             {"proxy-http", "127.0.0.1", proxy_http_port, RelayProtocol::Tls},
             {"proxy-socks5", "127.0.0.1", proxy_socks_port, RelayProtocol::Tls},
         };
         RelayAgent producer(control_io, transfer_tcp_io, producer_context, std::move(producer_config));
 
-        AgentConfig consumer_config;
-        consumer_config.host = "127.0.0.1";
-        consumer_config.port = control_port;
-        consumer_config.connect_timeout = 1s;
-        consumer_config.reconnect_initial_delay = 50ms;
-        consumer_config.reconnect_max_delay = 200ms;
+        auto consumer_config = make_test_agent_config(control_port);
         consumer_config.relay_open_timeout = 2s;
-        consumer_config.channel = test_tls::fast;
         consumer_config.forwards = {
-            {"proxy-http", "127.0.0.1", local_http_port, RelayProtocol::Tls},
-            {"proxy-socks5", "127.0.0.1", local_socks_port, RelayProtocol::Tls},
+            {"proxy-http", "127.0.0.1", local_http_port, RelayProtocol::Tls, {}, "test-producer"},
+            {"proxy-socks5", "127.0.0.1", local_socks_port, RelayProtocol::Tls, {}, "test-producer"},
         };
         RelayAgent consumer(control_io, transfer_tcp_io, consumer_context, std::move(consumer_config));
 
@@ -328,7 +277,7 @@ int main(int argc, char **)
         ScopeGuard cleanup_guard([&cleanup]() noexcept { cleanup(); });
 
         eventually([=]() { return http_chain_probe(local_http_port, http_origin_port); }, "HTTP proxy chain");
-        eventually([=]() { return socks_chain_probe(local_socks_port, echo_port, auth); }, "SOCKS5 proxy chain");
+        eventually([=]() { return socks_chain_probe(local_socks_port, echo_port); }, "SOCKS5 proxy chain");
 
         cleanup();
         cleanup_guard.dismiss();

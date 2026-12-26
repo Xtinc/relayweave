@@ -1,4 +1,4 @@
-foreach(name IN ITEMS relay_protocol node_address node_journal lnk_frame tls_rpk)
+foreach(name IN ITEMS relay_protocol node_address node_journal lnk_frame tls_x509)
     relayweave_test(${name} ${name}_test.cpp
         LIBRARIES relayweave_protocol LABELS protocol unit)
 endforeach()

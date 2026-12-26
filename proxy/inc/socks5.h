@@ -2,7 +2,6 @@
 #define RELAYWEAVE_SOCKS5_H
 
 #include "proxy_request.h"
-#include "socks5_auth.h"
 #include <array>
 #include <span>
 
@@ -49,16 +48,13 @@ asio::awaitable<bool> reply(asio::ip::tcp::socket &client, std::uint8_t code, Pr
                             asio::ip::tcp::endpoint bound = {});
 
 /**
- * @brief Negotiate the configured authentication method and read a CONNECT or UDP ASSOCIATE command.
+ * @brief Negotiate no authentication and read a CONNECT or UDP ASSOCIATE command.
  * @param client Borrowed client socket on the proxy executor.
- * @param deadline Shared deadline for method selection, authentication and the command.
- * @param auth Server credentials, consulted after reading the complete password.
- * @param username Session identity, set before sending a successful RFC 1929 reply.
+ * @param deadline Shared deadline for method selection and the command.
  * @return Accepted request or an empty result on protocol rejection.
  */
 asio::awaitable<std::optional<ProxyRequest>> negotiate(asio::ip::tcp::socket &client,
-                                                       ProxyDeadline deadline, const Socks5Auth &auth,
-                                                       std::string &username);
+                                                       ProxyDeadline deadline);
 }
 
 #endif

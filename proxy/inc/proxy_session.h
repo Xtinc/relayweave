@@ -29,7 +29,6 @@ class ProxySession
 
   private:
     const char *protocol_name() const noexcept { return proxy_protocol_name(protocol_); }
-    std::string user_field() const { return username_.empty() ? std::string{} : " user=" + username_; }
     asio::awaitable<asio::error_code> connect_upstream(const ProxyTarget &target);
     /** @brief Race one socket per family, preserving address order and the shared deadline. */
     asio::awaitable<asio::error_code> connect_addresses(const std::vector<asio::ip::address> &addresses,
@@ -46,7 +45,6 @@ class ProxySession
     ProxyProtocol protocol_;
     const ProxyConfig &config_;
     std::string peer_;
-    std::string username_;
     std::optional<Socks5UdpAssociation> datagrams_;
 };
 

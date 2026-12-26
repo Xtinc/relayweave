@@ -146,7 +146,8 @@ asio::awaitable<DtlsChannel::Bytes> DtlsChannel::read_record(Socket &socket, Clo
     co_return Bytes{};
 }
 
-asio::awaitable<void> DtlsChannel::handshake(Socket &socket, Clock::time_point deadline, Clock::time_point handshake_until)
+asio::awaitable<void> DtlsChannel::handshake(Socket &socket, Clock::time_point deadline, Clock::time_point handshake_until,
+                                            std::function<void(PeerIdentity)> authorize)
 {
     send_until_ = std::min(handshake_until, deadline);
     for (;;)
@@ -168,10 +169,9 @@ asio::awaitable<void> DtlsChannel::handshake(Socket &socket, Clock::time_point d
         }
         co_await input(socket, send_until_);
     }
-    if (!SSL_get0_peer_rpk(ssl_.get()) || SSL_get_verify_result(ssl_.get()) != X509_V_OK)
-    {
-        throw std::runtime_error("DTLS peer authentication failed");
-    }
+    auto peer = peer_identity(ssl_.get());
+    if (authorize)
+        authorize(std::move(peer));
     PROXY_DEBUG_PRINT("DTLS handshake complete role=%s version=%s cipher=%s", producer_ ? "server" : "client",
                       SSL_get_version(ssl_.get()), SSL_get_cipher(ssl_.get()));
     send_until_ = deadline;

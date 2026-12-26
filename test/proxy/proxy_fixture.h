@@ -3,7 +3,6 @@
 
 #include "proxy_server.h"
 #include <chrono>
-#include <future>
 #include <stdexcept>
 #include <thread>
 
@@ -61,11 +60,6 @@ class RunningProxy
             asio::post(io_, [this] { server_.stop(); });
             worker_.join();
         }
-    }
-
-    void reload()
-    {
-        asio::post(io_, asio::use_future([this] { server_.reload_socks5_auth(); })).get();
     }
 
     const ProxyConfig config;

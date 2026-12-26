@@ -15,6 +15,13 @@
 using njson = nlohmann::json;
 using BytesBuf = std::vector<uint8_t>;
 
+/**
+ * @brief Encode connection IDs and certificate fingerprints.
+ * @param bytes Binary identifier.
+ * @return Lowercase hexadecimal digits without separators.
+ */
+std::string encode_hex(std::span<const std::uint8_t> bytes);
+
 // Wire reasons interpreted by both Agent and Node. Keep their spelling stable across versions.
 inline constexpr char relay_service_unavailable[] = "service unavailable";
 inline constexpr char relay_protocol_mismatch[] = "service protocol mismatch";

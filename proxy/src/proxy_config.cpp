@@ -37,12 +37,8 @@ ProxyConfig load_proxy_config(const std::filesystem::path &path)
     if (root.contains("socks5"))
     {
         const auto &socks5 = required_object(root, "socks5", "root");
-        reject_unknown_fields(socks5, {"address", "port", "auth_file", "allow_udp", "allowed_targets"}, "socks5");
+        reject_unknown_fields(socks5, {"address", "port", "allow_udp", "allowed_targets"}, "socks5");
         load_listener(result.socks5, socks5, "socks5");
-        if (socks5.contains("auth_file"))
-        {
-            result.socks5_auth = Socks5Auth(required_file(socks5, "auth_file", configuration_directory(path), "socks5"));
-        }
         if (socks5.contains("allow_udp") && !socks5.at("allow_udp").is_boolean())
         {
             throw std::runtime_error("socks5.allow_udp must be a boolean");

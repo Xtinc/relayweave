@@ -1,6 +1,6 @@
 # RelayWeave
 
-Linux 使用 [Deb 包](docs/RelayWeave打包与安装.md#5-首次安装)，Windows 使用 [ZIP 便携包](docs/RelayWeave打包与安装.md#windows-便携包)。软件与[证书](docs/证书制作与部署.md)分开交付。每个 Node 使用自己的 `node-<ID>.zip`，Agent 和 Dashboard 共用 `client.zip`，Proxy 无需证书。首次安装 Deb 后需手动启用并启动服务，升级程序保留证书。
+Linux 使用 [Deb 包](docs/RelayWeave打包与安装.md#5-首次安装)，Windows 使用 [ZIP 便携包](docs/RelayWeave打包与安装.md#windows-便携包)。软件与[证书](docs/证书制作与部署.md)分开交付。每个 Node 使用自己的 `node-<ID>.zip`，Agent 和 Dashboard 分别使用独立的 `agent-<ID>.zip` 和 `dashboard-<ID>.zip`，Proxy 无需证书。首次安装 Deb 后需手动启用并启动服务，升级程序保留证书。
 
 本文是项目的编码风格约束，适用于贡献者和 AI 编码工具。新增与修改代码应遵循本文，异步代码参考
 `protocol/src/xfr_channel.cpp` 和 `protocol/src/tls_channel.cpp` 的既有风格。
@@ -42,16 +42,16 @@ Forwarder 拥有长期本地监听和业务容器，AgentSession 统一一次 TC
 UDP 和 DTLS 的 Consumer 按双向业务空闲超时回收关联（默认 60 秒），所有监听器共用 UDP 建立并发上限（代码固定为 100 个）；受限的新客户端报文直接丢弃。
 单跳和多跳 TCP/TLS 均保留双向半关闭，UDP 和 DTLS 单节点用户载荷上限为 65499 字节、多节点为 65467 字节；服务限速和统计保留在端点，
 共享通道、路径事务、数据热路径和生命周期统一见 [RelayWeave 设计](docs/RelayWeave设计.md)。
-两端 Agent 分别用 TLS 1.3 和 DTLS 1.2 为字节流和数据报提供双向裸公钥认证（RPK）与加密，复用已有共享客户端凭据。Node 只转发加密业务。
+两端 Agent 分别用 TLS 1.3 和 DTLS 1.2 为字节流和数据报提供双向 X.509 认证与加密。每台设备使用独立私钥，Consumer 在 `forwards[].peer_id` 指定预期 Producer ID。Node 只转发这些业务的密文。Node 和发布服务的 Agent 必须配置 `certificate.revoked_file` 并部署[吊销清单](revoked.example.json)。纯 Consumer 可省略该字段。受限 Consumer 可访问的加密服务由入口 Node 和 Producer 的 `consumer_services` 共同限定，默认拒绝。
 TCP/TLS 共用 Node 的 `tcp` 入口，UDP/DTLS 共用 `udp` 入口及相应容量、限速。
 启用 DTLS 时，双方分别将 `services[].protocol` 和 `forwards[].protocol` 设为 `"dtls"`，服务名保持一致。本地应用与目标仍使用普通 UDP。业务包保留边界，允许丢包、乱序，丢失后不重传。
-编译需要支持 RPK 的 OpenSSL 3.2+。默认 `OPENSSL_USE_STATIC_LIBS=ON`，直接从 `vendor/openssl-<版本>/` 中已有的源码构建静态库，通过 Perl Configure/Make 编译，产物保存在构建目录；关闭 zlib/zstd/Brotli 压缩支持，无需安装或链接这些压缩库。设置 `-DOPENSSL_USE_STATIC_LIBS=OFF` 时，直接使用系统 OpenSSL 动态库，不构建 vendor 源码；系统版本低于 3.2 时配置失败。详见[构建环境](docs/RelayWeave打包与安装.md#2-构建环境)。Node/Agent 须统一升级。
+编译需要 OpenSSL 3.2+。默认 `OPENSSL_USE_STATIC_LIBS=ON`，直接从 `vendor/openssl-<版本>/` 中已有的源码构建静态库，通过 Perl Configure/Make 编译，产物保存在构建目录；关闭 zlib/zstd/Brotli 压缩支持，无需安装或链接这些压缩库。设置 `-DOPENSSL_USE_STATIC_LIBS=OFF` 时，直接使用系统 OpenSSL 动态库，不构建 vendor 源码；系统版本低于 3.2 时配置失败。详见[构建环境](docs/RelayWeave打包与安装.md#2-构建环境)。Node/Agent 须统一升级。
 多节点 TCP/TLS 使用逐跳双向信用窗口，拥塞时等待；UDP/DTLS 满队列丢包而不关闭健康 Flow。
 固定窗口、预算和流控算法见 [逐跳信用流控机制](docs/RelayWeave设计.md#54-逐跳信用流控机制-hop-by-hop-credit-flow-control)；
 TCP 共享发送队列按流标签交错插入，算法、接口与实现见 [近似公平队列调度算法](docs/RelayWeave设计.md#55-近似公平队列调度算法-fairqueue)。
 部署见 [打包与安装](docs/RelayWeave打包与安装.md)、[证书制作与部署](docs/证书制作与部署.md)
 和 [管理面板部署说明](dashboard/README.md)。
-独立 Proxy 的执行器与停机顺序见 [Proxy 进程与会话生命周期](docs/RelayWeave设计.md#24-proxy-进程与会话生命周期)。HTTP 转发、CONNECT 隧道、共享 DNS、SOCKS5 设备认证与吊销、UDP 关联及配置见 [HTTP 与 SOCKS5 代理设计](docs/SOCKS5代理设计.md)。
+独立 Proxy 的执行器与停机顺序见 [Proxy 进程与会话生命周期](docs/RelayWeave设计.md#24-proxy-进程与会话生命周期)。HTTP 转发、CONNECT 隧道、共享 DNS、SOCKS5 目标过滤和 UDP 策略、UDP 关联及配置见 [HTTP 与 SOCKS5 代理设计](docs/SOCKS5代理设计.md)。
 
 Node 根级 `network_ports` 宣告 1～4 组标签与地址，必须包含 `default`；不内置回环地址。
 NodeLink 和节点探测使用按字典序选出的共同非默认标签，Agent 使用根级 `network_label`（缺省 `default`）；

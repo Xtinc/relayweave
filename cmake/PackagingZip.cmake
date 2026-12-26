@@ -44,6 +44,8 @@ foreach(role IN LISTS CPACK_COMPONENTS_ALL)
     install(FILES "${PROJECT_SOURCE_DIR}/${role}/${role}.example.json"
         DESTINATION "${directory}" RENAME "${role}.json" COMPONENT ${role})
     if(NOT role STREQUAL "proxy")
+        install(FILES "${PROJECT_SOURCE_DIR}/revoked.example.json"
+            DESTINATION "${directory}" RENAME revoked.json COMPONENT ${role})
         install(DIRECTORY DESTINATION "${directory}/certs" COMPONENT ${role})
     endif()
 endforeach()

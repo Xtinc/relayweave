@@ -50,7 +50,7 @@ schema detection or migration. New history survives normal restarts.
 
 - **Transport**: TCP → mutual TLS. The server runs
   `verify_peer | verify_fail_if_no_peer_cert`, so the client **must** present a
-  certificate signed by the server's `client-ca.pem`. The client verifies the
+  `dashboard` role certificate signed by the server's `client-ca.pem`. The client verifies the
   server against `server-ca.pem`. The Dashboard passes `certificate.server_name`
   to Python TLS for identity verification, falling back to `server.host` when
   the setting is empty or omitted. The C++ Agent always verifies `server.host`.
@@ -65,7 +65,7 @@ schema detection or migration. New history survives normal restarts.
   - `server.identify {}` → `server.identified {node_id, network_ports}`. This handshake is
     completed before cluster polling starts.
   - `server.cluster {request_id, journal_after?}` → one complete `server.status.reported` message per node with
-    `{request_id, node_id, uptime_ms, services:[...], relays:[...], journal?}`. `proxy_protocol.MessageReceiver`
+    `{request_id, node_id, uptime_ms, agents:[...], services:[...], relays:[...], journal?}`. `proxy_protocol.MessageReceiver`
     transparently assembles large messages before they reach the client. Single services
     and accessor maps can span frames. Node membership, advertised addresses, and queue
     delays are supplied only by `topology.snapshot`.
@@ -416,13 +416,15 @@ cpack --config build/CPackConfig.cmake -G DEB -D CPACK_COMPONENTS_ALL=dashboard
 
 采集连接和 TLS 握手超时均默认为 5 秒，示例省略对应字段。证书用于采集连接的 mTLS 认证，即使连接同机 Node 也需要保留。
 
-Dashboard 与 Node、Agent 共用 `scripts/provision_relayweave.sh`，Deb 将同一脚本安装为 `relayweave-provision-dashboard`，不增加专用脚本或证书格式。与 Agent 共用签发脚本生成的 `deploy/client.zip`（兼容旧版 `client.tar.gz`），包内仅含 `server-ca.pem`、`shared-client.pem`、`shared-client.key`，不需要解压或额外提供 `client-ca.pem`。也可安装由同一 Client CA 签发、采用相同三文件格式的专用客户端证书包；Dashboard 只建立控制 mTLS 采集连接，无需与发布网页的 Agent 使用相同私钥。
+Dashboard 采集进程使用独立的 `dashboard` 角色证书。离线签发的 `deploy/dashboard-monitor.zip` 含 `server-ca.pem`、`client.pem`、`client.key`。发布网页的 Agent 另用自己的 `producer` 或 `agent` 角色证书。
+
+节点状态固定包含 `agents`，每个已验证的在线 Agent 控制连接提供 `id`、`peer`、`connected_at` 和 `expires_at`，时间为 Unix 秒。设备表按接入节点展示，30 天内提醒，7 天内突出显示。连接和到期时间独立校验，即使同秒或时钟偏差导致时间倒置，仍保留节点快照，按到期时间显示 `Expired`。列表排除 Dashboard 和已断开的节点，未入库，不推断多跳流量归属。
 
 与其他 Deb 随附的部署工具一致，必须通过参数指定操作，不读取交互输入或请求确认。缺少操作参数时显示用法并退出，`--help` 查看参数。校验并安装证书，然后手动启动服务：
 
 ```bash
-relayweave-provision-dashboard --install-certs ./client.zip --dry-run
-sudo relayweave-provision-dashboard --install-certs ./client.zip
+relayweave-provision-dashboard --install-certs ./dashboard-monitor.zip --dry-run
+sudo relayweave-provision-dashboard --install-certs ./dashboard-monitor.zip
 sudo systemctl enable --now relayweave-dashboard
 curl http://127.0.0.1:5000/api/health
 ```
@@ -447,8 +449,8 @@ sudo apt purge relayweave-dashboard
 
 ```bash
 sudo rm -f -- /etc/relayweave/dashboard-certs/server-ca.pem \
-  /etc/relayweave/dashboard-certs/shared-client.pem \
-  /etc/relayweave/dashboard-certs/shared-client.key
+  /etc/relayweave/dashboard-certs/client.pem \
+  /etc/relayweave/dashboard-certs/client.key
 sudo apt purge relayweave-dashboard
 ```
 
@@ -474,10 +476,10 @@ Dashboard、Agent 和 Node 分别由自己的 systemd unit 管理，不绑定彼
 
 ### 3. 客户端 Agent 建立浏览器入口
 
-将下面一项加入客户端 Agent 的 `forwards` 数组，并重启客户端 Agent：
+将下面一项加入客户端 Agent 的 `forwards` 数组，将 `web-publisher` 替换为发布端设备 ID 后重启。建议只授予管理设备访问权限。
 
 ```json
-{"service": "dashboard", "listen_address": "127.0.0.1", "listen_port": 15000, "protocol": "tls"}
+{"service": "dashboard", "listen_address": "127.0.0.1", "listen_port": 15000, "protocol": "tls", "peer_id": "web-publisher"}
 ```
 
 客户端可连接同一集群内其他 Node，沿用现有集群服务发现。浏览器访问 **http://127.0.0.1:15000/**，不需要修改浏览器的 HTTP/SOCKS 代理设置。这里的 `tls` 加密的是两端 Agent 之间的完整业务通道，经过的 Node 透明转发密文；本地浏览器和服务端回环连接仍是 HTTP/TCP。
@@ -511,7 +513,7 @@ python3 -m venv /tmp/relayweave-dashboard-venv
   --database /path/to/state/history.sqlite3
 ```
 
-也兼容原来的 Agent JSON：只读取 `server`、`certificate`、`channel` 中的采集连接参数，忽略 `services` 和 `forwards`。未传入 `--database` 时，数据库默认位于程序目录下的 `dashboard.sqlite3`；systemd 服务通过该参数使用上述固定状态目录。`--http-port` 默认 5000，`--poll-interval` 默认 2 秒，`--max-db-bytes` 默认 50 MiB。HTTP 地址固定为 `127.0.0.1`，不再支持 `--bind` 和 `--debug`；已有自定义启动命令应删除这两个参数。
+采集配置使用 `server`、`certificate`、`channel`，其中 `certificate` 必须指向本 Dashboard 的独立证书和私钥。未传入 `--database` 时，数据库默认位于程序目录下的 `dashboard.sqlite3`；systemd 服务通过该参数使用上述固定状态目录。`--http-port` 默认 5000，`--poll-interval` 默认 2 秒，`--max-db-bytes` 默认 50 MiB。HTTP 地址固定为 `127.0.0.1`，不再支持 `--bind` 和 `--debug`；已有自定义启动命令应删除这两个参数。
 
 ### Python 版本与依赖
 

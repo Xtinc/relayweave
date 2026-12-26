@@ -1,6 +1,6 @@
 #include "relay_workload.h"
 #include "dtls_channel.h"
-#include "test_data.h"
+#include "tls_credentials.h"
 #include <asio/experimental/parallel_group.hpp>
 
 namespace
@@ -68,13 +68,10 @@ struct Sockets
             relay_bench::run(io, transfer(consumer, producer));
             return;
         }
-        asio::ssl::context identity(asio::ssl::context::tls);
-        const auto dir = test_data::directory();
-        identity.use_certificate_chain_file((dir / "tls_channel_test_client.pem").string());
-        identity.use_private_key_file((dir / "tls_channel_test_client.key").string(), asio::ssl::context::pem);
-        auto context = make_dtls_context(identity);
-        DtlsChannel client(context, consumer, false, "echo");
-        DtlsChannel server(context, producer, true, "echo");
+        auto client_context = test_tls::business("consumer", RelayProtocol::Dtls);
+        auto server_context = test_tls::business("producer", RelayProtocol::Dtls);
+        DtlsChannel client(client_context, consumer, false, "echo");
+        DtlsChannel server(server_context, producer, true, "echo");
         const auto deadline = bench::Clock::now() + 5s;
         auto accept = [&]() -> asio::awaitable<void> {
             co_await server.handshake(downstream, deadline);
@@ -85,7 +82,7 @@ struct Sockets
         setup.stop();
         if (report)
         {
-            report->add("handshake/dtls12_rpk", 1, 0, setup, 1, {{"includes_service_confirmation", true}});
+            report->add("handshake/dtls12_x509", 1, 0, setup, 1, {{"includes_service_confirmation", true}});
         }
         relay_bench::run(io, transfer(client, server));
     }

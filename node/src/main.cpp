@@ -1,6 +1,6 @@
 #include "relay_node.h"
 #include "relayweave_version.h"
-#include <csignal>
+#include "runtime_signals.h"
 #include <future>
 #include <iostream>
 #include <thread>
@@ -54,20 +54,13 @@ int main(int argc, char *argv[])
         asio::io_context cluster_data_io(1);
         asio::io_context signal_io(1);
         asio::ssl::context ssl_context(asio::ssl::context::tls_server);
-        ssl_context.set_options(asio::ssl::context::default_workarounds | asio::ssl::context::no_sslv2 |
-                                asio::ssl::context::no_sslv3 | asio::ssl::context::no_tlsv1 |
-                                asio::ssl::context::no_tlsv1_1);
-        ssl_context.use_certificate_chain_file(config.certificate_chain.string());
-        ssl_context.use_private_key_file(config.private_key.string(), asio::ssl::context::pem);
-        if (SSL_CTX_check_private_key(ssl_context.native_handle()) != 1)
-        {
-            throw std::runtime_error("TLS server private key does not match its certificate");
-        }
-        ssl_context.load_verify_file(config.ca_file.string());
+        configure_control_tls(ssl_context, config.certificate_chain, config.private_key, config.ca_file);
+        SSL_CTX_set_session_cache_mode(ssl_context.native_handle(), SSL_SESS_CACHE_OFF);
+        SSL_CTX_set_options(ssl_context.native_handle(), SSL_OP_NO_TICKET | SSL_OP_NO_RENEGOTIATION);
+        SSL_CTX_set_num_tickets(ssl_context.native_handle(), 0);
 
         RelayNode node(control_io, transfer_tcp_io, transfer_udp_io, cluster_data_io, ssl_context, std::move(config));
-        asio::signal_set signals(signal_io, SIGINT, SIGTERM);
-        auto signal = signals.async_wait(asio::use_future);
+        RuntimeSignals signals(signal_io, control_io, [&] { node.reload_revocations(); });
         std::exception_ptr failure;
         bool stopped = false;
         {
@@ -118,10 +111,6 @@ int main(int argc, char *argv[])
                            }))
                     .get();
                 signal_io.run();
-                if (!failure)
-                {
-                    signal.get();
-                }
             }
             catch (...)
             {

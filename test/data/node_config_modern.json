@@ -37,6 +37,7 @@
     "tx_max_burst_bytes": 2004
   },
   "certificate": {
+    "revoked_file": "revoked.json",
     "server_ca_file": "tls_channel_test_ca.pem",
     "ca_file": "tls_channel_test_client_ca.pem",
     "certificate_chain": "tls_channel_test_server.pem",

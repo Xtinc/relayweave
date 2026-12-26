@@ -401,6 +401,7 @@ int main()
             ports = {first.local_endpoint().port(), second.local_endpoint().port()};
         }
         AgentConfig config;
+        config.business_ca_file = test_data::directory() / "tls_channel_test_client_ca.pem";
         config.host = peer.host;
         config.port = peer.acceptor.local_endpoint().port();
         config.reconnect_initial_delay = 300ms;
@@ -408,7 +409,7 @@ int main()
         config.channel.disconnect_timeout = 500ms;
         config.services = {{"first", "127.0.0.1", 1, RelayProtocol::Tcp}};
         config.forwards = {{"first", "127.0.0.1", ports[0], RelayProtocol::Tcp},
-                           {"second", "127.0.0.1", ports[1], RelayProtocol::Tls}};
+                           {"second", "127.0.0.1", ports[1], RelayProtocol::Tls, {}, "test-agent"}};
         RelayAgent agent(control_io, transfer_io, client_context, std::move(config));
         {
             LogCapture logs;

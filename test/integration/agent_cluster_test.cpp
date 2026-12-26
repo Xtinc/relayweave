@@ -1,6 +1,6 @@
+#include "tls_credentials.h"
 #include "node_address_fixture.h"
 #include "tls_test_config.h"
-#include "test_data.h"
 #include "node_test_config.h"
 #include "relay_agent.h"
 #include "relay_node.h"
@@ -9,7 +9,6 @@
 #include <asio/experimental/awaitable_operators.hpp>
 #include <chrono>
 #include <deque>
-#include <filesystem>
 #include <future>
 #include <iostream>
 #include <openssl/ssl.h>
@@ -26,22 +25,6 @@ void require(bool condition, const std::string &message)
 {
     if (!condition)
         throw std::runtime_error(message);
-}
-
-void configure_server(asio::ssl::context &context, const std::filesystem::path &data)
-{
-    context.use_certificate_chain_file((data / "tls_channel_test_server.pem").string());
-    context.use_private_key_file((data / "tls_channel_test_server.key").string(), asio::ssl::context::pem);
-    context.load_verify_file((data / "tls_channel_test_client_ca.pem").string());
-    require(SSL_CTX_check_private_key(context.native_handle()) == 1, "Server certificate and key do not match");
-}
-
-void configure_client(asio::ssl::context &context, const std::filesystem::path &data)
-{
-    context.load_verify_file((data / "tls_channel_test_ca.pem").string());
-    context.use_certificate_chain_file((data / "tls_channel_test_client.pem").string());
-    context.use_private_key_file((data / "tls_channel_test_client.key").string(), asio::ssl::context::pem);
-    require(SSL_CTX_check_private_key(context.native_handle()) == 1, "Client certificate and key do not match");
 }
 
 std::uint16_t unused_port(asio::io_context &io, std::set<std::uint16_t> &used)
@@ -359,11 +342,9 @@ int main()
 {
     try
     {
-        const auto data = test_data::directory();
-        asio::ssl::context server_context(asio::ssl::context::tls_server);
-        asio::ssl::context client_context(asio::ssl::context::tls_client);
-        configure_server(server_context, data);
-        configure_client(client_context, data);
+        auto server_context = test_tls::endpoint("server", test_tls::client_ca);
+        auto client_context = test_tls::endpoint("client");
+        auto dashboard = test_tls::endpoint("dashboard");
 
         asio::io_context control_io(1);
         asio::io_context transfer_io(1);
@@ -475,7 +456,7 @@ int main()
             }
         }
         require(passed, "Two-server client routing did not become ready: " + last_error);
-        asio::co_spawn(control_io, verify_cluster_status(client_context, control_a, control_b, 2),
+        asio::co_spawn(control_io, verify_cluster_status(dashboard, control_a, control_b, 2),
                        asio::use_future).get();
         asio::co_spawn(control_io, verify_topology(client_context, control_a, control_b), asio::use_future).get();
         asio::co_spawn(control_io, verify_discovery(client_context, control_a),
@@ -505,7 +486,7 @@ int main()
             {
                 try
                 {
-                    asio::co_spawn(control_io, verify_cluster_status(client_context, control_a, control_b, 2),
+                    asio::co_spawn(control_io, verify_cluster_status(dashboard, control_a, control_b, 2),
                                    asio::use_future).get();
                     return;
                 }

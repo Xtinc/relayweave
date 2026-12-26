@@ -1,7 +1,6 @@
 #ifndef RELAYWEAVE_PROXY_CONFIG_H
 #define RELAYWEAVE_PROXY_CONFIG_H
 
-#include "socks5_auth.h"
 #include <asio/ip/tcp.hpp>
 #include <chrono>
 #include <cstddef>
@@ -33,7 +32,6 @@ struct ProxyConfig
     std::size_t udp_max_targets = 256;
     std::chrono::steady_clock::duration udp_target_timeout = std::chrono::seconds(60);
     ProxyListenerConfig socks5;
-    Socks5Auth socks5_auth;
     bool socks5_allow_udp = true;
     std::optional<std::set<asio::ip::tcp::endpoint>> socks5_targets;
     HttpProxyListenerConfig http;

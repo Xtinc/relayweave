@@ -204,6 +204,10 @@ def _node_snapshot(snap, now: float) -> dict:
         "journal_dropped": snap.journal_dropped if snap.journal_cursor is not None else None,
         "uptime_s": None if snap.uptime_ms is None else snap.uptime_ms / 1000.0,
         "report_age_s": report_age,
+        "agents": [
+            {**agent, "remaining_days": math.ceil((agent["expires_at"] - now) / 86400)}
+            for agent in snap.agents
+        ] if snap.connected else [],
         "service_traffic": service_traffic,
         "service_traffic_updated": snap.service_traffic_updated,
         "service_traffic_age_s": report_age,

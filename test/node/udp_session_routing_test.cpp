@@ -1,13 +1,12 @@
+#include "tls_credentials.h"
 #include "service_registration.h"
 #include "tls_test_config.h"
-#include "test_data.h"
 #include "node_test_config.h"
 #include "relay_node.h"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <filesystem>
 #include <future>
 #include <iostream>
 #include <openssl/ssl.h>
@@ -26,40 +25,6 @@ void require(bool condition, const std::string &message)
     {
         throw std::runtime_error(message);
     }
-}
-
-struct Certificates
-{
-    std::filesystem::path server_ca;
-    std::filesystem::path server_certificate;
-    std::filesystem::path server_key;
-    std::filesystem::path client_ca;
-    std::filesystem::path client_certificate;
-    std::filesystem::path client_key;
-};
-
-Certificates certificates()
-{
-    const auto directory = test_data::directory();
-    return {directory / "tls_channel_test_ca.pem",     directory / "tls_channel_test_server.pem",
-            directory / "tls_channel_test_server.key", directory / "tls_channel_test_client_ca.pem",
-            directory / "tls_channel_test_client.pem", directory / "tls_channel_test_client.key"};
-}
-
-void configure_server(asio::ssl::context &context, const Certificates &files)
-{
-    context.use_certificate_chain_file(files.server_certificate.string());
-    context.use_private_key_file(files.server_key.string(), asio::ssl::context::pem);
-    context.load_verify_file(files.client_ca.string());
-    require(SSL_CTX_check_private_key(context.native_handle()) == 1, "Server certificate and key do not match");
-}
-
-void configure_client(asio::ssl::context &context, const Certificates &files)
-{
-    context.load_verify_file(files.server_ca.string());
-    context.use_certificate_chain_file(files.client_certificate.string());
-    context.use_private_key_file(files.client_key.string(), asio::ssl::context::pem);
-    require(SSL_CTX_check_private_key(context.native_handle()) == 1, "Client certificate and key do not match");
 }
 
 std::uint16_t unused_tcp_port(asio::io_context &io)
@@ -168,6 +133,8 @@ asio::awaitable<void> verify_routing(asio::ssl::context &producer_context, asio:
 {
     auto producer = co_await connect_control(producer_context, control_port);
     auto consumer = co_await connect_control(consumer_context, control_port);
+    auto dashboard = test_tls::endpoint("dashboard");
+    auto monitor = co_await connect_control(dashboard, control_port);
     co_await test_service::register_one(*producer, 2, "tcp-session", "tcp");
 
     consumer->send(CtrlMessage{
@@ -307,9 +274,9 @@ asio::awaitable<void> verify_routing(asio::ssl::context &producer_context, asio:
     {
         // Receiving the packet is not a barrier for the transfer executor's
         // send-completion accounting. Observe the exact totals through control.
-        consumer->send(CtrlMessage{"server.traffic", njson{{"request_id", 30U}}});
+        monitor->send(CtrlMessage{"server.traffic", njson{{"request_id", 30U}}});
         const auto traffic = co_await receive_command(
-            consumer, "server.traffic.reported", accounting_deadline - std::chrono::steady_clock::now());
+            monitor, "server.traffic.reported", accounting_deadline - std::chrono::steady_clock::now());
         const auto &services = params_of(traffic).at("services");
         require(services.size() == 2, "Traffic response did not report both registered services");
         const auto find_service_stats = [&](const char *name) {
@@ -335,8 +302,8 @@ asio::awaitable<void> verify_routing(asio::ssl::context &producer_context, asio:
     asio::steady_timer sample_wait(co_await asio::this_coro::executor);
     sample_wait.expires_after(1100ms);
     co_await sample_wait.async_wait(asio::use_awaitable);
-    consumer->send(CtrlMessage{"server.traffic", njson{{"request_id", 31U}}});
-    const auto sampled = co_await receive_command(consumer, "server.traffic.reported");
+    monitor->send(CtrlMessage{"server.traffic", njson{{"request_id", 31U}}});
+    const auto sampled = co_await receive_command(monitor, "server.traffic.reported");
     const auto &sampled_services = params_of(sampled).at("services");
     const auto sampled_stats = std::ranges::find_if(sampled_services, [](const njson &entry) {
         return entry.at("service") == "udp-session";
@@ -427,6 +394,7 @@ asio::awaitable<void> verify_routing(asio::ssl::context &producer_context, asio:
             "UDP Producer was not released when the Consumer disconnected before ready");
 
     late_producer->disconnect();
+    monitor->disconnect();
     consumer->disconnect();
 }
 } // namespace
@@ -435,13 +403,9 @@ int main()
 {
     try
     {
-        const auto files = certificates();
-        asio::ssl::context server_context(asio::ssl::context::tls_server);
-        asio::ssl::context producer_context(asio::ssl::context::tls_client);
-        asio::ssl::context consumer_context(asio::ssl::context::tls_client);
-        configure_server(server_context, files);
-        configure_client(producer_context, files);
-        configure_client(consumer_context, files);
+        auto server_context = test_tls::endpoint("server", test_tls::client_ca);
+        auto producer_context = test_tls::endpoint("client");
+        auto consumer_context = test_tls::endpoint("client");
 
         asio::io_context control_io(1);
         asio::io_context transfer_tcp_io(1);

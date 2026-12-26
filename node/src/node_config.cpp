@@ -96,8 +96,8 @@ NodeConfig load_node_config(const std::filesystem::path &path)
     using namespace config;
     const auto root = load_json(path);
 
-    reject_unknown_fields(root, {"log", "bandwidth_mbps", "control", "cluster", "tcp", "udp", "certificate", "channel", "network_ports"},
-                          "root");
+    reject_unknown_fields(root, {"log", "consumer_services", "bandwidth_mbps", "control", "cluster", "tcp",
+                                 "udp", "certificate", "channel", "network_ports"}, "root");
     const auto &control = required_object(root, "control", "root");
     reject_unknown_fields(
         control,
@@ -109,7 +109,7 @@ NodeConfig load_node_config(const std::filesystem::path &path)
                            "rx_max_burst_bytes", "tx_bytes_per_second", "tx_max_burst_bytes"},
                           "udp");
     const auto &certificate = required_object(root, "certificate", "root");
-    reject_unknown_fields(certificate, {"ca_file", "server_ca_file", "certificate_chain", "private_key"},
+    reject_unknown_fields(certificate, {"ca_file", "revoked_file", "server_ca_file", "certificate_chain", "private_key"},
                           "certificate");
 
     NodeConfig result;
@@ -149,6 +149,8 @@ NodeConfig load_node_config(const std::filesystem::path &path)
     }
 
     const auto base = configuration_directory(path);
+    result.consumer_services = consumer_services(root);
+    result.revoked_file = required_file(certificate, "revoked_file", base, "certificate");
     result.ca_file = required_file(certificate, "ca_file", base, "certificate");
     result.server_ca_file = required_file(certificate, "server_ca_file", base, "certificate");
     result.certificate_chain = required_file(certificate, "certificate_chain", base, "certificate");

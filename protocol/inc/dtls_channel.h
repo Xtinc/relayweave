@@ -2,6 +2,8 @@
 #define RELAYWEAVE_DTLS_CHANNEL_H
 
 #include "udp_channel.h"
+#include "peer_identity.h"
+#include <functional>
 #include <asio/ssl/context.hpp>
 
 /**
@@ -35,10 +37,12 @@ class DtlsChannel
      * @param socket Connected relay socket.
      * @param deadline Absolute deadline shared by handshake and service exchange.
      * @param handshake_until Optional earlier cutoff for the cryptographic handshake alone.
+     * @param authorize Optional device policy invoked before service exchange, throwing on denial.
      * @return Producer completes after verifying the request, Consumer after receiving confirmation.
      */
     asio::awaitable<void> handshake(Socket &socket, Clock::time_point deadline,
-                                    Clock::time_point handshake_until = Clock::time_point::max());
+                                    Clock::time_point handshake_until = Clock::time_point::max(),
+                                    std::function<void(PeerIdentity)> authorize = {});
 
     /**
      * @brief Acknowledge the verified request after connecting the Producer target.

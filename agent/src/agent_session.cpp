@@ -65,6 +65,7 @@ void AgentSession::fail(std::string cause)
 void AgentSession::close_io()
 {
     changed.cancel();
+    expiry.reset();
     std::visit(
         [](auto &sockets) {
             sockets.resolver.cancel();
@@ -223,8 +224,8 @@ asio::awaitable<void> AgentSession::run(std::vector<std::string> configured_path
             throw std::runtime_error("relay establishment timed out");
         }
         owner.relay_ready(*this);
-        PROXY_INFO_PRINT("Relay [+] %s %s service=%s uuid=%llu", relay_protocol_name(service.protocol).data(),
-                         producer() ? "producer" : "consumer", service.service.c_str(),
+        PROXY_INFO_PRINT("Relay [+] %s %s service=%s device=%s uuid=%llu", relay_protocol_name(service.protocol).data(),
+                         producer() ? "producer" : "consumer", service.service.c_str(), peer ? peer->id.c_str() : "-",
                          static_cast<unsigned long long>(endpoint->uuid));
         stage = "transfer";
         if (is_datagram(service.protocol))
@@ -266,8 +267,8 @@ asio::awaitable<void> AgentSession::run(std::vector<std::string> configured_path
     }
     if (ready())
     {
-        PROXY_INFO_PRINT("Relay [x] %s %s service=%s uuid=%llu reason=%s", relay_protocol_name(service.protocol).data(),
-                         producer() ? "producer" : "consumer", service.service.c_str(),
+        PROXY_INFO_PRINT("Relay [x] %s %s service=%s device=%s uuid=%llu reason=%s", relay_protocol_name(service.protocol).data(),
+                         producer() ? "producer" : "consumer", service.service.c_str(), peer ? peer->id.c_str() : "-",
                          static_cast<unsigned long long>(uuid), reason.empty() ? relay_stream_complete : reason.c_str());
     }
 
@@ -420,12 +421,33 @@ asio::awaitable<void> AgentSession::connect_target()
     co_await asio::async_connect(sockets.local, endpoints, asio::cancel_after(remaining(timeout), asio::use_awaitable));
 }
 
+void AgentSession::authorize(PeerIdentity identity)
+{
+    throw_if_cancelled();
+    if (owner.revocations_.denied(identity))
+        throw std::runtime_error("peer revoked or expired device=" + identity.id);
+    if (producer() ? !identity.can_consume(service.service, service.protocol, owner.config_.consumer_services)
+                   : !identity.can_produce() || identity.id != expected_peer)
+        throw std::runtime_error("unauthorized peer " + identity.id);
+
+    peer = std::move(identity);
+    expiry.emplace(owner.executor(), peer->expires_at);
+    expiry->async_wait([weak = weak_from_this()](asio::error_code error) {
+        if (!error)
+        {
+            if (auto relay = weak.lock())
+                relay->cancel("peer certificate expired");
+        }
+    });
+}
+
 asio::awaitable<void> AgentSession::establish_dtls()
 {
     auto &sockets = std::get<DatagramData>(data);
     sockets.dtls = std::make_unique<DtlsChannel>(*owner.dtls_context_, sockets.channel, producer(), service.service);
     const auto until = Clock::now() + owner.config_.channel.handshake_timeout;
-    co_await sockets.dtls->handshake(sockets.transfer, deadline, until);
+    co_await sockets.dtls->handshake(sockets.transfer, deadline, until,
+                                     [this](PeerIdentity identity) { authorize(std::move(identity)); });
     if (producer())
     {
         co_await connect_udp_target();
@@ -436,11 +458,12 @@ asio::awaitable<void> AgentSession::establish_dtls()
 asio::awaitable<void> AgentSession::establish_tls()
 {
     auto &sockets = std::get<StreamData>(data);
-    sockets.tls.emplace(std::move(sockets.transfer), owner.business_context_);
+    sockets.tls.emplace(std::move(sockets.transfer), *owner.tls_context_);
     auto &tls = *sockets.tls;
     tls.next_layer().set_option(asio::ip::tcp::no_delay(true));
     co_await tls.async_handshake(producer() ? asio::ssl::stream_base::server : asio::ssl::stream_base::client,
                                  asio::cancel_after(remaining(owner.config_.channel.handshake_timeout), asio::use_awaitable));
+    authorize(peer_identity(tls.native_handle()));
     std::array<std::uint8_t, 4> header;
     std::array<std::uint8_t, 1> confirmation{1};
     if (producer())

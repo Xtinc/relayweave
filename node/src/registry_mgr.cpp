@@ -49,6 +49,44 @@ RegistryMgr::SessionId RegistryMgr::add(const ControlSessionPtr &session)
     return id;
 }
 
+void RegistryMgr::authenticate(SessionId id, std::shared_ptr<const PeerIdentity> identity)
+{
+    auto &entry = sessions_.at(id);
+    entry.identity = std::move(identity);
+    entry.connected_at = std::chrono::system_clock::now();
+}
+
+void RegistryMgr::disconnect_revoked(const Revocations &revocations)
+{
+    for (const auto &[id, entry] : sessions_)
+    {
+        if (!entry.identity || !revocations.denied(*entry.identity))
+            continue;
+        if (auto session = entry.session.lock())
+        {
+            PROXY_INFO_PRINT("Control revoked device=%s", entry.identity->id.c_str());
+            session->abort();
+        }
+    }
+}
+
+njson RegistryMgr::agent_report() const
+{
+    njson report = njson::array();
+    for (const auto &[id, entry] : sessions_)
+    {
+        if (!entry.identity || entry.identity->role == PeerRole::Dashboard)
+            continue;
+        if (auto session = entry.session.lock())
+        {
+            report.push_back({{"id", entry.identity->id}, {"peer", session->peer()},
+                              {"connected_at", std::chrono::system_clock::to_time_t(entry.connected_at)},
+                              {"expires_at", std::chrono::system_clock::to_time_t(entry.identity->expires_at)}});
+        }
+    }
+    return report;
+}
+
 void RegistryMgr::remove(SessionId id) noexcept
 {
     services_.erase_secondary(id, [this](const auto &name, const ServiceEntry &entry) noexcept {
@@ -60,7 +98,7 @@ void RegistryMgr::remove(SessionId id) noexcept
 ControlSessionPtr RegistryMgr::find_session(SessionId id) const
 {
     const auto entry = sessions_.find(id);
-    return entry == sessions_.end() ? ControlSessionPtr{} : entry->second.lock();
+    return entry == sessions_.end() ? ControlSessionPtr{} : entry->second.session.lock();
 }
 
 RegistryMgr::Result RegistryMgr::register_service(SessionId id, const std::string &service, RelayProtocol protocol)
@@ -140,7 +178,7 @@ void RegistryMgr::stop()
 
     for (const auto &[_, session_entry] : sessions_)
     {
-        if (auto session = session_entry.lock())
+        if (auto session = session_entry.session.lock())
         {
             session->disconnect();
         }

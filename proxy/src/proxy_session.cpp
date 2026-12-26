@@ -168,10 +168,9 @@ asio::awaitable<void> ProxySession::run_udp(const ProxyTarget &target)
         co_return;
     }
     const auto bound = code ? asio::ip::udp::endpoint{} : datagrams_->endpoint();
-    const auto user = user_field();
     if (code)
     {
-        PROXY_ERROR_PRINT("Proxy UDP associate failed socks5 peer=%s%s code=%u", peer_.c_str(), user.c_str(),
+        PROXY_ERROR_PRINT("Proxy UDP associate failed socks5 peer=%s code=%u", peer_.c_str(),
                           static_cast<unsigned int>(code));
     }
     const auto deadline = Clock::now() + (code ? std::chrono::seconds(1) : config_.handshake_timeout);
@@ -179,8 +178,8 @@ asio::awaitable<void> ProxySession::run_udp(const ProxyTarget &target)
     {
         co_return;
     }
-    PROXY_INFO_PRINT("Proxy [+] socks5 udp peer=%s%s relay=%s", peer_.c_str(), user.c_str(), socket_peer(bound).c_str());
-    ScopeGuard log_closed([&] { PROXY_INFO_PRINT("Proxy [x] socks5 udp peer=%s%s", peer_.c_str(), user.c_str()); });
+    PROXY_INFO_PRINT("Proxy [+] socks5 udp peer=%s relay=%s", peer_.c_str(), socket_peer(bound).c_str());
+    ScopeGuard log_closed([this] { PROXY_INFO_PRINT("Proxy [x] socks5 udp peer=%s", peer_.c_str()); });
     co_await datagrams_->run();
 }
 
@@ -198,7 +197,7 @@ asio::awaitable<void> ProxySession::run()
         }
         else
         {
-            request = co_await socks5::negotiate(client_, deadline, config_.socks5_auth, username_);
+            request = co_await socks5::negotiate(client_, deadline);
         }
     }
     catch (const asio::system_error &failure)
@@ -219,7 +218,7 @@ asio::awaitable<void> ProxySession::run()
     {
         if (!config_.socks5_allow_udp)
         {
-            PROXY_ERROR_PRINT("Proxy UDP associate denied socks5 peer=%s%s", peer_.c_str(), user_field().c_str());
+            PROXY_ERROR_PRINT("Proxy UDP associate denied socks5 peer=%s", peer_.c_str());
             co_await socks5::reply(client_, 0x02, deadline);
             co_return;
         }
@@ -227,14 +226,13 @@ asio::awaitable<void> ProxySession::run()
         co_return;
     }
     const auto &target = request->target;
-    const auto user = user_field();
     if (auto error = co_await connect_upstream(target); error)
     {
         if (error == asio::error::operation_aborted)
         {
             co_return;
         }
-        PROXY_ERROR_PRINT("Proxy connect failed %s%s -> %s:%u reason=%s", protocol_name(), user.c_str(),
+        PROXY_ERROR_PRINT("Proxy connect failed %s -> %s:%u reason=%s", protocol_name(),
                           target.host().c_str(), static_cast<unsigned int>(target.port), error.message().c_str());
         if (http)
         {
@@ -248,9 +246,9 @@ asio::awaitable<void> ProxySession::run()
     }
 
     const auto destination = target.host() + ":" + std::to_string(target.port);
-    PROXY_INFO_PRINT("Proxy [+] %s peer=%s%s target=%s", protocol_name(), peer_.c_str(), user.c_str(), destination.c_str());
-    ScopeGuard log_closed([&] {
-        PROXY_INFO_PRINT("Proxy [x] %s peer=%s%s target=%s", protocol_name(), peer_.c_str(), user.c_str(), destination.c_str());
+    PROXY_INFO_PRINT("Proxy [+] %s peer=%s target=%s", protocol_name(), peer_.c_str(), destination.c_str());
+    ScopeGuard log_closed([this, &destination] {
+        PROXY_INFO_PRINT("Proxy [x] %s peer=%s target=%s", protocol_name(), peer_.c_str(), destination.c_str());
     });
     const auto reply_deadline = Clock::now() + timeout;
     if (request->mode == ProxyRequest::Mode::HttpForward)

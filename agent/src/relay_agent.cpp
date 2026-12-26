@@ -9,13 +9,14 @@ AgentConfig load_agent_config(const std::filesystem::path &path)
     using namespace config;
     const auto root = load_json(path);
     reject_unknown_fields(
-        root, {"log", "server", "certificate", "services", "forwards", "relay", "reconnect", "channel", "routing", "network_label"},
-        "root");
+        root, {"log", "consumer_services", "server", "certificate", "services", "forwards", "relay",
+               "reconnect", "channel", "routing", "network_label"}, "root");
 
     const auto &server = required_object(root, "server", "root");
     reject_unknown_fields(server, {"host", "port", "connect_timeout_ms"}, "server");
     const auto &certificate = required_object(root, "certificate", "root");
-    reject_unknown_fields(certificate, {"ca_file", "certificate_chain", "private_key", "server_name"}, "certificate");
+    reject_unknown_fields(certificate, {"ca_file", "revoked_file", "business_ca_file", "certificate_chain",
+                                        "private_key", "server_name"}, "certificate");
 
     constexpr std::size_t max_path_nodes = 8;
     AgentConfig result;
@@ -28,6 +29,8 @@ AgentConfig load_agent_config(const std::filesystem::path &path)
     result.port = required_port(server, "port", "server");
     result.connect_timeout = optional_duration(server, "connect_timeout_ms", result.connect_timeout, "server");
     const auto base = configuration_directory(path);
+    result.consumer_services = consumer_services(root);
+    result.business_ca_file = required_file(certificate, "business_ca_file", base, "certificate");
     result.ca_file = required_file(certificate, "ca_file", base, "certificate");
     result.certificate_chain = required_file(certificate, "certificate_chain", base, "certificate");
     result.private_key = required_file(certificate, "private_key", base, "certificate");
@@ -81,6 +84,9 @@ AgentConfig load_agent_config(const std::filesystem::path &path)
         }
     }
 
+    if (!result.services.empty() || certificate.contains("revoked_file"))
+        result.revoked_file = required_file(certificate, "revoked_file", base, "certificate");
+
     const auto forwards = root.find("forwards");
     if (forwards != root.end())
     {
@@ -93,7 +99,7 @@ AgentConfig load_agent_config(const std::filesystem::path &path)
         {
             const auto &forward = forwards->at(index);
             const auto location = "forwards[" + std::to_string(index) + "]";
-            reject_unknown_fields(forward, {"service", "listen_address", "listen_port", "protocol", "path"}, location);
+            reject_unknown_fields(forward, {"service", "listen_address", "listen_port", "protocol", "path", "peer_id"}, location);
             AgentForwardConfig parsed;
             parsed.service = required_string(forward, "service", location);
             if (check_illegal_service_name(parsed.service))
@@ -103,6 +109,14 @@ AgentConfig load_agent_config(const std::filesystem::path &path)
             parsed.listen_address = required_string(forward, "listen_address", location);
             parsed.listen_port = required_port(forward, "listen_port", location);
             parsed.protocol = required_protocol(forward, location);
+            if (is_encrypted(parsed.protocol))
+            {
+                parsed.peer_id = required_string(forward, "peer_id", location);
+                if (!valid_device_id(parsed.peer_id))
+                    throw std::invalid_argument(location + ".peer_id is invalid");
+            }
+            else if (forward.contains("peer_id"))
+                throw std::invalid_argument(location + ".peer_id requires TLS or DTLS");
             if (const auto path = forward.find("path"); path != forward.end())
             {
                 if (!path->is_array() || path->size() > max_path_nodes)

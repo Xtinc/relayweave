@@ -1,7 +1,6 @@
 #include "node_address_fixture.h"
-#include "tls_test_config.h"
 #include "platform.h"
-#include "test_data.h"
+#include "agent_test_config.h"
 #include "agent_network_check.h"
 #include "node_test_config.h"
 #include "relay_agent.h"
@@ -12,7 +11,6 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <filesystem>
 #include <future>
 #include <iostream>
 #include <openssl/ssl.h>
@@ -38,40 +36,6 @@ void require(bool condition, const std::string &message)
     }
 }
 
-struct Certificates
-{
-    std::filesystem::path server_ca;
-    std::filesystem::path server_certificate;
-    std::filesystem::path server_private_key;
-    std::filesystem::path client_ca;
-    std::filesystem::path client_certificate;
-    std::filesystem::path client_private_key;
-};
-
-Certificates certificates()
-{
-    const auto directory = test_data::directory();
-    return {directory / "tls_channel_test_ca.pem",     directory / "tls_channel_test_server.pem",
-            directory / "tls_channel_test_server.key", directory / "tls_channel_test_client_ca.pem",
-            directory / "tls_channel_test_client.pem", directory / "tls_channel_test_client.key"};
-}
-
-void configure_server(asio::ssl::context &context, const Certificates &files)
-{
-    context.use_certificate_chain_file(files.server_certificate.string());
-    context.use_private_key_file(files.server_private_key.string(), asio::ssl::context::pem);
-    context.load_verify_file(files.client_ca.string());
-    require(SSL_CTX_check_private_key(context.native_handle()) == 1, "Server certificate and key do not match");
-}
-
-void configure_client(asio::ssl::context &context, const Certificates &files)
-{
-    context.load_verify_file(files.server_ca.string());
-    context.use_certificate_chain_file(files.client_certificate.string());
-    context.use_private_key_file(files.client_private_key.string(), asio::ssl::context::pem);
-    require(SSL_CTX_check_private_key(context.native_handle()) == 1, "Client certificate and key do not match");
-}
-
 std::uint16_t unused_tcp_port(asio::io_context &io)
 {
     tcp::acceptor socket(io, tcp::endpoint(asio::ip::address_v4::loopback(), 0));
@@ -86,15 +50,9 @@ std::uint16_t unused_udp_port(asio::io_context &io)
 
 AgentConfig client_config(std::uint16_t control_port)
 {
-    AgentConfig config;
-    config.host = "127.0.0.1";
-    config.port = control_port;
-    config.connect_timeout = 1s;
-    config.reconnect_initial_delay = 50ms;
-    config.reconnect_max_delay = 200ms;
+    auto config = make_test_agent_config(control_port);
     // Establishment and UDP business idle have independent deadlines.
     config.relay_open_timeout = 1s;
-    config.channel = test_tls::fast;
     return config;
 }
 
@@ -189,14 +147,9 @@ int main(int argc, char **argv)
     try
     {
         const auto protocol = argc == 2 ? parse_relay_protocol(argv[1]) : RelayProtocol::Udp;
-        const auto files = certificates();
-
-        asio::ssl::context server_context(asio::ssl::context::tls_server);
-        asio::ssl::context producer_context(asio::ssl::context::tls_client);
-        asio::ssl::context consumer_context(asio::ssl::context::tls_client);
-        configure_server(server_context, files);
-        configure_client(producer_context, files);
-        configure_client(consumer_context, files);
+        auto server_context = test_tls::endpoint("server", test_tls::client_ca);
+        auto producer_context = test_tls::endpoint("producer");
+        auto consumer_context = test_tls::endpoint("client");
 
         asio::io_context port_io;
         const auto control_port = unused_tcp_port(port_io);
@@ -258,13 +211,14 @@ int main(int argc, char **argv)
         auto consumer_settings = client_config(control_port);
         consumer_settings.network_label = "lo:host-a";
         consumer_settings.udp_idle_timeout = 500ms;
-        consumer_settings.forwards.push_back(
-            AgentForwardConfig{"udp-echo", "127.0.0.1", forward_port, protocol});
-        consumer_settings.forwards.push_back(
-            AgentForwardConfig{"udp-echo", "127.0.0.1", second_forward_port, protocol});
+        const auto producer_id = is_encrypted(protocol) ? "test-producer" : "";
         const auto self_forward_port = unused_udp_port(port_io);
         consumer_settings.services.push_back({"udp-self", "127.0.0.1", target_port, protocol});
-        consumer_settings.forwards.push_back({"udp-self", "127.0.0.1", self_forward_port, protocol});
+        consumer_settings.forwards = {
+            {"udp-echo", "127.0.0.1", forward_port, protocol, {}, producer_id},
+            {"udp-echo", "127.0.0.1", second_forward_port, protocol, {}, producer_id},
+            {"udp-self", "127.0.0.1", self_forward_port, protocol, {}, is_encrypted(protocol) ? "test-agent" : ""},
+        };
         RelayAgent consumer(consumer_control_io, consumer_transfer_io, consumer_context,
                                                     std::move(consumer_settings));
         auto consumer_control_work = asio::make_work_guard(consumer_control_io);
@@ -388,14 +342,12 @@ int main(int argc, char **argv)
 
         asio::io_context replacement_control_io(1);
         asio::io_context replacement_transfer_io(1);
-        asio::ssl::context replacement_context(asio::ssl::context::tls_client);
-        configure_client(replacement_context, files);
         auto replacement_settings = client_config(control_port);
         replacement_settings.network_label = "lo:host-a";
         replacement_settings.services.push_back(
             AgentServiceConfig{"udp-echo", "127.0.0.1", target_port, protocol});
         RelayAgent replacement(replacement_control_io, replacement_transfer_io,
-                                                       replacement_context, std::move(replacement_settings));
+                                                       producer_context, std::move(replacement_settings));
         auto replacement_control_work = asio::make_work_guard(replacement_control_io);
         auto replacement_transfer_work = asio::make_work_guard(replacement_transfer_io);
         replacement.start();
