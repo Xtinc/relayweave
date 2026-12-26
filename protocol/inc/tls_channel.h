@@ -4,7 +4,7 @@
 #include "asio.hpp"
 #include "asio/experimental/channel.hpp"
 #include "asio/ssl.hpp"
-#include "message.h"
+#include "peer_identity.h"
 #include <map>
 
 inline constexpr auto use_nothrow_awaitable = asio::as_tuple(asio::use_awaitable);
@@ -121,14 +121,24 @@ void configure_tls_client(TLSStream &stream, const std::string &verify_host,
 void configure_tls_server(TLSStream &stream);
 
 /**
- * @brief Configure a TLS 1.3 business context for mutual, pinned raw-public-key authentication.
- * @param context Separate business context, owned until every business stream has drained.
- * @param identity Existing X.509 context supplying the shared certificate and matching private key.
- * @throws std::runtime_error If credentials are absent, mismatched, or RPK configuration fails.
- * @details Copies credential references into context; verification pins its certificate's public key.
- * Session resumption and early data are disabled. Control context verification remains unchanged.
+ * @brief Load a control endpoint's own credentials and its peer trust root.
+ * @param context Fresh Agent, Node or cluster control context.
+ * @param chain Local PEM certificate chain.
+ * @param key Matching PEM private key.
+ * @param ca Trust root selected for this control channel.
  */
-void configure_tls_rpk(asio::ssl::context &context, asio::ssl::context &identity);
+void configure_control_tls(asio::ssl::context &context, const std::filesystem::path &chain,
+                           const std::filesystem::path &key, const std::filesystem::path &ca);
+
+/**
+ * @brief Retain the local control credentials in a separate mutual X.509 context.
+ * @param identity Source of the certificate chain and private key.
+ * @param ca Client CA bundle for business peers.
+ * @param protocol TLS 1.3 or DTLS 1.2 service.
+ * @return A fresh context owned by the Forwarder until its sessions drain.
+ */
+asio::ssl::context make_business_context(asio::ssl::context &identity, const std::filesystem::path &ca,
+                                         RelayProtocol protocol);
 
 template <typename Stream>
 asio::awaitable<CtrlMessage> read_ctrl_frame(Stream &stream, std::chrono::steady_clock::time_point deadline)
@@ -189,6 +199,22 @@ class TLSChannel : public std::enable_shared_from_this<TLSChannel>
     void send(CtrlMessage message);
     asio::any_io_executor executor() const noexcept;
     std::string_view peer() const noexcept;
+    /**
+     * @brief Read an authenticated device on the control executor after start().
+     * @return The verified peer identity or an exception for an invalid device certificate.
+     */
+    PeerIdentity device_identity() { return peer_identity(stream_.native_handle()); }
+    /** @brief Immediately terminate an unauthorized connection on the channel executor. */
+    void abort()
+    {
+        request_close();
+        finalize_close();
+    }
+    /**
+     * @brief Distinguish expired devices from incomplete handshakes behind a shared address.
+     * @return True when certificate verification failed due to expiry.
+     */
+    bool peer_expired() { return SSL_get_verify_result(stream_.native_handle()) == X509_V_ERR_CERT_HAS_EXPIRED; }
 
   private:
     asio::awaitable<void> run();

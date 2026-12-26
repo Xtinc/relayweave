@@ -7,10 +7,13 @@
     "port": 18443,
     "connect_timeout_ms": 5000
   },
+  "consumer_services": ["lly-sock5"],
   "certificate": {
+    "revoked_file": "revoked.json",
+    "business_ca_file": "certs/client-ca.pem",
     "ca_file": "certs/server-ca.pem",
-    "certificate_chain": "certs/shared-client.pem",
-    "private_key": "certs/shared-client.key",
+    "certificate_chain": "certs/client.pem",
+    "private_key": "certs/client.key",
     "server_name": ""
   },
   "services": [

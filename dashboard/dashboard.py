@@ -29,7 +29,7 @@ DASHBOARD_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(DASHBOARD_DIR))
 
 from history_store import HistoryStore, MAX_HISTORY_SECONDS  # noqa: E402
-from flow_map import FlowMapRenderer  # noqa: E402
+from flow_map import RELAY_PROTOCOLS, FlowMapRenderer  # noqa: E402
 from ip_location import IpLocationCache  # noqa: E402
 from proxy_client import ProxyControlClient  # noqa: E402
 from service_runtime import RequestDrain  # noqa: E402
@@ -85,6 +85,7 @@ def _template_asset(name: str) -> Markup:
 def index():
     return render_template(
         "dashboard.html",
+        relay_protocols=RELAY_PROTOCOLS,
         dashboard_css=_template_asset("dashboard.css"),
         flow_lanes_js=_template_asset("flow_lanes.js"),
         dashboard_js=_template_asset("dashboard.js"),
@@ -96,7 +97,7 @@ def api_snapshot():
     assert _client
     flow_service = request.args.get("flow_service", "")
     flow_protocol = request.args.get("flow_protocol", "")
-    if len(flow_service) > 64 or flow_protocol not in {"", "tcp", "tls", "udp"}:
+    if len(flow_service) > 64 or (flow_protocol and flow_protocol not in RELAY_PROTOCOLS):
         abort(400, description="Invalid Flow map filter")
     now = time.time()
     history_after = _history_after()
@@ -203,6 +204,10 @@ def _node_snapshot(snap, now: float) -> dict:
         "journal_dropped": snap.journal_dropped if snap.journal_cursor is not None else None,
         "uptime_s": None if snap.uptime_ms is None else snap.uptime_ms / 1000.0,
         "report_age_s": report_age,
+        "agents": [
+            {**agent, "remaining_days": math.ceil((agent["expires_at"] - now) / 86400)}
+            for agent in snap.agents
+        ] if snap.connected else [],
         "service_traffic": service_traffic,
         "service_traffic_updated": snap.service_traffic_updated,
         "service_traffic_age_s": report_age,

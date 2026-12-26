@@ -19,8 +19,8 @@ class DashboardProvisionTest(unittest.TestCase):
         for source, target in [
             ('tls_channel_test_ca.pem', 'server-ca.pem'),
             ('tls_channel_test_client_ca.pem', 'client-ca.pem'),
-            ('tls_channel_test_client.pem', 'shared-client.pem'),
-            ('tls_channel_test_client.key', 'shared-client.key'),
+            ('tls_channel_test_dashboard.pem', 'client.pem'),
+            ('tls_channel_test_dashboard.key', 'client.key'),
         ]:
             shutil.copyfile(DATA / source, self.work / target)
         self.config = self.work / 'dashboard.json'
@@ -45,7 +45,7 @@ class DashboardProvisionTest(unittest.TestCase):
                 self.assertNotIn('Installed configuration', result.stdout)
 
     def test_mismatched_private_key_is_rejected(self):
-        shutil.copyfile(DATA / 'tls_channel_test_server.key', self.work / 'shared-client.key')
+        shutil.copyfile(DATA / 'tls_channel_test_server.key', self.work / 'client.key')
         result = self.run_script('--verify-certs')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('do not match', result.stderr)
@@ -63,7 +63,7 @@ class DashboardProvisionTest(unittest.TestCase):
         self.assertNotIn('Dry run complete', result.stdout)
 
     def test_missing_certificate_is_rejected(self):
-        (self.work / 'shared-client.pem').unlink()
+        (self.work / 'client.pem').unlink()
         result = self.run_script()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Required certificate file', result.stderr)

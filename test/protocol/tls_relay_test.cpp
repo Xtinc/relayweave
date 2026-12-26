@@ -1,6 +1,6 @@
 #include "xfr_channel.h"
 #include "tls_channel.h"
-#include "test_data.h"
+#include "tls_credentials.h"
 #include <asio/experimental/awaitable_operators.hpp>
 #include <algorithm>
 #include <array>
@@ -26,29 +26,17 @@ void require(bool value, const char *message)
     }
 }
 
-asio::ssl::context make_context()
-{
-    asio::ssl::context identity(asio::ssl::context::tls);
-    const auto dir = test_data::directory();
-    identity.use_certificate_chain_file((dir / "tls_channel_test_client.pem").string());
-    identity.use_private_key_file((dir / "tls_channel_test_client.key").string(), asio::ssl::context::pem);
-    asio::ssl::context context(asio::ssl::context::tls);
-    configure_tls_rpk(context, identity);
-    return context;
-}
-
 struct Fixture
 {
     asio::io_context io{1};
-    asio::ssl::context client_context;
-    asio::ssl::context server_context;
+    asio::ssl::context client_context = test_tls::business("consumer", RelayProtocol::Tls);
+    asio::ssl::context server_context = test_tls::business("producer", RelayProtocol::Tls);
     TLS left_client{io, client_context};
     TLS left_server{io, server_context};
     tcp::socket local{io};
     tcp::socket app{io};
 
     Fixture()
-        : client_context(make_context()), server_context(make_context())
     {
         tcp::acceptor acceptor(io, {asio::ip::address_v4::loopback(), 0});
         left_client.next_layer().connect(acceptor.local_endpoint());
@@ -185,7 +173,7 @@ int main()
             Fixture oversized;
             oversized.run(invalid_length(oversized, size));
         }
-        std::cout << "[PASS] TLS 1.3 RPK business FIN, large replies, and truncation failures\n";
+        std::cout << "[PASS] TLS 1.3 X.509 business FIN, large replies, and truncation failures\n";
     }
     catch (const std::exception &error)
     {

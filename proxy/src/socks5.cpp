@@ -77,6 +77,10 @@ std::optional<ProxyTarget> decode(std::span<const std::uint8_t> &data)
 
 std::uint8_t reply_for(const asio::error_code &error)
 {
+    if (error == asio::error::access_denied)
+    {
+        return 0x02;
+    }
     if (error == asio::error::network_unreachable)
     {
         return 0x03;

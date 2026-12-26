@@ -23,12 +23,14 @@ def run(binary, data, directory, stop_signal=None, producer_only=False):
         server_port, forward_port, occupied_port = [reserve(reservations) for _ in range(3)]
     if stop_signal == signal.SIGTERM and not producer_only:
         (directory / "certs").mkdir()
-        for name in ("tls_channel_test_ca.pem", "tls_channel_test_client.pem", "tls_channel_test_client.key"):
+        for name in ("revoked.json", "tls_channel_test_client_ca.pem", "tls_channel_test_ca.pem", "tls_channel_test_client.pem", "tls_channel_test_client.key"):
             shutil.copyfile(data / name, directory / "certs" / name)
         data = Path("certs")
     config = {
         "server": {"host": "127.0.0.1", "port": server_port, "connect_timeout_ms": 200},
         "certificate": {
+            "revoked_file": str(data / "revoked.json"),
+            "business_ca_file": str(data / "tls_channel_test_client_ca.pem"),
             "ca_file": str(data / "tls_channel_test_ca.pem"),
             "certificate_chain": str(data / "tls_channel_test_client.pem"),
             "private_key": str(data / "tls_channel_test_client.key"),
