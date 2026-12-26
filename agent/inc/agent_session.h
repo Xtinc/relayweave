@@ -56,7 +56,9 @@ class AgentSession : public std::enable_shared_from_this<AgentSession>
         /** @brief Submit one datagram using the association's selected transport. */
         asio::awaitable<bool> send(std::span<const std::uint8_t> payload)
         {
-            return dtls ? dtls->send(transfer, payload) : channel.send(transfer, payload);
+            if (dtls)
+                return dtls->send(transfer, payload);
+            return channel.send(transfer, payload);
         }
     };
 
@@ -93,7 +95,7 @@ class AgentSession : public std::enable_shared_from_this<AgentSession>
     /** @brief Forwarder holds the session and payload until the listener's send completes. */
     asio::awaitable<void> send_local_datagram(std::span<const std::uint8_t> payload);
     void expire_datagram(std::chrono::steady_clock::time_point cutoff);
-    asio::awaitable<void> relay_datagrams();
+    asio::awaitable<void> relay_datagrams(DatagramData &sockets, auto &channel);
     /** @brief Authenticate the peer and confirm the service before touching the TLS Producer target. */
     asio::awaitable<void> establish_tls();
     /** @brief Complete TLS shutdown and carrier EOF on transfer_io within one disconnect deadline. */

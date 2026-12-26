@@ -52,7 +52,7 @@ void UdpChannel::activate(Socket &socket, const UdpLimits &limits, bool producer
     PROXY_DEBUG_PRINT("UDP fragment budgets forward=%u reverse=%u", unsigned(limits.forward), unsigned(limits.reverse));
 }
 
-asio::awaitable<bool> UdpChannel::send(Socket &socket, Bytes payload, Clock::time_point until)
+asio::awaitable<bool> UdpChannel::send(Socket &socket, Bytes payload)
 {
     if (payload.size() > limit_)
     {
@@ -81,24 +81,7 @@ asio::awaitable<bool> UdpChannel::send(Socket &socket, Bytes payload, Clock::tim
             fragment = DatagramAssembly::encode(id, offset, payload.size());
         }
         buffers[2] = asio::buffer(payload.subspan(offset).data(), length);
-        asio::error_code error;
-        std::size_t sent;
-        if (until == Clock::time_point::max())
-        {
-            std::tie(error, sent) = co_await socket.async_send(buffers, use_nothrow_awaitable);
-        }
-        else
-        {
-            if (Clock::now() >= until)
-            {
-                throw asio::system_error(asio::error::timed_out, "send relay datagram");
-            }
-            std::tie(error, sent) = co_await socket.async_send(buffers, asio::cancel_at(until, use_nothrow_awaitable));
-            if ((!error || (error == asio::error::operation_aborted && socket.is_open())) && Clock::now() >= until)
-            {
-                throw asio::system_error(asio::error::timed_out, "send relay datagram");
-            }
-        }
+        const auto [error, sent] = co_await socket.async_send(buffers, use_nothrow_awaitable);
         if (error == asio::error::message_size)
         {
             co_return false;
@@ -196,37 +179,34 @@ std::optional<asio::const_buffer> DatagramAssembly::accept(Bytes frame, std::siz
     return asio::buffer(datagram, total);
 }
 
-asio::awaitable<asio::const_buffer> UdpChannel::Receiver::receive(Socket &socket)
+asio::awaitable<asio::const_buffer> UdpChannel::receive(Socket &socket, Clock::time_point deadline)
 {
-    co_return *(co_await receive_until(socket, Clock::time_point::max()));
-}
-
-asio::awaitable<std::optional<asio::const_buffer>> UdpChannel::Receiver::receive_until(Socket &socket,
-                                                                                       Clock::time_point until)
-{
-    const auto &header = channel_.header_;
-    const bool framed = channel_.receive_budget_ != 0;
-    auto *data = framed ? packet_.data() : assembly_.current_.buffer().data();
-    const auto limit = header.size() + (framed ? UdpLimits::header + channel_.receive_budget_ : channel_.limit_);
+    if (!recv_)
+    {
+        recv_ = std::make_unique_for_overwrite<RecvState>();
+    }
+    const bool framed = receive_budget_ != 0;
+    auto *data = framed ? recv_->packet.data() : recv_->assembly.current_.buffer().data();
+    const auto limit = header_.size() + (framed ? UdpLimits::header + receive_budget_ : limit_);
     const auto buffer = asio::buffer(data, limit + 1);
     for (;;)
     {
         asio::error_code error;
         std::size_t size;
-        if (until == Clock::time_point::max())
+        if (deadline == Clock::time_point::max())
         {
             std::tie(error, size) = co_await socket.async_receive(buffer, use_nothrow_awaitable);
         }
         else
         {
-            if (Clock::now() >= until)
+            if (Clock::now() >= deadline)
             {
-                co_return std::nullopt;
+                co_return asio::const_buffer{};
             }
-            std::tie(error, size) = co_await socket.async_receive(buffer, asio::cancel_at(until, use_nothrow_awaitable));
-            if (error == asio::error::operation_aborted && socket.is_open() && Clock::now() >= until)
+            std::tie(error, size) = co_await socket.async_receive(buffer, asio::cancel_at(deadline, use_nothrow_awaitable));
+            if (error == asio::error::operation_aborted && socket.is_open() && Clock::now() >= deadline)
             {
-                co_return std::nullopt;
+                co_return asio::const_buffer{};
             }
         }
         if (error == asio::error::message_size)
@@ -237,17 +217,17 @@ asio::awaitable<std::optional<asio::const_buffer>> UdpChannel::Receiver::receive
         {
             throw asio::system_error(error, "receive relay datagram");
         }
-        if (size < header.size() || size > limit || !std::equal(header.begin(), header.end(), data))
+        if (size < header_.size() || size > limit || !std::equal(header_.begin(), header_.end(), data))
         {
             continue;
         }
 
-        const auto frame = Bytes(data, size).subspan(header.size());
+        const auto frame = Bytes(data, size).subspan(header_.size());
         if (!framed)
         {
             co_return asio::buffer(frame.data(), frame.size());
         }
-        if (auto complete = assembly_.accept(frame, channel_.receive_budget_, channel_.limit_))
+        if (auto complete = recv_->assembly.accept(frame, receive_budget_, limit_))
         {
             co_return *complete;
         }

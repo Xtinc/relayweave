@@ -228,9 +228,16 @@ asio::awaitable<void> AgentSession::run(std::vector<std::string> configured_path
                          producer() ? "producer" : "consumer", service.service.c_str(), peer ? peer->id.c_str() : "-",
                          static_cast<unsigned long long>(endpoint->uuid));
         stage = "transfer";
-        if (is_datagram(service.protocol))
+        if (auto *udp = std::get_if<DatagramData>(&data))
         {
-            co_await relay_datagrams();
+            if (udp->dtls)
+            {
+                co_await relay_datagrams(*udp, *udp->dtls);
+            }
+            else
+            {
+                co_await relay_datagrams(*udp, udp->channel);
+            }
         }
         else
         {
@@ -545,43 +552,30 @@ void AgentSession::expire_datagram(Clock::time_point cutoff)
     }
 }
 
-asio::awaitable<void> AgentSession::relay_datagrams()
+asio::awaitable<void> AgentSession::relay_datagrams(DatagramData &sockets, auto &channel)
 {
-    auto &sockets = std::get<DatagramData>(data);
     if (producer())
     {
-        co_await (sockets.dtls ? relay_udp_connected(*sockets.target, sockets.transfer, *sockets.dtls)
-                               : relay_udp_connected(*sockets.target, sockets.transfer, sockets.channel));
+        co_await relay_udp_connected(*sockets.target, sockets.transfer, channel);
         co_return;
     }
 
-    co_await sockets.send(*sockets.first_packet);
+    co_await channel.send(sockets.transfer, *sockets.first_packet);
     sockets.first_packet.reset();
     sockets.last_activity = Clock::now();
 
-    auto forward_replies = [&](auto &receiver) -> asio::awaitable<void> {
-        while (reason.empty())
+    while (reason.empty())
+    {
+        const auto payload = co_await channel.receive(sockets.transfer);
+        if (!reason.empty())
         {
-            const auto payload = co_await receiver.receive(sockets.transfer);
-            if (!reason.empty())
-            {
-                co_return;
-            }
-            sockets.last_activity = Clock::now();
-            const auto sent = co_await owner.send_local_reply(*forward, payload, sockets.local_peer);
-            if (sent != payload.size())
-            {
-                throw std::runtime_error("truncated local datagram");
-            }
+            co_return;
         }
-    };
-    if (sockets.dtls)
-    {
-        co_await forward_replies(*sockets.dtls);
-    }
-    else
-    {
-        UdpChannel::Receiver receiver(sockets.channel);
-        co_await forward_replies(receiver);
+        sockets.last_activity = Clock::now();
+        const auto sent = co_await owner.send_local_reply(*forward, payload, sockets.local_peer);
+        if (sent != payload.size())
+        {
+            throw std::runtime_error("truncated local datagram");
+        }
     }
 }

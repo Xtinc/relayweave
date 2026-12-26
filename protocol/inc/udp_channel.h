@@ -141,36 +141,23 @@ class UdpChannel
     /** @brief Read the application datagram limit. @return Single-hop or routed limit in bytes. */
     std::size_t limit() const noexcept { return limit_; }
 
-    /** @brief Send a local datagram as one or more relay packets.
-     * @param socket Connected relay socket. @param payload Borrowed until completion.
-     * @param until Absolute cutoff shared by all fragments, or maximum for normal traffic.
-     * @return True after all fragments, false for oversize. Expiry throws timed_out. */
-    asio::awaitable<bool> send(Socket &socket, Bytes payload, Clock::time_point until = Clock::time_point::max());
+    /** @brief Send one borrowed datagram. Returns false for oversize or message_size. */
+    asio::awaitable<bool> send(Socket &socket, Bytes payload);
 
-    /** @brief Keep one receiver alive for the entire receive loop on transfer_io. */
-    class Receiver
-    {
-      public:
-        explicit Receiver(const UdpChannel &channel) : channel_(channel) {}
-
-        /** @brief Borrow a complete datagram, including an empty one, until the next receive. */
-        asio::awaitable<asio::const_buffer> receive(Socket &socket);
-
-        /** @brief Wait for one complete datagram or a DTLS timer, retaining partial fragments.
-         * @param socket Connected relay socket.
-         * @param until Absolute deadline or maximum time point to disable the timer.
-         * @return Borrowed datagram, or no value on timeout. Cancellation throws. */
-        asio::awaitable<std::optional<asio::const_buffer>> receive_until(Socket &socket,
-                                                                         std::chrono::steady_clock::time_point until);
-
-      private:
-        const UdpChannel &channel_;
-        // Receive one extra byte to distinguish oversized datagrams from a full buffer.
-        std::array<std::uint8_t, DatagramHeader::length + UdpLimits::header + UdpLimits::largest + 1> packet_;
-        DatagramAssembly assembly_;
-    };
+    /** @brief Borrow a complete datagram until the next receive. Only one read may be outstanding.
+     * @return Only a timeout returns a null data pointer. Empty datagrams still point into the receive buffer.
+     * A timeout retains partial fragments. Cancellation throws. */
+    asio::awaitable<asio::const_buffer> receive(Socket &socket, Clock::time_point deadline = Clock::time_point::max());
 
   private:
+    struct RecvState
+    {
+        // One extra byte distinguishes oversized datagrams from a full buffer.
+        std::array<std::uint8_t, DatagramHeader::length + UdpLimits::header + UdpLimits::largest + 1> packet;
+        DatagramAssembly assembly;
+    };
+
+    std::unique_ptr<RecvState> recv_;
     DatagramHeader::Buffer header_{};
     std::size_t limit_ = 0;
     std::uint32_t sequence_ = 0;
@@ -180,8 +167,9 @@ class UdpChannel
 
 /** @brief Relay UDP in both directions on the Producer transfer executor.
  * @param local_socket Connected target. @param transfer_socket Connected relay.
- * @param channel Negotiated association borrowed until both directions drain.
+ * @param channel Active UdpChannel or DtlsChannel borrowed until both directions drain.
  * @return Completes after cancellation or failure of either direction. */
+template <class Channel>
 asio::awaitable<void> relay_udp_connected(asio::ip::udp::socket &local_socket,
-                                          asio::ip::udp::socket &transfer_socket, UdpChannel &channel);
+                                          asio::ip::udp::socket &transfer_socket, Channel &channel);
 #endif

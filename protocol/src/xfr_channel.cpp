@@ -1,8 +1,8 @@
-#include "icmp.h"
-#include "dtls_channel.h"
-#include "platform.h"
 #include "xfr_channel.h"
 #include "asio/experimental/parallel_group.hpp"
+#include "dtls_channel.h"
+#include "icmp.h"
+#include "platform.h"
 #include <algorithm>
 #include <array>
 #include <limits>
@@ -26,8 +26,8 @@ void set_current_thread_name(const char *name)
 }
 
 asio::awaitable<asio::error_code> connect_relay_endpoint(tcp::socket &socket, tcp::endpoint peer,
-                                                        std::chrono::steady_clock::time_point deadline,
-                                                        asio::any_io_executor probes)
+                                                         std::chrono::steady_clock::time_point deadline,
+                                                         asio::any_io_executor probes)
 {
     asio::error_code error;
     socket.close(error);
@@ -63,8 +63,8 @@ asio::awaitable<asio::error_code> connect_relay_endpoint(tcp::socket &socket, tc
 #elif RELAYWEAVE_PLATFORM_WINDOWS && defined(IP_USER_MTU)
         // Winsock takes the full IPv4 packet size. TCP_MAXSEG is read-only.
         const DWORD limit = mtu;
-        if (::setsockopt(socket.native_handle(), IPPROTO_IP, IP_USER_MTU,
-                         reinterpret_cast<const char *>(&limit), sizeof(limit)) == SOCKET_ERROR)
+        if (::setsockopt(socket.native_handle(), IPPROTO_IP, IP_USER_MTU, reinterpret_cast<const char *>(&limit),
+                         sizeof(limit)) == SOCKET_ERROR)
         {
             PROXY_DEBUG_PRINT("IP_USER_MTU unavailable error=%d", ::WSAGetLastError());
         }
@@ -79,8 +79,7 @@ asio::awaitable<asio::error_code> connect_relay_endpoint(tcp::socket &socket, tc
 }
 
 asio::awaitable<tcp::endpoint> connect_relay(tcp::socket &socket, const tcp::resolver::results_type &endpoints,
-                                             std::chrono::steady_clock::duration timeout,
-                                             asio::any_io_executor probes)
+                                             std::chrono::steady_clock::duration timeout, asio::any_io_executor probes)
 {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     asio::error_code last = asio::error::host_not_found;
@@ -204,8 +203,8 @@ asio::awaitable<void> TokenBucket::wait_until(TimePoint deadline)
     co_await timer_->async_wait(asio::use_awaitable);
 }
 
-static void log_transfer_end(const asio::error_code &error, const char *operation,
-                             const tcp::socket &from, const tcp::socket &to)
+static void log_transfer_end(const asio::error_code &error, const char *operation, const tcp::socket &from,
+                             const tcp::socket &to)
 {
     if (error == asio::error::eof || error == asio::error::operation_aborted)
     {
@@ -235,7 +234,7 @@ asio::awaitable<void> relay_tcp(tcp::socket &left, tcp::socket &right, TokenBuck
 {
     StreamActivity activity;
     auto transfer = [&activity](tcp::socket &from, tcp::socket &to, TokenBucket *limiter,
-                                  TrafficCounter *traffic) -> asio::awaitable<void> {
+                                TrafficCounter *traffic) -> asio::awaitable<void> {
         std::array<std::uint8_t, 32 * 1024> buffer{};
         for (;;)
         {
@@ -259,8 +258,8 @@ asio::awaitable<void> relay_tcp(tcp::socket &left, tcp::socket &right, TokenBuck
                 }
             }
 
-            auto [ew, nw] = co_await asio::async_write(
-                to, asio::buffer(buffer.data(), nr), activity.write_completion(), use_nothrow_awaitable);
+            auto [ew, nw] = co_await asio::async_write(to, asio::buffer(buffer.data(), nr), activity.write_completion(),
+                                                       use_nothrow_awaitable);
             if (traffic)
             {
                 traffic->add(nw);
@@ -337,8 +336,8 @@ static asio::awaitable<void> receive_tls(TLSStream &from, tcp::socket &to, Strea
             co_return;
         }
         co_await asio::async_read(from, asio::buffer(buffer.data(), size), asio::use_awaitable);
-        co_await asio::async_write(
-            to, asio::buffer(buffer.data(), size), activity.write_completion(), asio::use_awaitable);
+        co_await asio::async_write(to, asio::buffer(buffer.data(), size), activity.write_completion(),
+                                   asio::use_awaitable);
         activity.record_progress();
     }
 }
@@ -349,8 +348,7 @@ asio::awaitable<void> relay_tls(tcp::socket &left, TLSStream &right)
     co_await await_transfers(send_tls(left, right, activity), receive_tls(right, left, activity), &activity);
 }
 
-static asio::awaitable<void> send_udp_payloads(udp::socket &local_socket, udp::socket &transfer_socket,
-                                               auto &channel)
+static asio::awaitable<void> send_udp_payloads(udp::socket &local_socket, udp::socket &transfer_socket, auto &channel)
 {
     std::array<std::uint8_t, DatagramHeader::maximum_user_payload + 1> payload;
     for (;;)
@@ -370,11 +368,11 @@ static asio::awaitable<void> send_udp_payloads(udp::socket &local_socket, udp::s
 }
 
 static asio::awaitable<void> receive_udp_payloads(udp::socket &transfer_socket, udp::socket &local_socket,
-                                                  auto &receiver)
+                                                  auto &channel)
 {
     for (;;)
     {
-        const auto payload = co_await receiver.receive(transfer_socket);
+        const auto payload = co_await channel.receive(transfer_socket);
         const auto sent = co_await local_socket.async_send(payload, asio::use_awaitable);
         if (sent != payload.size())
         {
@@ -383,20 +381,15 @@ static asio::awaitable<void> receive_udp_payloads(udp::socket &transfer_socket, 
     }
 }
 
-asio::awaitable<void> relay_udp_connected(udp::socket &local_socket, udp::socket &transfer_socket,
-                                          UdpChannel &channel)
-{
-    UdpChannel::Receiver receiver(channel);
-    co_await await_transfers(send_udp_payloads(local_socket, transfer_socket, channel),
-                             receive_udp_payloads(transfer_socket, local_socket, receiver));
-}
-
-asio::awaitable<void> relay_udp_connected(udp::socket &local_socket, udp::socket &transfer_socket,
-                                          DtlsChannel &channel)
+template <class Channel>
+asio::awaitable<void> relay_udp_connected(udp::socket &local_socket, udp::socket &transfer_socket, Channel &channel)
 {
     return await_transfers(send_udp_payloads(local_socket, transfer_socket, channel),
                            receive_udp_payloads(transfer_socket, local_socket, channel));
 }
+
+template asio::awaitable<void> relay_udp_connected(udp::socket &, udp::socket &, UdpChannel &);
+template asio::awaitable<void> relay_udp_connected(udp::socket &, udp::socket &, DtlsChannel &);
 
 asio::awaitable<void> await_transfers(asio::awaitable<void> outgoing, asio::awaitable<void> incoming,
                                       StreamActivity *activity)

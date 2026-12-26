@@ -330,15 +330,14 @@ void setup_deadlines()
     }
     {
         Fixture f;
-        f.outbound.activate(f.client, UdpLimits::unknown_link(), false);
-        const BytesBuf data(4 * UdpLimits::smallest);
-        const auto end = Clock::now() + 100ms;
-        auto sent = asio::co_spawn(f.io, f.outbound.send(f.client, data, end), asio::use_future);
-        f.io.run_one();
-        require(!f.take(f.left).empty(), "Missing first fragment");
+        // Connecting the target can exhaust the budget before confirm() starts.
+        const auto end = Clock::now() + 250ms;
+        auto client = f.request(end);
         std::this_thread::sleep_until(end);
-        expect_error(f, sent, asio::error::timed_out, "send relay datagram");
-        require(f.take(f.left).empty(), "Fragment got a fresh send budget");
+        auto ack = asio::co_spawn(f.io, f.producer.confirm(f.server), asio::use_future);
+        expect_error(f, ack, asio::error::timed_out, "service confirmation");
+        require(f.take(f.right).empty(), "Expired setup sent a late confirmation");
+        expect_error(f, client, asio::error::timed_out, "service confirmation");
     }
 }
 
@@ -388,18 +387,40 @@ void blocked_setup()
         f.step();
         if (!cancel)
         {
-            expect_error(f, hello, asio::error::timed_out, "send relay datagram");
+            expect_error(f, hello, asio::error::timed_out, "DTLS handshake");
             continue;
         }
         f.client.cancel();
         expect_error(f, hello, asio::error::operation_aborted);
     }
     {
+        // Leave one send slot for the first packet of the fragmented server flight.
+        Fixture f;
+        f.fragment();
+        local_pair(f.server, f.right);
+        fill(f.server);
+        require(f.take(f.right).size() == 1, "Missing send queue filler");
+        const auto end = Clock::now() + 250ms;
+        auto client = asio::co_spawn(f.io, f.consumer.handshake(f.client, end + 2s), asio::use_future);
+        auto server = asio::co_spawn(f.io, f.producer.handshake(f.server, end), asio::use_future);
+        f.step();
+        for (auto wire = f.take(f.left); !wire.empty(); wire = f.take(f.left))
+            f.right.send(asio::buffer(wire));
+        expect_error(f, server, asio::error::timed_out, "DTLS handshake");
+        auto wire = f.take(f.right);
+        while (wire.size() == 1)
+            wire = f.take(f.right);
+        require(wire.size() > DatagramHeader::length + UdpLimits::header, "Missing first server packet");
+        f.client.cancel();
+        expect_error(f, client, asio::error::operation_aborted);
+        require(f.take(f.right).empty(), "Cancelled handshake resumed sending fragments");
+    }
+    {
         Fixture f;
         local_pair(f.client, f.left);
         auto client = f.request(Clock::now() + 450ms);
         fill(f.client);
-        expect_error(f, client, asio::error::timed_out, "send relay datagram");
+        expect_error(f, client, asio::error::timed_out, "service confirmation");
     }
     {
         Fixture f;
@@ -407,7 +428,7 @@ void blocked_setup()
         auto client = f.request(Clock::now() + 250ms);
         fill(f.server);
         auto ack = asio::co_spawn(f.io, f.producer.confirm(f.server), asio::use_future);
-        expect_error(f, ack, asio::error::timed_out, "send relay datagram");
+        expect_error(f, ack, asio::error::timed_out, "service confirmation");
         expect_error(f, client, asio::error::timed_out, "service confirmation");
     }
 }

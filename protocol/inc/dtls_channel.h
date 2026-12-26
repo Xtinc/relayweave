@@ -67,37 +67,30 @@ class DtlsChannel
     asio::awaitable<asio::const_buffer> receive(Socket &socket);
 
   private:
+    asio::awaitable<void> perform_handshake(Socket &socket);
+    asio::awaitable<void> exchange_service(Socket &socket);
+
     /** @brief Drain each generated BIO datagram before suspending on its carrier send. */
     asio::awaitable<bool> flush(Socket &socket, Packet &packet);
     /** @brief Feed one reassembled record or handle an OpenSSL retransmission timer. */
     asio::awaitable<void> input(Socket &socket, Clock::time_point until);
     /** @brief Read through control traffic until an application record or timer expiry. */
-    asio::awaitable<Bytes> read_record(Socket &socket, Clock::time_point until);
+    asio::awaitable<Bytes> read_record(Socket &socket, Clock::time_point until = Clock::time_point::max());
     /** @brief Encrypt and submit one bounded record before processing another. */
     asio::awaitable<bool> write_record(Socket &socket, Bytes record, Packet &packet);
 
     UdpChannel &channel_;
-    UdpChannel::Receiver receiver_;
     DatagramAssembly assembly_;
     std::unique_ptr<SSL, decltype(&SSL_free)> ssl_;
     std::unique_ptr<BIO, decltype(&BIO_free)> network_{nullptr, BIO_free};
     const bool producer_;
     BytesBuf request_;
     std::uint32_t sequence_ = 0;
-    Clock::time_point send_until_ = Clock::time_point::max();
+    // Reuse one timer through the Producer's first confirmation, then release it.
+    std::optional<asio::steady_timer> setup_timer_;
     std::array<std::uint8_t, UdpLimits::dtls_plaintext> plaintext_;
     Packet control_;
     Packet outgoing_;
 };
-
-/**
- * @brief Relay encrypted datagrams on the Producer transfer executor.
- * @param local_socket Connected target.
- * @param transfer_socket Connected relay.
- * @param channel Authenticated association borrowed until both directions drain.
- * @return Completes after cancellation or failure of either direction.
- */
-asio::awaitable<void> relay_udp_connected(asio::ip::udp::socket &local_socket,
-                                          asio::ip::udp::socket &transfer_socket, DtlsChannel &channel);
 
 #endif
