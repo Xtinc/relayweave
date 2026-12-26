@@ -37,9 +37,9 @@ relayweave-dashboard_<upstream-version>-<debian-release>_all.deb
 例如：
 
 ```text
-relayweave-node_1.0.0-1_arm64.deb
-relayweave-agent_1.0.0-1_arm64.deb
-relayweave-proxy_1.0.0-1_arm64.deb
+relayweave-node_1.1.0-1_arm64.deb
+relayweave-agent_1.1.0-1_arm64.deb
+relayweave-proxy_1.1.0-1_arm64.deb
 ```
 
 版本来源只有两处：
@@ -47,7 +47,7 @@ relayweave-proxy_1.0.0-1_arm64.deb
 - upstream version 在顶层 [`CMakeLists.txt`](../CMakeLists.txt) 的 `project(relayweave VERSION ...)` 中维护；
 - Debian revision 使用 CMake cache 变量 `RELAYWEAVE_PACKAGE_RELEASE`。直接配置新构建目录时，[PackagingDeb.cmake](../cmake/PackagingDeb.cmake) 默认为 `4`。[打包脚本](../scripts/build_deb.sh) 会显式传入同名环境变量，未设置或为空时传入 `1`。
 
-应用输出的版本、CMake project version 和包的 upstream version 来自同一 `PROJECT_VERSION`。只修改 Debian 构建或维护脚本而应用版本不变时，可以递增 revision，例如从 `1.0.0-1` 变为 `1.0.0-2`。
+应用输出的版本、CMake project version 和包的 upstream version 来自同一 `PROJECT_VERSION`。只修改 Debian 构建或维护脚本而应用版本不变时，可以递增 revision，例如从 `1.1.0-1` 变为 `1.1.0-2`。
 
 Dashboard 是纯 Python 包，架构固定为 `all`。构建时只复制源码，不绑定构建机的 Python 版本；运行时使用系统 `python3` 及发行版提供的 Flask、cbor2 和 Waitress。安装包中的 Python 最低版本约束（当前为 `>= 3.10`）不是固定版本要求，部署端无需与构建机使用相同的 Python 版本。其他包的架构由 CPack/DPKG 根据当前构建目标自动填写，例如 `amd64`、`arm64` 或 `armhf`。包文件名始终包含架构；交叉编译时必须确保工具链目标与 Debian architecture 一致。
 
@@ -132,14 +132,14 @@ Linux 上 GCC 的 `libstdc++` 和 `libgcc` 也被静态链接，glibc 等其他�
 
 | 文件示例 | 单层组件目录内的文件（动态模式另含两个 OpenSSL DLL） |
 |---|---|
-| `relayweave-node_1.0.9_windows_amd64.zip` | `relayweave-node.exe`、`node.json`、空 `certs/` |
-| `relayweave-agent_1.0.9_windows_amd64.zip` | `relayweave-agent.exe`、`agent.json`、`start-agent.ps1`、空 `certs/` |
-| `relayweave-proxy_1.0.9_windows_amd64.zip` | `relayweave-proxy.exe`、`proxy.json` |
+| `relayweave-node_1.1.0_windows_amd64.zip` | `relayweave-node.exe`、`node.json`、空 `certs/` |
+| `relayweave-agent_1.1.0_windows_amd64.zip` | `relayweave-agent.exe`、`agent.json`、`start-agent.ps1`、空 `certs/` |
+| `relayweave-proxy_1.1.0_windows_amd64.zip` | `relayweave-proxy.exe`、`proxy.json` |
 
 Dashboard 保留 Python 源码和 Linux Deb 部署方式。Windows 软件 ZIP 不含证书、私钥或服务注册脚本。下面以 Agent 首次安装为例，先将软件包和签发端的 `deploy/agent-exit-a.zip` 传到本机，仅允许受信任的账户访问含私钥的压缩包和解压目录。
 
 ```powershell
-Expand-Archive .\relayweave-agent_1.0.9_windows_amd64.zip -DestinationPath .
+Expand-Archive .\relayweave-agent_1.1.0_windows_amd64.zip -DestinationPath .
 Expand-Archive .\agent-exit-a.zip -DestinationPath .\relayweave-agent\certs
 notepad .\relayweave-agent\agent.json
 .\relayweave-agent\relayweave-agent.exe .\relayweave-agent\agent.json
@@ -165,7 +165,7 @@ scripts/build_deb.sh
 - 配置 `Release`；
 - 关闭测试目标；
 - 使用静态 OpenSSL 和项目库、关闭 io_uring，避免沿用旧构建缓存引入额外动态库；
-- 脚本默认传入 Debian revision `1`。项目版本为 `1.0.9` 时生成 `1.0.9-1`；
+- 脚本默认传入 Debian revision `1`。项目版本为 `1.1.0` 时生成 `1.1.0-1`；
 - 使用单作业编译，降低小内存设备的峰值占用；
 - 把结果写入 `build-package/packages/`。
 
@@ -232,9 +232,9 @@ Node 和 Agent 包只创建证书目录，不包含证书或私钥；Proxy 不�
 使用 `apt` 安装本地包，让它同时解析共享库依赖：
 
 ```console
-sudo apt install ./build-package/packages/relayweave-node_1.0.0-1_arm64.deb
-sudo apt install ./build-package/packages/relayweave-agent_1.0.0-1_arm64.deb
-sudo apt install ./build-package/packages/relayweave-proxy_1.0.0-1_arm64.deb
+sudo apt install ./build-package/packages/relayweave-node_1.1.0-1_arm64.deb
+sudo apt install ./build-package/packages/relayweave-agent_1.1.0-1_arm64.deb
+sudo apt install ./build-package/packages/relayweave-proxy_1.1.0-1_arm64.deb
 ```
 
 只安装当前主机需要的角色；应用代理通常与发布该代理服务的 Agent 安装在同一台远端主机。仅发布 TCP/TLS 入口时可使用 HTTP 和 SOCKS5 CONNECT。UDP ASSOCIATE 的动态端口与来源要求见[代理设计](SOCKS5代理设计.md#使用方式)。
@@ -333,9 +333,9 @@ sudo python3 scripts/configure_tcp.py --restore /var/backups/relayweave/tcp/<备
 用 `apt install` 安装更高版本或更高 Debian revision 的本地包：
 
 ```console
-sudo apt install ./relayweave-node_1.0.0-2_arm64.deb
-sudo apt install ./relayweave-agent_1.0.0-2_arm64.deb
-sudo apt install ./relayweave-proxy_1.0.0-2_arm64.deb
+sudo apt install ./relayweave-node_1.1.0-2_arm64.deb
+sudo apt install ./relayweave-agent_1.1.0-2_arm64.deb
+sudo apt install ./relayweave-proxy_1.1.0-2_arm64.deb
 ```
 
 升级行为：
