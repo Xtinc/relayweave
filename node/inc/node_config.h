@@ -82,8 +82,6 @@ struct NodeConfig
     StreamNodeConfig tcp;
     DatagramNodeConfig datagram;
     std::filesystem::path ca_file;
-    std::filesystem::path revoked_file;
-    std::unordered_set<std::string> consumer_services;
     std::filesystem::path server_ca_file;
     std::filesystem::path certificate_chain;
     std::filesystem::path private_key;

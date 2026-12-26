@@ -1,12 +1,10 @@
 add_library(relayweave_protocol
     src/message.cpp
-    src/peer_identity.cpp
     src/node_journal.cpp
     src/random_id.cpp
     src/icmp.cpp
     src/link_quality.cpp
     src/udp_channel.cpp
-    src/dtls_channel.cpp
     src/xfr_channel.cpp
     src/tls_channel.cpp
     src/lnk_channel.cpp

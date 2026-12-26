@@ -182,16 +182,14 @@ struct Business
         encrypted = tls_entry.local_endpoint();
         datagram = udp_entry.local_endpoint();
         AgentConfig publish;
-        publish.business_ca_file = test_data::directory() / "tls_channel_test_client_ca.pem";
         AgentConfig subscribe;
-        subscribe.business_ca_file = test_data::directory() / "tls_channel_test_client_ca.pem";
         publish.host = subscribe.host = host;
         publish.port = subscribe.port = config.control.port;
         publish.services = {{"plain", host, plain_target.local_endpoint().port(), RelayProtocol::Tcp},
                             {"secure", host, secure_target.local_endpoint().port(), RelayProtocol::Tls},
                             {"datagram", host, udp_target.local_endpoint().port(), RelayProtocol::Udp}};
         subscribe.forwards = {{"plain", host, plain.port(), RelayProtocol::Tcp},
-                              {"secure", host, encrypted.port(), RelayProtocol::Tls, {}, "test-agent"},
+                              {"secure", host, encrypted.port(), RelayProtocol::Tls},
                               {"datagram", host, datagram.port(), RelayProtocol::Udp}};
         subscribe.udp_idle_timeout = 500ms;
 

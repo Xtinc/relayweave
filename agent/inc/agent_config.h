@@ -23,7 +23,6 @@ struct AgentForwardConfig
     std::uint16_t listen_port = 0;
     RelayProtocol protocol = RelayProtocol::Tcp;
     std::vector<std::string> path;
-    std::string peer_id;
 };
 
 struct AgentConfig
@@ -32,9 +31,6 @@ struct AgentConfig
     std::string network_label = "default";
     std::uint16_t port = 0;
     std::filesystem::path ca_file;
-    std::filesystem::path revoked_file;
-    std::unordered_set<std::string> consumer_services;
-    std::filesystem::path business_ca_file;
     std::filesystem::path certificate_chain;
     std::filesystem::path private_key;
     std::optional<std::string> server_name;

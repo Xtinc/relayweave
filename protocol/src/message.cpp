@@ -7,29 +7,35 @@
 #include <string_view>
 #include <utility>
 
-static constexpr std::pair<RelayProtocol, std::string_view> relay_protocols[] = {
-    {RelayProtocol::Tcp, "tcp"},
-    {RelayProtocol::Tls, "tls"},
-    {RelayProtocol::Udp, "udp"},
-    {RelayProtocol::Dtls, "dtls"},
-};
-
 std::string_view relay_protocol_name(RelayProtocol protocol) noexcept
 {
-    const auto entry =
-        std::ranges::find_if(relay_protocols, [protocol](const auto &item) { return item.first == protocol; });
-    return entry == std::end(relay_protocols) ? "unknown" : entry->second;
+    switch (protocol)
+    {
+    case RelayProtocol::Tcp:
+        return "tcp";
+    case RelayProtocol::Tls:
+        return "tls";
+    case RelayProtocol::Udp:
+        return "udp";
+    }
+    return "unknown";
 }
 
 RelayProtocol parse_relay_protocol(std::string_view value)
 {
-    const auto entry =
-        std::ranges::find_if(relay_protocols, [value](const auto &item) { return item.second == value; });
-    if (entry == std::end(relay_protocols))
+    if (value == "tcp")
     {
-        throw std::invalid_argument("protocol must be tcp, tls, udp, or dtls");
+        return RelayProtocol::Tcp;
     }
-    return entry->first;
+    if (value == "udp")
+    {
+        return RelayProtocol::Udp;
+    }
+    if (value == "tls")
+    {
+        return RelayProtocol::Tls;
+    }
+    throw std::invalid_argument("protocol must be tcp, tls, or udp");
 }
 
 static constexpr std::pair<CtrlCommand, std::string_view> ctrl_commands[] = {
@@ -252,9 +258,9 @@ RelayProtocol required_protocol(const njson &parent, std::string_view location)
     {
         return parse_relay_protocol(required_string(parent, "protocol", location));
     }
-    catch (const std::invalid_argument &error)
+    catch (const std::invalid_argument &)
     {
-        throw std::runtime_error(std::string(location) + "." + error.what());
+        throw std::runtime_error(std::string(location) + ".protocol must be tcp, tls, or udp");
     }
 }
 
@@ -714,19 +720,6 @@ std::optional<std::uint64_t> DatagramHeader::decode(std::span<const std::uint8_t
     return session_id == 0 ? std::nullopt : std::optional(session_id);
 }
 
-std::string encode_hex(std::span<const std::uint8_t> bytes)
-{
-    constexpr char hex[] = "0123456789abcdef";
-    std::string result;
-    result.reserve(bytes.size() * 2);
-    for (const auto byte : bytes)
-    {
-        result += hex[byte >> 4];
-        result += hex[byte & 15];
-    }
-    return result;
-}
-
 CtrlMessage RelayAttach::to_msg(const RelayAttach &self)
 {
     if (self.role != Producer && self.role != Consumer)
@@ -742,7 +735,15 @@ CtrlMessage RelayAttach::to_msg(const RelayAttach &self)
     njson params{{"role", self.role}, {"uuid", self.uuid}, {"ticket", self.ticket}};
     if (self.connection_id)
     {
-        params["connection_id"] = encode_hex(*self.connection_id);
+        constexpr char hex[] = "0123456789abcdef";
+        std::string encoded;
+        encoded.reserve(self.connection_id->size() * 2);
+        for (const auto byte : *self.connection_id)
+        {
+            encoded.push_back(hex[byte >> 4]);
+            encoded.push_back(hex[byte & 15]);
+        }
+        params["connection_id"] = std::move(encoded);
     }
     return CtrlMessage{CtrlCommand::RelayAttach, std::move(params)};
 }

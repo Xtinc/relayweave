@@ -2,7 +2,8 @@
 relayweave_test(link_quality link_quality_test.cpp
     LIBRARIES relayweave_routing_lib LABELS routing unit)
 relayweave_test(routing routing_test.cpp
-    LIBRARIES relayweave_routing_lib LABELS routing unit)
+    LIBRARIES relayweave_routing_lib LABELS routing unit
+    ARGS "${CMAKE_CURRENT_BINARY_DIR}/routing_test_report.html")
 
 relayweave_test(probe_set probe_set_test.cpp
     LIBRARIES relayweave_routing_lib LABELS routing integration)

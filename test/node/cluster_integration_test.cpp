@@ -1,4 +1,3 @@
-#include "tls_credentials.h"
 #include "service_registration.h"
 #include "tls_test_config.h"
 #include "node_address_fixture.h"
@@ -546,7 +545,6 @@ asio::awaitable<void> verify_public_queries(const std::shared_ptr<TLSChannel> &p
                                            asio::ssl::context &client_context, RelayNode &master,
                                            std::uint16_t master_port, std::uint16_t slave_port)
 {
-    auto dashboard = test_tls::endpoint("dashboard");
     auto local = co_await connect(client_context, slave_port);
     auto remote = co_await connect(client_context, master_port);
     co_await test_service::register_one(*local, 100, "public-query", "tcp");
@@ -579,15 +577,11 @@ asio::awaitable<void> verify_public_queries(const std::shared_ptr<TLSChannel> &p
         }
         std::cout << "[MESSAGES] topology unrelated_peer_queries=" << unrelated_queries << '\n';
         require(unrelated_queries == 0, "Topology query reached a non-master Node");
-        auto monitor = co_await connect(dashboard, client == local ? slave_port : master_port);
-        monitor->send(CtrlMessage(CtrlCommand::ServerCluster, njson{{"request_id", 104U}}));
+        client->send(CtrlMessage(CtrlCommand::ServerCluster, njson{{"request_id", 104U}}));
         std::set<std::string> reported;
         for (unsigned i = 0; i < 2; ++i)
         {
-            const auto status = co_await client_reply(monitor, CtrlCommand::ServerStatusReported);
-            const auto &agents = status.params->at("agents");
-            require(!agents.empty() && agents[0].at("id") == "test-agent" &&
-                        agents[0].at("expires_at") > agents[0].at("connected_at"), "Missing online Agent identity");
+            const auto status = co_await client_reply(client, CtrlCommand::ServerStatusReported);
             require(!status.params->contains("journal"), "Unrequested events in cluster status");
             reported.insert(status.params->at("node_id").get<std::string>());
             require(status.params->at("request_id") == 104U && status.params->at("relays").empty() &&
@@ -595,11 +589,11 @@ asio::awaitable<void> verify_public_queries(const std::shared_ptr<TLSChannel> &p
                     "Status query changed its request, ready-only relays or startup clock");
         }
         require(reported == std::set<std::string>{"slave", "test-master"}, "Cluster status lost or duplicated a node");
-        monitor->send(CtrlMessage(CtrlCommand::ServerCluster,
+        client->send(CtrlMessage(CtrlCommand::ServerCluster,
                                  njson{{"request_id", 108U}, {"journal_after", njson::object()}}));
         for (unsigned i = 0; i < 2; ++i)
         {
-            const auto status = co_await client_reply(monitor, CtrlCommand::ServerStatusReported);
+            const auto status = co_await client_reply(client, CtrlCommand::ServerStatusReported);
             const auto &events = status.params->at("journal").at("entries");
             require(!events.empty() && events.front().at("code") == "node.started", "Missing startup event");
             if (status.params->at("node_id") == "slave")
@@ -607,18 +601,15 @@ asio::awaitable<void> verify_public_queries(const std::shared_ptr<TLSChannel> &p
                     return event.at("code") == "service.registered" && event.at("detail") == "public-query/tcp";
                 }), "Missing registration event");
         }
-        monitor->send(CtrlMessage(CtrlCommand::ServerLoad, njson{{"request_id", 105U}}));
-        const auto load = co_await client_reply(monitor, CtrlCommand::ServerLoaded);
-        monitor->disconnect();
+        client->send(CtrlMessage(CtrlCommand::ServerLoad, njson{{"request_id", 105U}}));
+        const auto load = co_await client_reply(client, CtrlCommand::ServerLoaded);
         require(load.params->contains("transfer_udp_queue_delay_us"), "Load query lost executor metrics");
     }
     local->send(CtrlMessage(CtrlCommand::ServiceList, njson{{"request_id", 106U}}));
     const auto listed = co_await client_reply(local, CtrlCommand::ServiceListed);
     require(listed.params->at("services") == njson::array({"public-query"}), "Service list lost the registration");
-    auto stats = co_await connect(dashboard, slave_port);
-    stats->send(CtrlMessage(CtrlCommand::ServerTraffic, njson{{"request_id", 107U}}));
-    const auto traffic = co_await client_reply(stats, CtrlCommand::ServerTrafficReported);
-    stats->disconnect();
+    local->send(CtrlMessage(CtrlCommand::ServerTraffic, njson{{"request_id", 107U}}));
+    const auto traffic = co_await client_reply(local, CtrlCommand::ServerTrafficReported);
     require(traffic.params->at("services").size() == 1, "Traffic query lost the registered service");
 
     // The observer holds a real lookup so replies can exercise routing without timing races.

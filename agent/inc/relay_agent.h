@@ -37,8 +37,6 @@ class RelayAgent
      * @throws std::exception On setup failure; keep executors running and call stop().
      */
     void start();
-    /** @brief Apply an on-disk revocation update on transfer_io. */
-    void reload_revocations() { forwarder_.reload_revocations(); }
     /**
      * @brief Stop admission and reconnects, cancel sessions and routing probes.
      * @pre Called sequentially by the owner outside Agent executors, without overlapping start();

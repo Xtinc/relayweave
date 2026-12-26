@@ -2,16 +2,26 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <random>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
-#include <vector>
 
 namespace
 {
 constexpr std::size_t default_test_node_limit = 4;
+
+struct Position
+{
+    double x = 0.0;
+    double y = 0.0;
+};
 
 struct Link
 {
@@ -35,6 +45,21 @@ struct TestGraph
     }
 };
 
+struct GraphCase
+{
+    std::string id;
+    std::string title;
+    std::string explanation;
+    std::vector<Link> links;
+    std::map<std::string, Position> positions;
+    std::string source;
+    std::string destination;
+    std::size_t max_nodes = default_test_node_limit;
+    std::vector<std::string> expected_nodes;
+    double expected_cost = 0.0;
+    RouteGraph::Path actual;
+};
+
 void require(bool condition, const std::string &message)
 {
     if (!condition)
@@ -56,6 +81,113 @@ Link link(std::string from, std::string to, double weight)
     return {std::move(from), std::move(to), weight};
 }
 
+std::vector<GraphCase> graph_cases()
+{
+    return {
+        {
+            "weighted-choice",
+            "加权路径竞争",
+            "直连权重 30；A→B→D 与 A→F→D 的总代价都为 14，确定性规则选择字典序更小的 B。",
+            {
+                link("A", "D", 30.0),
+                link("A", "B", 5.0),
+                link("B", "D", 5.0),
+                link("A", "C", 7.0),
+                link("C", "D", 4.0),
+                link("A", "E", 3.0),
+                link("E", "D", 9.0),
+                link("A", "F", 8.0),
+                link("F", "D", 2.0),
+                link("A", "G", 2.0),
+                link("G", "D", 20.0),
+                link("A", "H", 6.0),
+                link("H", "D", 8.0),
+            },
+            {
+                {"A", {65, 210}},
+                {"B", {365, 45}},
+                {"C", {365, 110}},
+                {"E", {365, 175}},
+                {"F", {365, 245}},
+                {"G", {365, 310}},
+                {"H", {365, 375}},
+                {"D", {700, 210}},
+            },
+            "A",
+            "D",
+            4,
+            {"A", "B", "D"},
+            14.0,
+        },
+        {
+            "layered-state",
+            "分层状态不能合并",
+            "A→B→C→X 到达 X 时已经用完四层；算法仍保留 (X, 2) 状态并找到 A→X→D。",
+            {
+                link("A", "B", 0.1),
+                link("B", "C", 0.1),
+                link("C", "X", 0.1),
+                link("A", "E", 0.2),
+                link("E", "C", 0.2),
+                link("A", "X", 5.0),
+                link("X", "D", 1.0),
+                link("A", "Y", 4.0),
+                link("Y", "D", 4.0),
+                link("A", "Z", 6.0),
+                link("Z", "D", 0.5),
+            },
+            {
+                {"A", {65, 210}},
+                {"B", {210, 45}},
+                {"C", {365, 105}},
+                {"E", {210, 170}},
+                {"X", {505, 105}},
+                {"Y", {505, 230}},
+                {"Z", {505, 350}},
+                {"D", {700, 210}},
+            },
+            "A",
+            "D",
+            4,
+            {"A", "X", "D"},
+            10.0,
+        },
+        {
+            "node-budget",
+            "最大层数约束",
+            "A→B→C→E→D 的基础边权之和只有 2，但需要五个节点；其余中继候选更贵，因此四层限制下选择 A→D。",
+            {
+                link("A", "B", 0.5),
+                link("B", "C", 0.5),
+                link("C", "E", 0.5),
+                link("E", "D", 0.5),
+                link("A", "D", 10.0),
+                link("A", "F", 3.0),
+                link("F", "D", 9.0),
+                link("A", "G", 6.0),
+                link("G", "D", 5.0),
+                link("A", "H", 2.0),
+                link("H", "D", 20.0),
+            },
+            {
+                {"A", {65, 210}},
+                {"B", {205, 45}},
+                {"C", {350, 45}},
+                {"E", {505, 45}},
+                {"F", {365, 180}},
+                {"G", {365, 245}},
+                {"H", {365, 310}},
+                {"D", {700, 210}},
+            },
+            "A",
+            "D",
+            4,
+            {"A", "D"},
+            12.0,
+        },
+    };
+}
+
 std::optional<RouteGraph::Path> path_to(const TestGraph &graph, std::string_view source,
                                        std::string_view destination, std::size_t max_nodes)
 {
@@ -63,21 +195,14 @@ std::optional<RouteGraph::Path> path_to(const TestGraph &graph, std::string_view
     return graph.shortest_path(std::span(&entry, 1), destination, max_nodes);
 }
 
-void test_path_selection()
+void run_case(GraphCase &test)
 {
-    // Equal cost via B and F must resolve lexicographically, even when F is seen first.
-    const std::vector<Link> tied{{"A", "D", 30}, {"A", "F", 8}, {"F", "D", 2},
-                                 {"A", "B", 5}, {"B", "D", 5}};
-    const auto choice = path_to({tied}, "A", "D", 4);
-    require(choice && choice->nodes == std::vector<std::string>{"A", "B", "D"}, "Wrong equal-cost path");
-    require_near(choice->cost, 14, "Wrong weighted cost");
-
-    // The cheaper arrival at X uses the entire node budget. Keep the shorter prefix too.
-    const std::vector<Link> layered{{"A", "B", 0.1}, {"B", "C", 0.1}, {"C", "X", 0.1},
-                                    {"A", "X", 5}, {"X", "D", 1}};
-    const auto bounded = path_to({layered}, "A", "D", 4);
-    require(bounded && bounded->nodes == std::vector<std::string>{"A", "X", "D"}, "Lost shallower route to X");
-    require_near(bounded->cost, 10, "Wrong bounded cost");
+    const TestGraph graph{test.links};
+    const auto result = path_to(graph, test.source, test.destination, test.max_nodes);
+    require(result.has_value(), test.id + ": no route found");
+    require(result->nodes == test.expected_nodes, test.id + ": wrong path");
+    require_near(result->cost, test.expected_cost, test.id + ": wrong cost");
+    test.actual = *result;
 }
 
 void test_directed_edges()
@@ -222,21 +347,127 @@ void test_against_exhaustive_search()
                 require_near(found->cost, batch_expected->cost, context + ": batch cost differs");
             }
         }
+
     }
 }
 
+bool selected_edge(const RouteGraph::Path &path, const Link &link)
+{
+    for (std::size_t index = 1; index < path.nodes.size(); ++index)
+    {
+        if (path.nodes[index - 1] == link.from && path.nodes[index] == link.to)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string number(double value)
+{
+    std::ostringstream stream;
+    stream << std::fixed << std::setprecision(value < 1.0 ? 1 : 0) << value;
+    return stream.str();
+}
+
+std::string path_text(const RouteGraph::Path &path)
+{
+    std::ostringstream stream;
+    for (std::size_t index = 0; index < path.nodes.size(); ++index)
+    {
+        if (index != 0)
+        {
+            stream << " → ";
+        }
+        stream << path.nodes[index];
+    }
+    return stream.str();
+}
+
+void render_case(std::ostream &output, const GraphCase &test)
+{
+    output << "<article><h2>" << test.title << "</h2><p>" << test.explanation << "</p>"
+           << "<div class=\"result\">最短路径：<strong>" << path_text(test.actual)
+           << "</strong><span>总代价 " << number(test.actual.cost) << "</span><span>最多 " << test.max_nodes
+           << " 个节点</span></div>"
+           << "<svg viewBox=\"0 0 760 420\" role=\"img\" aria-label=\"" << test.title << "\">"
+           << "<defs><marker id=\"arrow-" << test.id
+           << "\" markerWidth=\"8\" markerHeight=\"8\" refX=\"7\" refY=\"4\" orient=\"auto\">"
+           << "<path class=\"arrow-normal\" d=\"M0,0 L8,4 L0,8 Z\"/></marker>"
+           << "<marker id=\"arrow-selected-" << test.id
+           << "\" markerWidth=\"8\" markerHeight=\"8\" refX=\"7\" refY=\"4\" orient=\"auto\">"
+           << "<path class=\"arrow-selected\" d=\"M0,0 L8,4 L0,8 Z\"/></marker></defs>";
+
+    for (const auto &edge : test.links)
+    {
+        const auto from = test.positions.at(edge.from);
+        const auto to = test.positions.at(edge.to);
+        const auto chosen = selected_edge(test.actual, edge);
+        const auto delta_x = to.x - from.x;
+        const auto delta_y = to.y - from.y;
+        const auto length = std::hypot(delta_x, delta_y);
+        const auto start_x = from.x + delta_x * 28.0 / length;
+        const auto start_y = from.y + delta_y * 28.0 / length;
+        const auto end_x = to.x - delta_x * 32.0 / length;
+        const auto end_y = to.y - delta_y * 32.0 / length;
+        const auto label_x = (start_x + end_x) / 2.0;
+        const auto label_y = (start_y + end_y) / 2.0 - 8.0;
+        output << "<g class=\"edge" << (chosen ? " selected" : "") << "\">"
+               << "<line x1=\"" << start_x << "\" y1=\"" << start_y << "\" x2=\"" << end_x
+               << "\" y2=\"" << end_y << "\" marker-end=\"url(#arrow-"
+               << (chosen ? "selected-" : "") << test.id << ")\"/>"
+               << "<text x=\"" << label_x << "\" y=\"" << label_y << "\">w=" << number(edge.cost)
+               << "</text></g>";
+    }
+
+    for (const auto &[name, position] : test.positions)
+    {
+        const auto chosen = std::find(test.actual.nodes.begin(), test.actual.nodes.end(), name) != test.actual.nodes.end();
+        output << "<g class=\"node" << (chosen ? " selected" : "") << "\"><circle cx=\"" << position.x
+               << "\" cy=\"" << position.y << "\" r=\"27\"/><text x=\"" << position.x << "\" y=\""
+               << position.y + 5 << "\">" << name << "</text></g>";
+    }
+    output << "</svg></article>";
+}
+
+void write_report(const std::filesystem::path &path, const std::vector<GraphCase> &cases)
+{
+    std::ofstream output(path);
+    if (!output)
+    {
+        throw std::runtime_error("cannot create routing visualization: " + path.string());
+    }
+    output << R"HTML(<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>分层带权有向图测试</title><style>
+:root{color-scheme:light dark;--bg:#f6f7f9;--panel:#fff;--text:#17202a;--muted:#5d6975;--line:#7a8794;--path:#0b8f55;--path-soft:#dcf5e8;--border:#dce1e7}
+@media(prefers-color-scheme:dark){:root{--bg:#11151a;--panel:#1a2027;--text:#edf2f7;--muted:#aeb8c2;--line:#84909c;--path:#4fd19a;--path-soft:#193d30;--border:#333d47}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,sans-serif}main{max-width:980px;margin:auto;padding:28px 20px 48px}h1{margin:0 0 6px;font-size:25px}header p,article>p{color:var(--muted);margin:0}article{margin-top:22px;padding:20px;background:var(--panel);border:1px solid var(--border);border-radius:12px}h2{font-size:18px;margin:0 0 4px}.result{display:flex;gap:20px;flex-wrap:wrap;margin:14px 0 2px}.result span{color:var(--muted)}svg{display:block;width:100%;height:auto}.arrow-normal{fill:var(--line)}.arrow-selected{fill:var(--path)}.edge line{stroke:var(--line);stroke-width:2}.edge text{fill:var(--muted);font-size:13px;text-anchor:middle}.edge.selected line{stroke:var(--path);stroke-width:5}.edge.selected text{fill:var(--path);font-weight:600}.node circle{fill:var(--panel);stroke:var(--line);stroke-width:2}.node text{fill:var(--text);font-size:15px;font-weight:600;text-anchor:middle}.node.selected circle{fill:var(--path-soft);stroke:var(--path);stroke-width:4}@media(max-width:600px){main{padding:18px 10px}article{padding:12px}.result{gap:8px 14px}}
+</style></head><body><main><header><h1>分层带权有向图测试</h1><p>绿色粗线为 RouteGraph 实际返回的最短路径；边标签是基础权重，中继节点额外计入固定惩罚 2。</p></header>)HTML";
+    for (const auto &test : cases)
+    {
+        render_case(output, test);
+    }
+    output << "</main></body></html>\n";
+}
 } // namespace
 
-int main()
+int main(int argc, char **argv)
 {
     try
     {
-        test_path_selection();
+        auto cases = graph_cases();
+        for (auto &test : cases)
+        {
+            run_case(test);
+        }
         test_directed_edges();
         test_multiple_entries();
         test_caller_defined_node_limit();
         test_against_exhaustive_search();
-        std::cout << "[PASS] routing tests\n";
+        const std::filesystem::path report = argc > 1 ? argv[1] : "routing_test_report.html";
+        write_report(report, cases);
+        std::cout << "[PASS] routing tests\n[INFO] visualization: " << report << '\n';
         return 0;
     }
     catch (const std::exception &exception)

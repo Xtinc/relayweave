@@ -3,7 +3,7 @@
 #include "node_address_fixture.h"
 #include "stream_attach.h"
 #include "agent_network_check.h"
-#include "tls_credentials.h"
+#include "test_data.h"
 #include "node_test_config.h"
 #include "relay_agent.h"
 #include "forwarder.h"
@@ -15,8 +15,10 @@
 #include <array>
 #include <chrono>
 #include <deque>
+#include <filesystem>
 #include <future>
 #include <iostream>
+#include <openssl/ssl.h>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -41,6 +43,22 @@ void require(bool condition, const std::string &message)
     {
         throw std::runtime_error(message);
     }
+}
+
+void configure_server(asio::ssl::context &context, const std::filesystem::path &data)
+{
+    context.use_certificate_chain_file((data / "tls_channel_test_server.pem").string());
+    context.use_private_key_file((data / "tls_channel_test_server.key").string(), asio::ssl::context::pem);
+    context.load_verify_file((data / "tls_channel_test_client_ca.pem").string());
+    require(SSL_CTX_check_private_key(context.native_handle()) == 1, "Server certificate and key do not match");
+}
+
+void configure_client(asio::ssl::context &context, const std::filesystem::path &data)
+{
+    context.load_verify_file((data / "tls_channel_test_ca.pem").string());
+    context.use_certificate_chain_file((data / "tls_channel_test_client.pem").string());
+    context.use_private_key_file((data / "tls_channel_test_client.key").string(), asio::ssl::context::pem);
+    require(SSL_CTX_check_private_key(context.native_handle()) == 1, "Client certificate and key do not match");
 }
 
 std::uint16_t unused_port(asio::io_context &io, std::set<std::uint16_t> &used)
@@ -400,8 +418,11 @@ int main()
 {
     try
     {
-        auto server_context = test_tls::endpoint("server", test_tls::client_ca);
-        auto client_context = test_tls::endpoint("client");
+        const auto data = test_data::directory();
+        asio::ssl::context server_context(asio::ssl::context::tls_server);
+        asio::ssl::context client_context(asio::ssl::context::tls_client);
+        configure_server(server_context, data);
+        configure_client(client_context, data);
         asio::io_context control_io(1);
         asio::io_context transfer_io(1);
         asio::io_context udp_io(1);

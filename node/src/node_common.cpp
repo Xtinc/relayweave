@@ -7,7 +7,7 @@
 njson AttachInfo::to_params(RelayProtocol protocol) const
 {
     njson params{{"uuid", uuid}, {"ticket", ticket}, {"data_port", data_port}};
-    if (is_datagram(protocol))
+    if (protocol == RelayProtocol::Udp)
     {
         params["session_id"] = session_id;
     }

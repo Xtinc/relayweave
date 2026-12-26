@@ -36,10 +36,6 @@ if(NOT WIN32)
         RENAME node.json
         COMPONENT node
     )
-    install(FILES "${PROJECT_SOURCE_DIR}/revoked.example.json"
-        DESTINATION usr/share/relayweave-node
-        COMPONENT node
-    )
     install(DIRECTORY DESTINATION etc/relayweave/certs COMPONENT node)
     install(PROGRAMS "${PROJECT_SOURCE_DIR}/scripts/provision_relayweave.sh"
         DESTINATION usr/sbin

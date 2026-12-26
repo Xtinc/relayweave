@@ -18,7 +18,6 @@ class WindowsZipTest(unittest.TestCase):
         self.source = Path(directory.name) / 'zip source'
         self.build = Path(directory.name) / 'zip build'
         shutil.copytree(ROOT / 'cmake', self.source / 'cmake')
-        shutil.copyfile(ROOT / 'revoked.example.json', self.source / 'revoked.example.json')
         (self.source / 'scripts').mkdir()
         shutil.copyfile(ROOT / 'scripts/start-agent.ps1', self.source / 'scripts/start-agent.ps1')
         for role in ROLES:
@@ -91,10 +90,10 @@ include(cmake/Packaging.cmake)
                 if role == 'agent':
                     expected.add('start-agent.ps1')
                 if role != 'proxy':
-                    expected.update(('certs/', 'revoked.json'))
+                    expected.add('certs/')
                     config = json.loads(archive.read(f'{folder}/{role}.json'))
                     for key, value in config['certificate'].items():
-                        if key not in ('server_name', 'revoked_file'):
+                        if key != 'server_name':
                             self.assertTrue(value.startswith('certs/'), value)
                 names = set(archive.namelist()) - {folder + '/'}
                 self.assertEqual(names, {f'{folder}/{name}' for name in expected})
