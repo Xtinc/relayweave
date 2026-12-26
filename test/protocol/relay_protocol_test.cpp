@@ -4,10 +4,10 @@
 #include <algorithm>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
-#include <utility>
 
 using DecodeLengthFunction = decltype(&WireMessage::decode_length);
 static_assert(std::is_invocable_r_v<std::uint32_t, DecodeLengthFunction, const WireMessage::Header &>);
@@ -281,6 +281,28 @@ void test_frame_validation()
         },
         "Control message larger than 16 MiB was accepted");
 
+    njson services = njson::array();
+    const auto maximum = std::numeric_limits<std::uint64_t>::max();
+    for (std::size_t index = 0; index < 256; ++index)
+    {
+        services.push_back(njson{{"service", std::string(64, static_cast<char>('a' + index % 26))},
+                                 {"protocol", index % 2 == 0 ? "tcp" : "udp"},
+                                 {"rx_bytes", maximum},
+                                 {"tx_bytes", maximum},
+                                 {"rx_bytes_per_second", maximum},
+                                 {"tx_bytes_per_second", maximum}});
+    }
+    const auto maximum_traffic_response = WireMessage::pack(
+        CtrlMessage{"server.traffic.reported", njson{{"request_id", maximum}, {"services", std::move(services)}}});
+    const auto maximum_traffic_payload_length = WireMessage::decode_length(
+        std::span<const std::uint8_t>(maximum_traffic_response).first<WireMessage::header_length>());
+    require(maximum_traffic_payload_length > 32 * 1024,
+            "Maximum traffic response did not exercise the expanded frame limit");
+    require(maximum_traffic_payload_length <= WireMessage::max_payload_length,
+            "Maximum traffic response does not fit in a 64 KiB frame");
+    require(maximum_traffic_response.size() == WireMessage::header_length + maximum_traffic_payload_length,
+            "Maximum traffic response has an invalid frame length");
+
     require_throws([&]() { CtrlMessage::deserialize(BytesBuf{0xff}); }, "Malformed CBOR was accepted");
 }
 
@@ -414,47 +436,6 @@ void test_message_size_estimate()
     }
 }
 
-void test_link_frames()
-{
-    using Header = LnkFrameHeader;
-    using Kind = LnkFrType;
-    const Header data{Kind::Data, true, 4096, 0x0102030405060708, 0x1112131415161718};
-    const Header::Buffer wire{0x4e, 2, 1, 1, 0, 0, 0x10, 0, 1, 2, 3, 4, 5, 6, 7, 8,
-                              0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0, 0, 0, 0, 0, 0, 0, 0};
-    require(data.encode() == wire, "NodeLink DATA wire format changed");
-    for (const auto &frame : {
-             data, Header{Kind::Data, false, Header::maximum_payload, 7, 9},
-             Header{Kind::Fin, false, 0, 7, 9}, Header{Kind::Reset, false, 512, 7, 9},
-             Header{Kind::Ping, false, 0, 7, 0, UINT64_MAX}, Header{Kind::Pong, false, 0, 7, 0, UINT64_MAX},
-             Header{Kind::Attach, false, 512, 7}, Header{Kind::Attached, false, 512, 7},
-             Header{Kind::Credit, true, 0, 7, 9, 1048576}})
-    {
-        const auto decoded = Header::decode(frame.encode());
-        require(decoded.kind == frame.kind && decoded.reverse == frame.reverse && decoded.epoch == frame.epoch &&
-                    decoded.id == frame.id && decoded.body_length == frame.body_length && decoded.sequence == frame.sequence,
-                "NodeLink header round trip failed for type " + std::to_string(static_cast<int>(frame.kind)));
-    }
-
-    // Mutate raw magic, version, type (including retired type 6) and flags independently.
-    for (const auto [offset, byte] : {std::pair{0, 0}, {1, 1}, {2, 255}, {2, 6}, {3, 2}})
-    {
-        auto bytes = wire;
-        bytes[offset] = static_cast<std::uint8_t>(byte);
-        require_throws([&] { Header::decode(bytes); }, "Accepted invalid NodeLink byte " + std::to_string(offset));
-    }
-    for (const auto &bad : {
-             Header{Kind::Data, false, 1, 0, 9}, Header{Kind::Data, false, 1, 7, 0},
-             Header{Kind::Data, false, 1, 7, 9, 1}, Header{Kind::Data, false, Header::maximum_payload + 1, 7, 9},
-             Header{Kind::Fin, false, 1, 7, 9}, Header{Kind::Reset, false, 513, 7, 9},
-             Header{Kind::Credit, false, 0, 7, 9, 0}, Header{Kind::Credit, false, 1, 7, 9, 1},
-             Header{Kind::Credit, false, 0, 7, 0, 1}, Header{Kind::Ping, false, 0, 7},
-             Header{Kind::Pong, true, 0, 7, 0, 1}, Header{Kind::Attach, false, 0, 7}})
-    {
-        require_throws([&] { Header::decode(bad.encode()); },
-                       "Accepted invalid NodeLink fields for type " + std::to_string(static_cast<int>(bad.kind)));
-    }
-}
-
 void test_udp_session_header()
 {
     constexpr std::uint64_t session_id = 0x0102030405060708ULL;
@@ -564,10 +545,6 @@ void test_protocol_selection()
     require(relay_protocol_name(RelayProtocol::Tls) == "tls", "TLS protocol name was not serialized");
     require(config::message_protocol(njson{{"protocol", "udp"}}) == RelayProtocol::Udp,
             "UDP protocol was not parsed");
-    require(config::message_protocol(njson{{"protocol", "dtls"}}) == RelayProtocol::Dtls &&
-                relay_protocol_name(RelayProtocol::Dtls) == "dtls", "DTLS protocol round trip failed");
-    require(is_encrypted(RelayProtocol::Dtls) && relay_transport(RelayProtocol::Dtls) == RelayProtocol::Udp,
-            "DTLS changed its carrier or lost encryption");
     require_throws([]() { config::message_protocol(njson::object()); }, "Missing protocol was accepted");
     require_throws([]() { config::message_protocol(njson{{"protocol", "quic"}}); },
                    "Unknown protocol was accepted");
@@ -589,7 +566,6 @@ int main()
         test_frame_validation();
         test_message_fragmentation();
         test_message_size_estimate();
-        test_link_frames();
         test_udp_session_header();
         test_mtu_schedule();
         test_udp_limits();

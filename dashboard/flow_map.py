@@ -16,7 +16,6 @@ from typing import NamedTuple
 import xml.etree.ElementTree as ET
 
 
-RELAY_PROTOCOLS = ("tcp", "tls", "udp", "dtls")
 ROUTE_COLORS = ("#4389bd", "#7764b7", "#369b91", "#c68b42", "#bd6884", "#607eaa",
                 "#b87552", "#719b70", "#a56ca6", "#4f9caf", "#c47563", "#939044")
 
@@ -77,7 +76,7 @@ def validate_relays(node: str, raw: object) -> tuple[dict, ...]:
         if not isinstance(record, dict):
             raise ValueError("relay must be an object")
         common = {name: _text(record, name) for name in ("mode", "service", "protocol")}
-        if common["protocol"] not in RELAY_PROTOCOLS:
+        if common["protocol"] not in {"tcp", "tls", "udp"}:
             raise ValueError("invalid relay protocol")
         if common["mode"] == "single":
             allowed = {"mode", "service", "protocol", "uuid", "consumer_peer", "producer_peer"}

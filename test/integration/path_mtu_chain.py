@@ -108,28 +108,22 @@ def start(net, tmp, build, name):
     config = json.loads((ROOT / role / f"{role}.example.json").read_text())
     config["log"]["debug_enable"] = True
     cert = config["certificate"]
-    cert["revoked_file"] = str(ROOT / "test/data/revoked.json")
     if node:
         config["cluster"].update(node_id=name, role="master" if name == "b" else "slave",
                                  address="0.0.0.0" if name == "b" else IP["b"])
         config["network_ports"][0]["address"] = IP[name]
-        cert.update(ca_file=str(ROOT / "test/data/tls_channel_test_client_ca.pem"), server_ca_file="test.pem",
-                    certificate_chain="test.pem", private_key="test.key")
+        cert.update(ca_file="test.pem", server_ca_file="test.pem")
     else:
         config["server"]["host"] = IP["a" if name == "x" else "c"]
-        identity = "client" if name == "x" else "producer"
-        prefix = str(ROOT / f"test/data/tls_channel_test_{identity}")
-        cert.update(ca_file="test.pem", business_ca_file=str(ROOT / "test/data/tls_channel_test_client_ca.pem"),
-                    certificate_chain=prefix + ".pem", private_key=prefix + ".key")
+        cert.update(ca_file="test.pem")
         config["services"], config["forwards"] = [], []
-        for port, protocol in enumerate(("udp", "tls", "dtls"), 20000):
+        for port, protocol in enumerate(("udp", "tls"), 20000):
             if name == "y":
                 config["services"].append(dict(name=protocol, protocol=protocol, target_host=LOCAL, target_port=port))
             else:
                 config["forwards"].append(dict(service=protocol, protocol=protocol, path=PATH,
                                                listen_address=LOCAL, listen_port=port))
-                if protocol in ("tls", "dtls"):
-                    config["forwards"][-1]["peer_id"] = "test-producer"
+    cert.update(certificate_chain="test.pem", private_key="test.key")
     path = tmp / f"{name}.json"
     path.write_text(json.dumps(config))
     with net.enter(name), (tmp / f"{name}.log").open("w") as log:
@@ -147,7 +141,7 @@ def exchange(streams):
 
 def datagram(client, target, seq):
     data = seq.to_bytes(4, "big") + bytes(range(256)) * 20
-    client.sendto(data, target.getsockname())
+    client.sendto(data, (LOCAL, 20000))
     received, address = target.recvfrom(65535)
     if received != data:
         raise AssertionError(f"Incorrect forward UDP payload {seq}")
@@ -159,7 +153,6 @@ def datagram(client, target, seq):
 
 def exercise(net, tmp):
     target = net.endpoint("y", socket.SOCK_DGRAM, 20000)
-    encrypted = net.endpoint("y", socket.SOCK_DGRAM, 20002)
     listener = net.endpoint("y", socket.SOCK_STREAM, 20001)
     listener.listen()
     client = net.endpoint("x", socket.SOCK_DGRAM, 0)
@@ -186,15 +179,14 @@ def exercise(net, tmp):
 
     links = ("ab", "ba", "bc", "cb")
 
-    def check_budget(sock, seq, size, destination=target):
+    def check_budget(sock, seq, size):
         for dev in links:
             net.counters(dev, size)
-        peer = datagram(sock, destination, seq)
+        peer = datagram(sock, target, seq)
         for dev in links:
             net.check_wire(dev)
         return peer
 
-    check_budget(net.endpoint("x", socket.SOCK_DGRAM, 0), 0, 1300, encrypted)
     peer = check_budget(client, 0, 1300)
     if "Route forced=true service=udp/udp" not in (tmp / "x.log").read_text():
         raise AssertionError("UDP did not use the configured route")
@@ -233,9 +225,8 @@ table netdev producer_probes {
     exchange(pair)
     time.sleep(70)
     check_budget(net.endpoint("x", socket.SOCK_DGRAM, 0), 17, 1100)
-    check_budget(net.endpoint("x", socket.SOCK_DGRAM, 0), 18, 1100, encrypted)
     exchange(pair)
-    print("Fresh UDP and DTLS negotiated 1100, established TLS still transfers both ways", flush=True)
+    print("Fresh UDP negotiated 1100, established TLS still transfers both ways", flush=True)
 
 
 def test(build):
@@ -259,7 +250,7 @@ def test(build):
                 if any(p.poll() is not None for p in processes):
                     raise RuntimeError("A participant exited early")
                 log = (tmp / "x.log").read_text()
-                if all(f"Service located service={p}/{p}" in log for p in ("udp", "tls", "dtls")):
+                if "Service located service=udp/udp" in log and "Service located service=tls/tls" in log:
                     break
             else:
                 raise AssertionError("Missing service or cluster membership")

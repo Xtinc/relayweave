@@ -63,8 +63,6 @@ class RelayNode
      * @param failure_handler Optional fatal-error notification on control_io; arrange owner-thread stop().
      */
     void start(std::function<void(std::string)> failure_handler = {});
-    /** @brief Replace the policy and terminate denied control sessions on control_io. */
-    void reload_revocations();
     /**
      * @brief Stop admission, drain relays and shut down their dependencies.
      * @pre Called sequentially by the owner outside server executors, with workers still running.
@@ -86,9 +84,7 @@ class RelayNode
     void handle_cluster_message(CtrlCommand command, CtrlMessage message);
     /** @brief Stop admission and invalidate business state before notifying the external owner. */
     void cluster_failed(std::string reason);
-    /** @brief Authorize the authenticated sender before local handling or forwarding to another Node. */
-    void handle_control_message(SessionId id, const ControlSessionPtr &session, const PeerIdentity &peer,
-                                const CtrlMessage &message);
+    void handle_control_message(SessionId id, const ControlSessionPtr &session, const CtrlMessage &message);
     void detach(const AgentPeer &peer);
 
     void handle_relay(CtrlCommand command, const AgentPeer &session, const CtrlMessage &message);
@@ -114,7 +110,6 @@ class RelayNode
     asio::io_context::executor_type control_executor_;
 
     const NodeConfig config_;
-    Revocations revocations_;
     asio::ssl::context &ssl_context_;
     asio::ssl::context cluster_context_{asio::ssl::context::tls};
 

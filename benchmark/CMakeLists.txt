@@ -16,6 +16,7 @@ relayweave_benchmark(tcp_relay)
 relayweave_benchmark(tls_relay)
 relayweave_benchmark(udp_relay)
 relayweave_benchmark(flow)
+relayweave_benchmark(congestion)
 
 add_custom_target(benchmarks DEPENDS benchmark_business benchmark_tcp_relay benchmark_tls_relay benchmark_udp_relay
-    benchmark_flow)
+    benchmark_flow benchmark_congestion)

@@ -409,8 +409,7 @@ int main()
 
         config.datagram.max_relays = 3;
         constexpr std::array cases{
-            std::pair{RelayProtocol::Tcp, 1}, std::pair{RelayProtocol::Tls, 0},
-            std::pair{RelayProtocol::Udp, 3}, std::pair{RelayProtocol::Dtls, 0}};
+            std::pair{RelayProtocol::Tcp, 1}, std::pair{RelayProtocol::Tls, 0}, std::pair{RelayProtocol::Udp, 3}};
         RelayNode node(control, tcp_io, udp_io, data, ssl, config);
         const AgentPeer session{"", 1, "consumer"};
         const AgentPeer producer{"", 2, "producer"};
@@ -493,7 +492,7 @@ int main()
                                  test_access::RelayNode_multi_count_(node) == 0,
                              "Drained relays retained indices or capacity");
         };
-        // TCP and TLS share one quota. UDP and DTLS share the other. Do not pump either transfer executor:
+        // TCP and TLS share one quota; UDP has its own. Do not pump either transfer executor:
         // all admitted requests must remain counted while install is pending.
         asio::post(control, [&] {
             verify_relay_entry_validation(node, session);

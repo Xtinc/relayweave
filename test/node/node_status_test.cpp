@@ -141,7 +141,6 @@ void verify_status_fragmentation()
     njson base{{"request_id", maximum},
                {"node_id", "master-1"},
                {"uptime_ms", maximum}};
-    base["agents"] = njson::array();
     base["services"] = services;
     base["relays"] = njson::array();
     for (std::size_t index = 0; index < 1000; ++index)

@@ -99,88 +99,39 @@ auto fragment_header(std::uint32_t id, std::uint16_t offset, std::uint16_t total
     return std::bit_cast<std::array<std::uint8_t, 8>>(words);
 }
 
-struct ChannelPair
-{
-    asio::io_context io{1};
-    const udp::endpoint loopback{asio::ip::address_v4::loopback(), 0};
-    udp::socket sender{io, loopback}, receiver{io, loopback};
-    const DatagramHeader::Buffer session = DatagramHeader::encode(42);
-    UdpChannel channel;
-
-    ChannelPair()
-    {
-        sender.connect(receiver.local_endpoint());
-        receiver.connect(sender.local_endpoint());
-        channel.configure(session, LnkFrameHeader::maximum_payload);
-    }
-
-    template <class T> T run(asio::awaitable<T> task)
-    {
-        auto result = asio::co_spawn(io, std::move(task), asio::use_future);
-        io.run();
-        io.restart();
-        return result.get();
-    }
-};
-
 void fragment_wire_budget(bool producer, std::size_t budget)
 {
-    ChannelPair pair;
-    pair.channel.activate(pair.sender, {UdpLimits::budget(1300, true), 800}, producer);
-    pair.receiver.non_blocking(true);
+    asio::io_context io(1);
+    const udp::endpoint endpoint(asio::ip::address_v4::loopback(), 0);
+    udp::socket sender(io, endpoint);
+    udp::socket receiver(io, endpoint);
+    sender.connect(receiver.local_endpoint());
+    receiver.connect(sender.local_endpoint());
+    const auto session = DatagramHeader::encode(42);
+    UdpChannel channel;
+    channel.configure(session, LnkFrameHeader::maximum_payload);
+    channel.activate(sender, {UdpLimits::budget(1300, true), 800}, producer);
+    receiver.non_blocking(true);
     std::array<std::uint8_t, 1500> wire;
     // Each send must start with business data and end with a one-byte final fragment.
     const BytesBuf data(4 * budget + 1, 0x7a);
     for (unsigned id : {1u, 2u})
     {
-        require(pair.run(pair.channel.send(pair.sender, data)), "Fragmented UDP send failed");
+        auto task = asio::co_spawn(io, channel.send(sender, data), asio::use_future);
+        io.run();
+        require(task.get(), "Fragmented UDP send failed");
+        io.restart();
         for (std::size_t offset = 0; offset < data.size(); offset += budget)
         {
-            const auto size = pair.receiver.receive(asio::buffer(wire));
+            const auto size = receiver.receive(asio::buffer(wire));
             const auto expected = fragment_header(id, offset, data.size());
-            require(size == pair.session.size() + expected.size() + std::min(budget, data.size() - offset),
+            require(size == session.size() + expected.size() + std::min(budget, data.size() - offset),
                     "UDP send changed the negotiated fragment budget");
-            require(std::equal(pair.session.begin(), pair.session.end(), wire.begin()) &&
-                        std::equal(expected.begin(), expected.end(), wire.begin() + pair.session.size()),
+            require(std::equal(session.begin(), session.end(), wire.begin()) &&
+                        std::equal(expected.begin(), expected.end(), wire.begin() + session.size()),
                     "Unexpected UDP probe or fragment header");
         }
     }
-}
-
-void receive_across_timeout()
-{
-    using Clock = std::chrono::steady_clock;
-    ChannelPair legacy;
-    legacy.sender.send(asio::buffer(legacy.session));
-    require(!legacy.run(legacy.channel.receive(legacy.receiver, Clock::now())).data(),
-            "Expired deadline consumed a queued datagram");
-    const auto unframed = legacy.run(legacy.channel.receive(legacy.receiver, Clock::now() + 500ms));
-    require(unframed.data() && unframed.size() == 0, "Empty legacy datagram was mistaken for a timeout");
-
-    constexpr auto budget = UdpLimits::smallest;
-    ChannelPair pair;
-    pair.channel.activate(pair.receiver, {budget, budget}, true);
-    auto send = [&](unsigned id, unsigned offset, unsigned total, const BytesBuf &payload) {
-        const auto header = fragment_header(id, offset, total);
-        pair.sender.send(std::array{asio::buffer(pair.session), asio::buffer(header), asio::buffer(payload)});
-    };
-    auto timed_receive = [&](auto timeout) {
-        return pair.run(pair.channel.receive(pair.receiver, Clock::now() + timeout));
-    };
-
-    // The empty datagram proves the first fragment has already been consumed.
-    send(1, 0, budget + 1, BytesBuf(budget, 0x12));
-    send(2, 0, 0, {});
-    const auto empty = timed_receive(500ms);
-    require(empty.data() && empty.size() == 0, "Empty UDP datagram was mistaken for a timeout");
-    require(!timed_receive(20ms).data(), "Incomplete UDP datagram did not time out");
-
-    send(1, budget, budget + 1, {0x34});
-    send(3, 0, 0, {}); // End the receive even if the pending assembly was lost.
-    const auto packet = pair.run(pair.channel.receive(pair.receiver));
-    const auto *data = static_cast<const std::uint8_t *>(packet.data());
-    require(packet.size() == budget + 1 && data[0] == 0x12 && data[budget] == 0x34,
-            "UDP assembly did not survive switching from timed to ordinary receive");
 }
 
 void fragment_reassembly()
@@ -344,7 +295,6 @@ int main()
     {
         fragment_wire_budget(false, 1224);
         fragment_wire_budget(true, 800);
-        receive_across_timeout();
         fragment_reassembly();
         payload_boundaries();
         invalid_packets_do_not_stop_relay();

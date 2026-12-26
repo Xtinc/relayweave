@@ -1,4 +1,5 @@
 #include "failing_payload_pool.h"
+#include "platform.h"
 #include "flow_test_io.h"
 #include "tls_channel.h"
 #include "udp_channel.h"
@@ -6,6 +7,10 @@
 #include <deque>
 #include <future>
 #include <iostream>
+#include <fstream>
+#if RELAYWEAVE_PLATFORM_LINUX
+#include <unistd.h>
+#endif
 
 using namespace std::chrono_literals;
 TEST_MEMBER(FlowProtocol, retired_)
@@ -245,21 +250,45 @@ static void flow_capacity_tests()
         fixture.prepare(1001);
         check(test_access::FlowProtocol_flows_(fixture.channel).contains(1001),
               "expired identity did not restore count capacity");
+    }
+}
 
-        // At capacity, closing one endpoint must release its state and leave the other usable.
-        for (const auto id : {2u, 3u})
+static void flow_churn_tests()
+{
+    LocalFixture fixture;
+    auto rss_bytes = []() -> std::size_t {
+#if RELAYWEAVE_PLATFORM_LINUX
+        std::ifstream stat("/proc/self/statm");
+        std::size_t total = 0, resident = 0;
+        stat >> total >> resident;
+        return resident * static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+#else
+        return 0;
+#endif
+    };
+    std::size_t first_rss = 0, last_rss = 0, peak_rss = 0;
+    for (std::uint64_t round = 0; round < 40; ++round)
+    {
+        for (std::uint64_t slot = 0; slot < 8; ++slot)
+            fixture.prepare(2000 + round * 8 + slot, slot % 2 ? RelayProtocol::Udp : RelayProtocol::Tcp);
+        check(test_access::FlowProtocol_flows_(fixture.channel).size() == 8, "churn changed fixed concurrency");
+        for (std::uint64_t slot = 0; slot < 8; ++slot)
         {
-            const std::weak_ptr<FlowState> state = test_access::FlowProtocol_flows_(fixture.channel).at(id);
-            const bool udp = mode == 1 || (mode == 2 && id % 2);
-            const BytesBuf payload(udp ? LnkFrameHeader::maximum_payload : 32768, 0x5a);
-            check(fixture.send(id, payload) && fixture.receive(id) == payload, "Flow at capacity lost payload");
-            if (!udp)
-                fixture.complete(id);
+            const auto id = 2000 + round * 8 + slot;
+            const BytesBuf payload(slot % 2 ? LnkFrameHeader::maximum_payload : 32768, 0x5a);
+            check(fixture.send(id, payload), "churn could not enqueue payload");
+            check(fixture.receive(id) == payload, "churn corrupted payload");
+            if (slot % 2 == 0) fixture.complete(id);
             fixture.close(id);
             fixture.ports.erase(id);
-            check(state.expired(), "Closed Flow retained its state");
         }
+        check(test_access::FlowProtocol_flows_(fixture.channel).empty(), "churn retained active Flows");
+        last_rss = rss_bytes();
+        if (!round) first_rss = last_rss;
+        peak_rss = std::max(peak_rss, last_rss);
     }
+    std::cout << "[PASS] 40 mixed Flow churn rounds, concurrency=8; RSS first/last/peak bytes="
+              << first_rss << '/' << last_rss << '/' << peak_rss << '\n';
 }
 
 static void datagram_admission_tests()
@@ -267,7 +296,10 @@ static void datagram_admission_tests()
     {
         LocalFixture fixture;
         fixture.prepare(200, RelayProtocol::Udp);
+        // A full datagram at the minimum PMTU must fit without draining either queue.
         constexpr auto capacity = UdpLimits::routed_burst;
+        static_assert(capacity * UdpLimits::smallest >= LnkFrameHeader::maximum_payload);
+        static_assert((capacity - 1) * UdpLimits::smallest < LnkFrameHeader::maximum_payload);
         for (std::size_t index = 0; index < capacity; ++index)
         {
             check(fixture.send(200, {9}), "UDP burst was rejected early");
@@ -1103,6 +1135,7 @@ int main()
     {
         stream_admission_tests();
         flow_capacity_tests();
+        flow_churn_tests();
         datagram_admission_tests();
         credit_tests::run();
         wire_tests();

@@ -13,7 +13,6 @@ main thread. Auto-reconnects with exponential backoff, mirroring RelayAgent.
 from __future__ import annotations
 
 import logging
-import re
 import socket
 import ssl
 import threading
@@ -22,7 +21,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 
 from history_store import HistoryStore
-from flow_map import RELAY_PROTOCOLS, FlowCollection, validate_relays
+from flow_map import FlowCollection, validate_relays
 from proxy_protocol import (
     CtrlMessage,
     HEADER_LENGTH,
@@ -77,7 +76,7 @@ class ServiceTraffic:
     """
 
     service: str
-    protocol: str
+    protocol: str  # "tcp", "tls", or "udp"
     rx_bytes: int
     tx_bytes: int
     rx_bytes_per_second: int
@@ -144,7 +143,6 @@ class NodeSnapshot:
 
     node_id: str
     uptime_ms: int | None = None
-    agents: tuple[dict, ...] = ()
     service_traffic: dict[str, ServiceTraffic] = field(default_factory=dict)
     service_traffic_updated: float = 0.0
     last_round: int = 0
@@ -614,21 +612,6 @@ class ProxyControlClient:
             self._snapshot.journal = window
             self._snapshot.journal_version = uuid.uuid4().hex
 
-    def _agents(self, agents: object) -> tuple[dict, ...]:
-        if not isinstance(agents, list):
-            raise ValueError("server.status.reported.agents must be an array")
-        snapshot = []
-        for agent in agents:
-            if (not isinstance(agent, dict) or set(agent) != {"id", "peer", "connected_at", "expires_at"}
-                    or not isinstance(agent["id"], str)
-                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", agent["id"])
-                    or not isinstance(agent["peer"], str) or not agent["peer"]):
-                raise ValueError("invalid online Agent")
-            for field in ("connected_at", "expires_at"):
-                self._unsigned(agent, field, 253402300799)
-            snapshot.append(agent.copy())
-        return tuple(snapshot)
-
     def _record_status(self, params: dict) -> None:
         request_id = self._unsigned(params, "request_id")
         node_id = params.get("node_id")
@@ -636,7 +619,6 @@ class ProxyControlClient:
             raise ValueError("server.status.reported.node_id must be a non-empty string")
         uptime_ms = self._unsigned(params, "uptime_ms")
         relays = validate_relays(node_id, params.get("relays"))
-        agents = self._agents(params.get("agents"))
 
         batch = None
         if "journal" in params:
@@ -656,7 +638,7 @@ class ProxyControlClient:
             protocol = entry.get("protocol")
             if not isinstance(name, str) or not name:
                 raise ValueError("server.status.reported service name must be a non-empty string")
-            if protocol not in RELAY_PROTOCOLS:
+            if protocol not in {"tcp", "tls", "udp"}:
                 raise ValueError("server.status.reported service protocol is invalid")
             if name in by_service:
                 raise ValueError("server.status.reported repeats a service")
@@ -715,7 +697,6 @@ class ProxyControlClient:
             node = NodeSnapshot(
                 node_id=node_id,
                 uptime_ms=uptime_ms,
-                agents=agents,
                 service_traffic=by_service,
                 service_traffic_updated=timestamp,
                 last_round=round_number,

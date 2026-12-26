@@ -1,4 +1,3 @@
-#include "tls_credentials.h"
 #include "service_registration.h"
 #include "node_address_fixture.h"
 #include "stream_attach.h"
@@ -325,8 +324,7 @@ asio::awaitable<void> exercise(const std::shared_ptr<TLSChannel> &consumer, cons
     const auto offer = co_await receive(producer, CtrlCommand::RelayOffer);
     const auto &first = *opened.params;
     const auto &last = *offer.params;
-    auto dashboard = test_tls::endpoint("dashboard", entry.server_ca_file);
-    auto monitor = co_await connect_control(dashboard, entry);
+    auto monitor = co_await connect_control(ssl, entry);
     co_await verify_flow_reports(monitor, path.front(), path.back(), epoch,
                                 first.at("flow_id").get<std::uint64_t>(), 1, protocol, path, false);
     require(first.at("flow_id") == last.at("flow_id") && first.at("epoch") == epoch,
@@ -362,7 +360,8 @@ asio::awaitable<void> exercise(const std::shared_ptr<TLSChannel> &consumer, cons
             "Data/control endpoints were confused");
     const auto executor = co_await asio::this_coro::executor;
     std::vector<tcp::socket> streams;
-    auto business_ssl = make_business_context(ssl, test_tls::client_ca, RelayProtocol::Tls);
+    asio::ssl::context business_ssl(asio::ssl::context::tls);
+    configure_tls_rpk(business_ssl, ssl);
     std::vector<TLSStream> tls_streams;
     std::vector<udp::socket> datagrams;
     for (int role : {RelayAttach::Consumer, RelayAttach::Producer})
@@ -629,9 +628,13 @@ void integration()
     auto sample = make_test_node_config();
     sample.certificate_chain = files / "tls_multinode_test_server.pem";
     sample.server_ca_file = sample.certificate_chain;
-    configure_control_tls(server_ssl, sample.certificate_chain, sample.private_key, test_tls::client_ca);
-    auto client_ssl = test_tls::endpoint("client", sample.server_ca_file);
-    auto dashboard = test_tls::endpoint("dashboard", sample.server_ca_file);
+    server_ssl.use_certificate_chain_file(sample.certificate_chain.string());
+    server_ssl.use_private_key_file(sample.private_key.string(), asio::ssl::context::pem);
+    server_ssl.load_verify_file((files / "tls_channel_test_client_ca.pem").string());
+    asio::ssl::context client_ssl(asio::ssl::context::tls_client);
+    client_ssl.load_verify_file(sample.server_ca_file.string());
+    client_ssl.use_certificate_chain_file((files / "tls_channel_test_client.pem").string());
+    client_ssl.use_private_key_file((files / "tls_channel_test_client.key").string(), asio::ssl::context::pem);
     const auto cluster_port = tcp_port(control);
     const auto cluster_tcp = tcp_port(data);
     const auto cluster_udp = udp_port(data);
@@ -683,7 +686,6 @@ void integration()
         configs.push_back(config);
     }
     AgentConfig agent_config;
-    agent_config.business_ca_file = test_tls::client_ca;
     agent_config.host = configs[0].control.address;
     agent_config.port = configs[0].control.port;
     agent_config.channel.disconnect_timeout = 100ms;
@@ -692,10 +694,10 @@ void integration()
     agent_config.relay_open_timeout = 3s;
     tcp::acceptor target(client, {asio::ip::address_v4::loopback(), 0});
     udp::socket udp_target(client, {asio::ip::address_v4::loopback(), 0});
-    for (const auto protocol : {RelayProtocol::Tcp, RelayProtocol::Tls, RelayProtocol::Udp, RelayProtocol::Dtls})
+    for (const auto protocol : {RelayProtocol::Tcp, RelayProtocol::Tls, RelayProtocol::Udp})
     {
         agent_config.services.push_back({"auto-" + std::string(relay_protocol_name(protocol)), "127.0.0.1",
-            is_datagram(protocol) ? udp_target.local_endpoint().port() : target.local_endpoint().port(), protocol});
+            protocol == RelayProtocol::Udp ? udp_target.local_endpoint().port() : target.local_endpoint().port(), protocol});
     }
     agent_config.services.push_back({"auto-bad", "127.0.0.1", tcp_port(client), RelayProtocol::Tcp});
     RelayAgent agent(agent_control, agent_transfer, client_ssl, agent_config);
@@ -903,10 +905,8 @@ void integration()
                     RelayProtocol::Udp, {"a", "b", "c"}),
                 exercise(parallel_consumer, parallel_producer, client_ssl, configs[1], configs[3], epoch, 13,
                     RelayProtocol::Udp, {"a", "b", "c"}, false, "parallel-udp"));
-            auto stats = co_await connect_control(dashboard, configs[3]);
-            stats->send(CtrlMessage(CtrlCommand::ServerTraffic, njson{{"request_id", 90}}));
-            const auto accounting = co_await receive(stats, CtrlCommand::ServerTrafficReported);
-            stats->disconnect();
+            channels[3]->send(CtrlMessage(CtrlCommand::ServerTraffic, njson{{"request_id", 90}}));
+            const auto accounting = co_await receive(channels[3], CtrlCommand::ServerTrafficReported);
             const auto udp_bytes = 3 + LnkFrameHeader::maximum_payload;
             for (const auto &service : accounting.params->at("services"))
             {
@@ -1142,11 +1142,11 @@ void integration()
                         p.at("node_id").get<std::string>());
                 }
                 co_await receive(channels[1], CtrlCommand::RelayReady);
-                std::optional<asio::ssl::context> business_ssl;
+                asio::ssl::context business_ssl(asio::ssl::context::tls);
                 if (protocol == RelayProtocol::Tls)
                 {
-                    business_ssl.emplace(make_business_context(client_ssl, test_tls::client_ca, protocol));
-                    tls.emplace(std::move(socket), *business_ssl);
+                    configure_tls_rpk(business_ssl, client_ssl);
+                    tls.emplace(std::move(socket), business_ssl);
                     co_await tls->async_handshake(asio::ssl::stream_base::client, asio::use_awaitable);
                     const std::string service = "auto-tls";
                     const auto header = encode_tls_data_size(service.size());
@@ -1217,7 +1217,6 @@ void integration()
             // Full application -> consumer Agent -> three Nodes -> producer Agent -> service.
             // The consumer's primary d is outside a -> b -> master.
             AgentConfig consumer_config;
-            consumer_config.business_ca_file = test_tls::client_ca;
             consumer_config.host = configs[4].control.address;
             consumer_config.port = configs[4].control.port;
             consumer_config.server_name = "localhost";
@@ -1225,16 +1224,16 @@ void integration()
             consumer_config.channel.disconnect_timeout = 100ms;
             std::vector<std::uint16_t> ports;
             std::vector<std::uint16_t> fallback_ports;
-            for (const auto protocol : {RelayProtocol::Tcp, RelayProtocol::Tls, RelayProtocol::Udp, RelayProtocol::Dtls})
+            for (const auto protocol : {RelayProtocol::Tcp, RelayProtocol::Tls, RelayProtocol::Udp})
             {
-                const auto port = is_datagram(protocol) ? udp_port(client) : tcp_port(client);
+                const auto port = protocol == RelayProtocol::Udp ? udp_port(client) : tcp_port(client);
                 ports.push_back(port);
                 consumer_config.forwards.push_back({"auto-" + std::string(relay_protocol_name(protocol)),
-                    "127.0.0.1", port, protocol, {"a", "b", "master"}, "test-agent"});
-                const auto fallback_port = is_datagram(protocol) ? udp_port(client) : tcp_port(client);
+                    "127.0.0.1", port, protocol, {"a", "b", "master"}});
+                const auto fallback_port = protocol == RelayProtocol::Udp ? udp_port(client) : tcp_port(client);
                 fallback_ports.push_back(fallback_port);
                 consumer_config.forwards.push_back({"auto-" + std::string(relay_protocol_name(protocol)),
-                    "127.0.0.1", fallback_port, protocol, {"missing", "master"}, "test-agent"});
+                    "127.0.0.1", fallback_port, protocol, {"missing", "master"}});
             }
             auto discovery_config = consumer_config;
             discovery_config.forwards.resize(1);
@@ -1246,7 +1245,7 @@ void integration()
                 const auto name = "self-" + std::string(relay_protocol_name(protocol));
                 self_ports.push_back(port);
                 discovery_config.services.push_back({name, "127.0.0.1", target.local_endpoint().port(), protocol});
-                discovery_config.forwards.push_back({name, "127.0.0.1", port, protocol, {}, "test-agent"});
+                discovery_config.forwards.push_back({name, "127.0.0.1", port, protocol});
             }
             start_agent(discovery_config);
             co_await asio::co_spawn(late_control, RelayAgentTestAccess::verify_primary_routing(
@@ -1268,12 +1267,12 @@ void integration()
             stop_agent();
             start_agent(consumer_config);
             std::size_t protocol_index = 0;
-            for (const auto protocol : {RelayProtocol::Tcp, RelayProtocol::Tls, RelayProtocol::Udp, RelayProtocol::Dtls})
+            for (const auto protocol : {RelayProtocol::Tcp, RelayProtocol::Tls, RelayProtocol::Udp})
             {
                 const ServiceKey service{"auto-" + std::string(relay_protocol_name(protocol)), protocol};
                 co_await asio::co_spawn(late_control, RelayAgentTestAccess::select_configured_path(
                     *late_agent, late_control, service, epoch, {"a", "b", "master"}), asio::use_awaitable);
-                if (is_datagram(protocol))
+                if (protocol == RelayProtocol::Udp)
                 {
                     udp::socket app(client, udp::v4());
                     app.connect({asio::ip::address_v4::loopback(), ports[protocol_index]});
@@ -1285,7 +1284,7 @@ void integration()
                         asio::cancel_after(3s, asio::use_awaitable));
                     require(first_size == bytes.size() && std::equal(bytes.begin(), bytes.end(), data.begin()),
                             "Consumer Agent lost or changed its one-shot first UDP packet");
-                    auto monitor = co_await connect_control(dashboard, configs[1]);
+                    auto monitor = co_await connect_control(client_ssl, configs[1]);
                     co_await verify_configured_flow(monitor, protocol);
                     monitor->disconnect();
                     const auto original_sender = sender;
@@ -1365,7 +1364,7 @@ void integration()
                     BytesBuf data(bytes.size());
                     co_await asio::async_read(service_socket, asio::buffer(data), asio::cancel_after(2s, asio::use_awaitable));
                     require(data == bytes, "Consumer Agent stream forward payload changed");
-                    auto monitor = co_await connect_control(dashboard, configs[1]);
+                    auto monitor = co_await connect_control(client_ssl, configs[1]);
                     co_await verify_configured_flow(monitor, protocol);
                     monitor->disconnect();
                     std::array<std::uint8_t, 1> byte;
@@ -1389,11 +1388,11 @@ void integration()
                 ++protocol_index;
             }
             protocol_index = 0;
-            for (const auto protocol : {RelayProtocol::Tcp, RelayProtocol::Tls, RelayProtocol::Udp, RelayProtocol::Dtls})
+            for (const auto protocol : {RelayProtocol::Tcp, RelayProtocol::Tls, RelayProtocol::Udp})
             {
                 const std::array<std::uint8_t, 3> bytes{4, 2, 1};
                 std::array<std::uint8_t, 3> data{};
-                if (is_datagram(protocol))
+                if (protocol == RelayProtocol::Udp)
                 {
                     udp::socket app(client, udp::v4());
                     app.connect({asio::ip::address_v4::loopback(), fallback_ports[protocol_index]});

@@ -24,12 +24,12 @@ void try_cleanup(std::exception_ptr &error, auto &&action) noexcept
 
 NodeSession::NodeSession(RelayNode &node, RelayRequest &params, SRVTrafficPtr traffic)
     : node_(node), protocol_(params.protocol), service_(std::move(params.service)), request_id_(params.request_id),
-      deadline_(Clock::now() + (is_datagram(protocol_) ? node.config_.datagram.setup_timeout
-                                                        : node.config_.tcp.setup_timeout)),
+      deadline_(Clock::now() + (protocol_ == RelayProtocol::Udp ? node.config_.datagram.setup_timeout
+                                                                : node.config_.tcp.setup_timeout)),
       traffic_(std::move(traffic)),
-      transfer_(node.control_executor_, is_datagram(protocol_)
-                                           ? static_cast<RelayTransport &>(node.datagram_mgr_)
-                                           : node.tcp_pipeline_)
+      transfer_(node.control_executor_, protocol_ == RelayProtocol::Udp
+                                            ? static_cast<RelayTransport &>(node.datagram_mgr_)
+                                            : node.tcp_pipeline_)
 {
 }
 
@@ -74,7 +74,7 @@ asio::cancellation_slot NodeSession::cancellation_slot() noexcept
 
 void NodeSession::authorize_attach(const RelayAttach &request, const AttachInfo &expected)
 {
-    if (close_reason_ || Clock::now() >= deadline_ || is_datagram(protocol_) || !request.connection_id ||
+    if (close_reason_ || Clock::now() >= deadline_ || protocol_ == RelayProtocol::Udp || !request.connection_id ||
         request.ticket != expected.ticket)
     {
         return;
@@ -272,7 +272,7 @@ void SingleSession::ready_agents() const
 
 void SingleSession::close_agents() const
 {
-    if (progress_ == Progress::Ready && !is_datagram(protocol_))
+    if (progress_ == Progress::Ready && protocol_ != RelayProtocol::Udp)
     {
         return;
     }
@@ -307,7 +307,8 @@ asio::awaitable<void> MultiSession::run()
                 const auto submitted_epoch = epoch_;
                 const auto flow = co_await asio::co_spawn(
                     node_.control_executor_,
-                    node_.nodelink_mgr_.open_flow(path_, relay_transport(protocol_)),
+                    node_.nodelink_mgr_.open_flow(path_, protocol_ == RelayProtocol::Udp ? RelayProtocol::Udp
+                                                                                          : RelayProtocol::Tcp),
                     asio::cancel_at(deadline_, asio::use_awaitable));
                 if (!flow)
                 {
@@ -317,7 +318,7 @@ asio::awaitable<void> MultiSession::run()
                     }
                     throw std::runtime_error(flow.reason);
                 }
-                if (is_datagram(protocol_))
+                if (protocol_ == RelayProtocol::Udp)
                 {
                     udp_limits_ = flow.limits.forward ? flow.limits : UdpLimits::unknown_link();
                 }

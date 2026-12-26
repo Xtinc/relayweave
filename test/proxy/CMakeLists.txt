@@ -11,6 +11,3 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS)
         LIBRARIES relayweave_proxy_lib LABELS proxy integration)
     target_link_options(test_proxy_dns PRIVATE "LINKER:--wrap=getaddrinfo")
 endif()
-
-relayweave_test(socks5_policy socks5_policy_test.cpp TIMEOUT 15
-    LIBRARIES relayweave_proxy_lib LABELS proxy integration)

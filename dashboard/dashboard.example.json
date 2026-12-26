@@ -6,8 +6,8 @@
   },
   "certificate": {
     "ca_file": "dashboard-certs/server-ca.pem",
-    "certificate_chain": "dashboard-certs/client.pem",
-    "private_key": "dashboard-certs/client.key",
+    "certificate_chain": "dashboard-certs/shared-client.pem",
+    "private_key": "dashboard-certs/shared-client.key",
     "server_name": "203.0.113.10"
   },
   "channel": {

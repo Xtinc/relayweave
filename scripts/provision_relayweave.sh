@@ -15,7 +15,7 @@ usage() {
     local prefix=$program_name
     [[ -n "$role" ]] || prefix+=" <node|agent|proxy|dashboard>"
     echo "Usage: $prefix <operation> [options]" >&2
-    echo "  --install-certs FILE [--cert-dir DEST] [--dry-run]  Install or update a ZIP bundle" >&2
+    echo "  --install-certs FILE [--cert-dir DEST] [--dry-run]  Install or update a ZIP or legacy tar.gz bundle" >&2
     echo "  --remove-certs [--cert-dir DEST] [--dry-run]        Back up and remove certificates" >&2
     echo "  --config FILE [--cert-dir SOURCE] [--start|--restart] [--dry-run]" >&2
     echo "  --verify-certs [--verify-host HOST]...             Opt in to certificate validation using system openssl" >&2
@@ -93,9 +93,8 @@ key_mode=0600
 case "$role" in
 node) deployed_files=(server-ca.pem client-ca.pem server.pem server.key); identity=server ;;
 agent|dashboard)
-    deployed_files=(server-ca.pem client.pem client.key)
-    identity=client
-    [[ "$role" != agent ]] || deployed_files+=(client-ca.pem)
+    deployed_files=(server-ca.pem shared-client.pem shared-client.key)
+    identity=shared-client
     if [[ "$role" == dashboard ]]; then
         destination_cert_dir=/etc/relayweave/dashboard-certs
         file_group=relayweave-dashboard
@@ -106,6 +105,7 @@ agent|dashboard)
     ;;
 proxy) [[ -z "$cert_dir" ]] || die "--cert-dir does not apply to RelayWeave Proxy." ;;
 esac
+required_files=("${deployed_files[@]}")
 
 work_dir=$(mktemp -d)
 staging_dir=
@@ -174,27 +174,38 @@ if [[ "$certificate_action" == install ]]; then
     [[ -f "$archive" ]] || die "Certificate bundle not found: $archive"
     cp -- "$archive" "$work_dir/input"
     archive=$work_dir/input
-    command -v unzip >/dev/null || die "ZIP certificate bundles require unzip."
-    members=$(unzip -Z -1 "$archive") || die "Cannot read certificate bundle."
-    types=$(unzip -Z -l "$archive" '*') || die "Cannot read certificate bundle."
-    [[ "$(printf '%s\n' "$members" | LC_ALL=C sort)" == "$(printf '%s\n' "${deployed_files[@]}" | LC_ALL=C sort)" ]] ||
+    if [[ "$(head -c 2 "$archive")" == PK ]]; then
+        command -v unzip >/dev/null || die "ZIP certificate bundles require unzip."
+        format=zip
+        members=$(unzip -Z -1 "$archive") || die "Cannot read certificate bundle."
+        types=$(unzip -Z -l "$archive" '*') || die "Cannot read certificate bundle."
+    else
+        format=tar
+        members=$(tar -tzf "$archive") || die "Cannot read certificate bundle."
+        types=$(tar -tvzf "$archive") || die "Cannot read certificate bundle."
+    fi
+    [[ "$(printf '%s\n' "$members" | LC_ALL=C sort)" == "$(printf '%s\n' "${required_files[@]}" | LC_ALL=C sort)" ]] ||
         die "Unexpected bundle contents; only the certificates and private key required by $role are allowed."
     while IFS= read -r entry; do
         [[ "$entry" == -* ]] || die "Certificate bundle must contain only regular files."
     done <<< "$types"
     cert_dir=$work_dir/certs
     mkdir "$cert_dir"
-    for file in "${deployed_files[@]}"; do
+    for file in "${required_files[@]}"; do
         # Write only to fixed names, never to paths supplied by the archive.
-        (ulimit -f 1024; unzip -p -P '' "$archive" "$file") > "$cert_dir/$file" ||
-            die "Cannot extract certificate file: $file"
+        if [[ "$format" == zip ]]; then
+            (ulimit -f 1024; unzip -p -P '' "$archive" "$file") > "$cert_dir/$file" ||
+                die "Cannot extract certificate file: $file"
+        else
+            tar -xOzf "$archive" -- "$file" > "$cert_dir/$file"
+        fi
     done
 fi
 
 if [[ "$certificate_action" != remove && "$role" != proxy ]]; then
     [[ -d "$cert_dir" ]] || die "Certificate directory does not exist: $cert_dir"
     cert_dir=$(realpath -- "$cert_dir")
-    for file in "${deployed_files[@]}"; do
+    for file in "${required_files[@]}"; do
         [[ -s "$cert_dir/$file" && -f "$cert_dir/$file" ]] ||
             die "Required certificate file does not exist or is empty: $cert_dir/$file"
     done
@@ -210,11 +221,12 @@ if [[ "$verify_certs" == true ]]; then
     certificate_file=$cert_dir/$identity.pem
     private_key_file=$cert_dir/$identity.key
     check_certificate "$cert_dir/server-ca.pem" "SSL server CA"
+    purpose="SSL client"
+    [[ "$role" != node ]] || purpose="SSL server"
+    check_certificate "$certificate_file" "$purpose"
     if [[ "$role" == node ]]; then
         check_certificate "$cert_dir/client-ca.pem" "SSL client CA"
-        if ((${#verify_hosts[@]} == 0)); then
-            openssl verify -CAfile "$cert_dir/server-ca.pem" -purpose sslserver "$certificate_file"
-        fi
+        openssl verify -CAfile "$cert_dir/server-ca.pem" -purpose sslserver "$certificate_file"
         openssl verify -CAfile "$cert_dir/server-ca.pem" -purpose sslclient "$certificate_file"
         for host in "${verify_hosts[@]}"; do
             verify_option=-verify_hostname
@@ -230,28 +242,13 @@ if [[ "$verify_certs" == true ]]; then
                 [[ "$incoming_id" == "$installed_id" ]] || die "Node identity mismatch; refusing replacement."
             fi
         fi
-    else
-        if [[ -f "$cert_dir/client-ca.pem" ]]; then
-            openssl verify -CAfile "$cert_dir/client-ca.pem" -purpose sslclient "$certificate_file"
-        else
-            # Dashboard bundles omit the client CA.
-            check_certificate "$certificate_file" "SSL client"
-        fi
-        san=$(openssl x509 -in "$certificate_file" -noout -ext subjectAltName)
-        pattern='^[[:space:]]*URI:urn:relayweave:(consumer|producer|agent|dashboard):[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
-        [[ "${san#*$'\n'}" =~ $pattern ]] || die "Invalid device SAN URI."
-        client_role=${BASH_REMATCH[1]}
-        if [[ "$role" == dashboard ]]; then
-            [[ "$client_role" == dashboard ]] || die "Expected Dashboard certificate."
-        else
-            [[ "$client_role" != dashboard ]] || die "Expected Agent certificate."
-            if [[ "$client_role" != consumer ]]; then
-                openssl verify -CAfile "$cert_dir/client-ca.pem" -purpose sslserver "$certificate_file"
-            fi
-        fi
+    elif [[ -f "$cert_dir/client-ca.pem" ]]; then
+        openssl verify -CAfile "$cert_dir/client-ca.pem" -purpose sslclient "$certificate_file"
     fi
-    certificate_public_key=$(openssl x509 -in "$certificate_file" -pubkey -noout)
-    private_public_key=$(openssl pkey -in "$private_key_file" -passin pass: -pubout)
+    certificate_public_key=$(openssl x509 -in "$certificate_file" -pubkey -noout |
+        openssl pkey -pubin -outform DER | openssl dgst -sha256)
+    private_public_key=$(openssl pkey -in "$private_key_file" -passin pass: -pubout -outform DER |
+        openssl dgst -sha256)
     [[ "$certificate_public_key" == "$private_public_key" ]] ||
         die "Certificate and private key do not match: $certificate_file, $private_key_file"
     openssl x509 -in "$certificate_file" -noout -subject -dates -fingerprint -sha256
@@ -267,11 +264,11 @@ for file in "${deployed_files[@]}"; do
     destination=$destination_cert_dir/$file
     if [[ "$certificate_action" == remove ]]; then
         # Keep the Node/client shared CA when both identities use this directory.
-        other_identity=client
+        other_identity=shared-client
         [[ "$role" == node ]] || other_identity=server
-        if [[ "$file" == *-ca.pem && ( -e "$destination_cert_dir/$other_identity.pem" ||
+        if [[ "$file" == server-ca.pem && ( -e "$destination_cert_dir/$other_identity.pem" ||
               -L "$destination_cert_dir/$other_identity.pem" ) ]]; then
-            echo "Keeping $file because the other role uses it."
+            echo "Keeping server-ca.pem because the other role uses it."
             continue
         fi
         [[ -e "$destination" || -L "$destination" ]] || continue

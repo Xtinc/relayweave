@@ -244,7 +244,6 @@ int main()
         unavailable.open(tcp::v4());
         unavailable.bind({asio::ip::address_v4::loopback(), 0});
         AgentConfig config;
-        config.business_ca_file = test_data::directory() / "tls_channel_test_client_ca.pem";
         for (const auto protocol : {RelayProtocol::Tcp, RelayProtocol::Tls, RelayProtocol::Udp})
             config.services.push_back({service_name(protocol), "127.0.0.1", unavailable.local_endpoint().port(), protocol});
         RelayAgent agent(control, transfer, client, std::move(config));

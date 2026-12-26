@@ -185,8 +185,6 @@ asio::awaitable<void> TLSChannel::run()
             }
         }
 
-        if (state_ == State::Closed)
-            co_return;
         state_ = State::Closing;
         auto [ec] =
             co_await stream_.async_shutdown(asio::cancel_after(config_.disconnect_timeout, use_nothrow_awaitable));
@@ -402,52 +400,37 @@ TLSChannelConfig parse_channel_config(const njson &root)
     return result;
 }
 
-void configure_control_tls(asio::ssl::context &context, const std::filesystem::path &chain,
-                           const std::filesystem::path &key, const std::filesystem::path &ca)
+/** @brief Verify only the RPK against this context's pinned shared public key. */
+static int verify_rpk(X509_STORE_CTX *store, void *argument)
 {
-    context.set_options(asio::ssl::context::default_workarounds | asio::ssl::context::no_sslv2 |
-                        asio::ssl::context::no_sslv3 | asio::ssl::context::no_tlsv1 | asio::ssl::context::no_tlsv1_1);
-    context.use_certificate_chain_file(chain.string());
-    context.use_private_key_file(key.string(), asio::ssl::context::pem);
-    if (SSL_CTX_check_private_key(context.native_handle()) != 1)
-        throw std::runtime_error("Control certificate and private key do not match");
-    context.load_verify_file(ca.string());
+    auto *context = static_cast<SSL_CTX *>(argument);
+    auto *received = X509_STORE_CTX_get0_rpk(store);
+    auto *expected = X509_get0_pubkey(SSL_CTX_get0_certificate(context));
+    const bool valid = received && expected && EVP_PKEY_eq(received, expected) == 1;
+    X509_STORE_CTX_set_error(store, valid ? X509_V_OK : X509_V_ERR_APPLICATION_VERIFICATION);
+    return valid ? 1 : 0;
 }
 
-asio::ssl::context make_business_context(asio::ssl::context &identity, const std::filesystem::path &ca,
-                                         RelayProtocol protocol)
+void configure_tls_rpk(asio::ssl::context &context, asio::ssl::context &identity)
 {
-    if (!is_encrypted(protocol))
-        throw std::invalid_argument("Business authentication requires TLS or DTLS");
-    const bool dtls = protocol == RelayProtocol::Dtls;
-    const auto version = dtls ? DTLS1_2_VERSION : TLS1_3_VERSION;
-    asio::ssl::context context(SSL_CTX_new(dtls ? DTLS_method() : TLS_method()));
-    context.load_verify_file(ca.string());
     auto *ctx = context.native_handle();
-    auto *source = identity.native_handle();
-    auto *cert = SSL_CTX_get0_certificate(source);
-    auto *key = SSL_CTX_get0_privatekey(source);
-    STACK_OF(X509) *chain = nullptr;
-    if (!cert || !key || !SSL_CTX_get0_chain_certs(source, &chain) ||
-        SSL_CTX_use_cert_and_key(ctx, cert, key, chain, 1) != 1 ||
-        SSL_CTX_set_min_proto_version(ctx, version) != 1 || SSL_CTX_set_max_proto_version(ctx, version) != 1)
+    auto *certificate = SSL_CTX_get0_certificate(identity.native_handle());
+    auto *key = SSL_CTX_get0_privatekey(identity.native_handle());
+    const unsigned char types[] = {TLSEXT_cert_type_rpk};
+    if (!certificate || !key || SSL_CTX_use_certificate(ctx, certificate) != 1 ||
+        SSL_CTX_use_PrivateKey(ctx, key) != 1 || SSL_CTX_check_private_key(ctx) != 1 ||
+        SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION) != 1 ||
+        SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION) != 1 ||
+        SSL_CTX_set1_client_cert_type(ctx, types, sizeof(types)) != 1 ||
+        SSL_CTX_set1_server_cert_type(ctx, types, sizeof(types)) != 1 ||
+        SSL_CTX_set_num_tickets(ctx, 0) != 1 || SSL_CTX_set_max_early_data(ctx, 0) != 1)
     {
-        throw std::runtime_error("Cannot configure mutual X.509 authentication");
+        throw std::runtime_error("Cannot configure mutual TLS raw-public-key authentication");
     }
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
     SSL_CTX_set_options(ctx, SSL_OP_NO_TICKET);
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
-    if (dtls)
-    {
-        if (SSL_CTX_set_cipher_list(ctx, "ECDHE+AESGCM:ECDHE+CHACHA20") != 1)
-            throw std::runtime_error("Cannot configure DTLS AEAD cipher suites");
-        SSL_CTX_set_options(ctx, SSL_OP_NO_QUERY_MTU | SSL_OP_NO_RENEGOTIATION);
-    }
-    else if (SSL_CTX_set_num_tickets(ctx, 0) != 1)
-    {
-        throw std::runtime_error("Cannot disable TLS 1.3 session tickets");
-    }
-    return context;
+    SSL_CTX_set_cert_verify_callback(ctx, verify_rpk, ctx);
 }
 
 PeerBlacklist::PeerBlacklist(std::string_view listener) : listener_(listener)

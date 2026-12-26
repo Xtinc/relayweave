@@ -3,14 +3,14 @@
 
 #include "agent_common.h"
 #include "agent_config.h"
-#include "dtls_channel.h"
+#include "udp_channel.h"
 #include "xfr_channel.h"
 #include <variant>
 
 class Forwarder;
 
 // State and coroutine entry points belong to Forwarder's transfer executor.
-class AgentSession : public std::enable_shared_from_this<AgentSession>
+class AgentSession
 {
   public:
     AgentSession(Forwarder &owner, std::uint64_t request, ServiceKey service, std::string destination,
@@ -48,18 +48,9 @@ class AgentSession : public std::enable_shared_from_this<AgentSession>
         asio::ip::udp::socket transfer;
         std::optional<asio::ip::udp::socket> target;
         UdpChannel channel;
-        std::unique_ptr<DtlsChannel> dtls;
         asio::ip::udp::endpoint local_peer;
         std::optional<BytesBuf> first_packet;
         std::chrono::steady_clock::time_point last_activity;
-
-        /** @brief Submit one datagram using the association's selected transport. */
-        asio::awaitable<bool> send(std::span<const std::uint8_t> payload)
-        {
-            if (dtls)
-                return dtls->send(transfer, payload);
-            return channel.send(transfer, payload);
-        }
     };
 
     /** @brief Node attachment retained on transfer_io for all transport types. */
@@ -80,22 +71,16 @@ class AgentSession : public std::enable_shared_from_this<AgentSession>
     void install_endpoint(const njson &params);
     void handle(CtrlCommand command, const njson &params);
     void fail(std::string cause);
-    /** @brief Check the signed peer on transfer_io and arm expiry before service exchange. */
-    void authorize(PeerIdentity identity);
     void close_io();
     void throw_if_cancelled() const;
     asio::awaitable<void> attach();
     asio::awaitable<void> attach_stream(RelayAttach attachment, asio::any_io_executor probes);
     asio::awaitable<BytesBuf> attach_udp(RelayAttach attachment, asio::any_io_executor probes);
-    /** @brief Connect the UDP target after service verification for encrypted associations. */
-    asio::awaitable<void> connect_udp_target();
-    /** @brief Verify the DTLS peer and service before the Producer connects and confirms. */
-    asio::awaitable<void> establish_dtls();
     DatagramData *active_datagram();
     /** @brief Forwarder holds the session and payload until the listener's send completes. */
     asio::awaitable<void> send_local_datagram(std::span<const std::uint8_t> payload);
     void expire_datagram(std::chrono::steady_clock::time_point cutoff);
-    asio::awaitable<void> relay_datagrams(DatagramData &sockets, auto &channel);
+    asio::awaitable<void> relay_datagrams();
     /** @brief Authenticate the peer and confirm the service before touching the TLS Producer target. */
     asio::awaitable<void> establish_tls();
     /** @brief Complete TLS shutdown and carrier EOF on transfer_io within one disconnect deadline. */
@@ -120,10 +105,6 @@ class AgentSession : public std::enable_shared_from_this<AgentSession>
     using Data = std::variant<StreamData, DatagramData>;
     Data data;
     asio::steady_timer changed;
-    /** @brief Borrowed from the immutable forward configuration. */
-    std::string_view expected_peer;
-    std::optional<PeerIdentity> peer;
-    std::optional<asio::system_timer> expiry;
     Phase phase = Phase::Opening;
     bool node_closed = false;
     std::string reason;
