@@ -39,7 +39,9 @@
     "tx_bytes_per_second": 2000000,
     "tx_max_burst_bytes": 262144
   },
+  "consumer_services": ["lly-sock5"],
   "certificate": {
+    "revoked_file": "revoked.json",
     "server_ca_file": "certs/server-ca.pem",
     "ca_file": "certs/client-ca.pem",
     "certificate_chain": "certs/server.pem",

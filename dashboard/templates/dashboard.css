@@ -1633,6 +1633,8 @@
   }
   .search input::placeholder { color: var(--text-muted); }
   .table-wrap { overflow: visible; }
+  .agent-list { max-height: 320px; overflow: auto; }
+  .agent-list td { overflow-wrap: anywhere; }
   table.svc {
     width: 100%;
     border-collapse: collapse;

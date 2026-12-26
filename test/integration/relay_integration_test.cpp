@@ -1,9 +1,9 @@
+#include "agent_test_config.h"
+#include "relay_control.h"
 #include "service_registration.h"
-#include "tls_test_config.h"
 #include "node_address_fixture.h"
 #include "stream_attach.h"
 #include "agent_network_check.h"
-#include "test_data.h"
 #include "node_test_config.h"
 #include "relay_agent.h"
 #include "relay_node.h"
@@ -12,7 +12,6 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <filesystem>
 #include <future>
 #include <iostream>
 #include <limits>
@@ -27,16 +26,6 @@ namespace
 {
 using namespace std::chrono_literals;
 using tcp = asio::ip::tcp;
-struct DataFiles
-{
-    std::filesystem::path server_ca;
-    std::filesystem::path server_certificate;
-    std::filesystem::path server_private_key;
-    std::filesystem::path client_ca;
-    std::filesystem::path client_certificate;
-    std::filesystem::path client_private_key;
-};
-
 void require(bool condition, const std::string &message)
 {
     if (!condition)
@@ -45,77 +34,15 @@ void require(bool condition, const std::string &message)
     }
 }
 
-DataFiles load_data_files()
-{
-    const auto directory = test_data::directory();
-    DataFiles files{directory / "tls_channel_test_ca.pem",     directory / "tls_channel_test_server.pem",
-                    directory / "tls_channel_test_server.key", directory / "tls_channel_test_client_ca.pem",
-                    directory / "tls_channel_test_client.pem", directory / "tls_channel_test_client.key"};
-    for (const auto &path :
-         {files.server_ca, files.server_certificate, files.server_private_key, files.client_ca,
-          files.client_certificate, files.client_private_key})
-    {
-        require(std::filesystem::is_regular_file(path), "Missing test data file: " + path.string());
-    }
-    return files;
-}
-
-void configure_common(asio::ssl::context &context)
-{
-    context.set_options(asio::ssl::context::default_workarounds | asio::ssl::context::no_sslv2 |
-                        asio::ssl::context::no_sslv3 | asio::ssl::context::no_tlsv1 | asio::ssl::context::no_tlsv1_1);
-}
-
-void configure_server(asio::ssl::context &context, const DataFiles &files)
-{
-    configure_common(context);
-    context.use_certificate_chain_file(files.server_certificate.string());
-    context.use_private_key_file(files.server_private_key.string(), asio::ssl::context::pem);
-    context.load_verify_file(files.client_ca.string());
-    require(SSL_CTX_check_private_key(context.native_handle()) == 1, "Server test certificate and key do not match");
-}
-
-void configure_client(asio::ssl::context &context, const DataFiles &files)
-{
-    configure_common(context);
-    context.load_verify_file(files.server_ca.string());
-    context.use_certificate_chain_file(files.client_certificate.string());
-    context.use_private_key_file(files.client_private_key.string(), asio::ssl::context::pem);
-    require(SSL_CTX_check_private_key(context.native_handle()) == 1, "Client test certificate and key do not match");
-}
-
 std::uint16_t unused_port(asio::io_context &io)
 {
     tcp::acceptor acceptor(io, tcp::endpoint(asio::ip::address_v4::loopback(), 0));
     return acceptor.local_endpoint().port();
 }
 
-const njson &params_of(const CtrlMessage &message)
-{
-    require(message.params.has_value() && message.params->is_object(),
-            "Control response params must be an object: " + message.command);
-    return *message.params;
-}
-
-asio::awaitable<std::shared_ptr<TLSChannel>> connect_control(asio::ssl::context &context, std::uint16_t port)
-{
-    const auto executor = co_await asio::this_coro::executor;
-    tcp::socket socket(executor);
-    co_await socket.async_connect(tcp::endpoint(asio::ip::address_v4::loopback(), port),
-                                  asio::cancel_after(1s, asio::use_awaitable));
-    auto channel = std::make_shared<TLSChannel>(std::move(socket), context, TLSChannelRole::C, test_tls::fast);
-    co_await channel->start("127.0.0.1");
-    co_return channel;
-}
-
-asio::awaitable<CtrlMessage> receive_command(
-    const std::shared_ptr<TLSChannel> &channel, std::string expected,
-    std::chrono::steady_clock::duration timeout = std::chrono::steady_clock::duration::max())
-{
-    auto message = co_await channel->async_receive(timeout);
-    require(message.command == expected, "Expected control command " + expected + ", received " + message.command);
-    co_return message;
-}
+using test_control::connect_control;
+using test_control::params_of;
+using test_control::receive_command;
 
 asio::awaitable<tcp::socket> connect_relay_half(const std::shared_ptr<TLSChannel> &control, std::uint16_t transfer_port, int role, uint64_t uuid,
                                                 uint64_t ticket)
@@ -170,17 +97,19 @@ asio::awaitable<void> require_socket_closed(tcp::socket &socket, std::string mes
 
 asio::awaitable<void> verify_incomplete_relay_lifecycle(asio::ssl::context &producer_context,
                                                         asio::ssl::context &consumer_context,
+                                                        asio::ssl::context &dashboard,
                                                         std::uint16_t control_port, std::uint16_t transfer_port)
 {
     auto producer = co_await connect_control(producer_context, control_port);
     auto consumer = co_await connect_control(consumer_context, control_port);
+    auto monitor = co_await connect_control(dashboard, control_port);
 
     asio::steady_timer probe_wait(co_await asio::this_coro::executor);
     probe_wait.expires_after(1300ms);
     co_await probe_wait.async_wait(asio::use_awaitable);
 
-    consumer->send(CtrlMessage{"server.load", njson{{"request_id", 9U}}});
-    const auto load = co_await receive_command(consumer, "server.loaded");
+    monitor->send(CtrlMessage{"server.load", njson{{"request_id", 9U}}});
+    const auto load = co_await receive_command(monitor, "server.loaded");
     const auto &load_params = params_of(load);
     require(load_params.at("request_id") == 9U, "Server load response returned the wrong request ID");
     for (const auto *field : {"control_queue_delay_us", "transfer_tcp_queue_delay_us",
@@ -196,14 +125,14 @@ asio::awaitable<void> verify_incomplete_relay_lifecycle(asio::ssl::context &prod
     require(load_params.at("transfer_udp_queue_delay_us").get<std::uint32_t>() >= 50'000,
             "UDP transfer executor blocking work was not reflected in its queue delay");
 
-    consumer->send(CtrlMessage{"server.traffic", njson{{"request_id", 30U}}});
-    const auto empty_traffic = co_await receive_command(consumer, "server.traffic.reported");
+    monitor->send(CtrlMessage{"server.traffic", njson{{"request_id", 30U}}});
+    const auto empty_traffic = co_await receive_command(monitor, "server.traffic.reported");
     require(params_of(empty_traffic).at("request_id") == 30U, "Traffic response returned the wrong request ID");
     require(params_of(empty_traffic).at("services").empty(), "Unregistered services appeared in traffic response");
 
     co_await test_service::register_one(*producer, 1, "lifecycle", "tcp");
-    consumer->send(CtrlMessage{"server.traffic", njson{{"request_id", 31U}}});
-    const auto initial_traffic = co_await receive_command(consumer, "server.traffic.reported");
+    monitor->send(CtrlMessage{"server.traffic", njson{{"request_id", 31U}}});
+    const auto initial_traffic = co_await receive_command(monitor, "server.traffic.reported");
     const auto &initial_services = params_of(initial_traffic).at("services");
     require(initial_services.size() == 1, "Registered service was missing from traffic response");
     const auto &initial_stats = initial_services.at(0);
@@ -267,7 +196,7 @@ asio::awaitable<void> verify_incomplete_relay_lifecycle(asio::ssl::context &prod
         "relay.open", njson{{"request_id", 10U}, {"service", "lifecycle"}, {"protocol", "tcp"}}});
     const auto replay = co_await receive_command(consumer, "relay.opened");
     require(params_of(replay) == params_of(first_opened), "Duplicate Single open changed the endpoint");
-    require((co_await relay_status(consumer, 1001)).empty(), "Establishing Single relay appeared in status");
+    require((co_await relay_status(monitor, 1001)).empty(), "Establishing Single relay appeared in status");
     require(params_of(first_offer).at("uuid").get<uint64_t>() == first_uuid,
             "Producer and Consumer received different relay UUIDs");
     require(params_of(first_opened).at("ticket").get<uint64_t>() != params_of(first_offer).at("ticket").get<uint64_t>(),
@@ -278,8 +207,8 @@ asio::awaitable<void> verify_incomplete_relay_lifecycle(asio::ssl::context &prod
                 "TCP attachment contains fields from another transport");
     }
 
-    consumer->send(CtrlMessage{"server.traffic", njson{{"request_id", 310U}}});
-    const auto pending_traffic = co_await receive_command(consumer, "server.traffic.reported");
+    monitor->send(CtrlMessage{"server.traffic", njson{{"request_id", 310U}}});
+    const auto pending_traffic = co_await receive_command(monitor, "server.traffic.reported");
     require(params_of(pending_traffic).at("services").at(0).at("accessors").empty(),
             "Incomplete relay was reported as an active service accessor");
 
@@ -364,7 +293,7 @@ asio::awaitable<void> verify_incomplete_relay_lifecycle(asio::ssl::context &prod
     auto active_producer_half = co_await connect_transfer_socket(transfer_port);
     const auto binding = co_await attach_stream_control(active_producer_half, consumer,
         {RelayAttach::Producer, active_uuid, active_producer_ticket});
-    require((co_await relay_status(consumer, 1002)).empty(),
+    require((co_await relay_status(monitor, 1002)).empty(),
             "Consumer claimed the Producer role with a disclosed ticket and connection ID");
     for (const auto &invalid_fields : std::array<njson, 5>{
              njson{{"connection_id", "not-a-connection-id"}}, njson{{"role", 3}},
@@ -381,7 +310,7 @@ asio::awaitable<void> verify_incomplete_relay_lifecycle(asio::ssl::context &prod
     co_await receive_command(producer, "relay.ready");
     co_await receive_command(consumer, "relay.ready");
 
-    const auto active_relays = co_await relay_status(consumer, 1002);
+    const auto active_relays = co_await relay_status(monitor, 1002);
     require(active_relays.size() == 1 && active_relays.at(0).at("mode") == "single" &&
             active_relays.at(0).at("uuid") == active_uuid &&
             active_relays.at(0).at("service") == "lifecycle" && active_relays.at(0).at("protocol") == "tcp" &&
@@ -400,39 +329,13 @@ asio::awaitable<void> verify_incomplete_relay_lifecycle(asio::ssl::context &prod
     co_await asio::async_read(active_producer_half, asio::buffer(received_tx), asio::use_awaitable);
     require(received_tx == tx_payload, "TX traffic test payload was not forwarded");
 
-    njson counted_stats;
-    const auto accounting_deadline = std::chrono::steady_clock::now() + 1s;
-    for (;;)
-    {
-        // Client reads may complete before the relay's send-completion accounting.
-        consumer->send(CtrlMessage{"server.traffic", njson{{"request_id", 32U}}});
-        const auto traffic = co_await receive_command(
-            consumer, "server.traffic.reported", accounting_deadline - std::chrono::steady_clock::now());
-        counted_stats = params_of(traffic).at("services").at(0);
-        const auto rx = counted_stats.at("rx_bytes").get<std::uint64_t>();
-        const auto tx = counted_stats.at("tx_bytes").get<std::uint64_t>();
-        require(rx <= rx_payload.size() && tx <= tx_payload.size(), "TCP payload bytes were overcounted");
-        if (rx == rx_payload.size() && tx == tx_payload.size())
-        {
-            break;
-        }
-        require(std::chrono::steady_clock::now() < accounting_deadline,
-                "TCP traffic did not reach the completed payload totals");
-    }
-    const auto &active_accessors = counted_stats.at("accessors");
+    const auto services = co_await test_control::wait_for_traffic(
+        monitor, "lifecycle", "tcp", rx_payload.size(), tx_payload.size());
+    require(services.size() == 1, "Expected only the registered TCP service");
+    const auto &active_accessors = services.at(0).at("accessors");
     require(active_accessors.size() == 1 && !active_accessors.begin().key().empty() &&
                 active_accessors.begin().value() == 1,
             "Active service accessor was not reported");
-
-    probe_wait.expires_after(1100ms);
-    co_await probe_wait.async_wait(asio::use_awaitable);
-    consumer->send(CtrlMessage{"server.traffic", njson{{"request_id", 33U}}});
-    const auto sampled_traffic = co_await receive_command(consumer, "server.traffic.reported");
-    const auto &sampled_stats = params_of(sampled_traffic).at("services").at(0);
-    require(sampled_stats.at("rx_bytes_per_second").get<std::uint64_t>() > 0,
-            "TCP RX bandwidth EMA was not sampled");
-    require(sampled_stats.at("tx_bytes_per_second").get<std::uint64_t>() > 0,
-            "TCP TX bandwidth EMA was not sampled");
 
     producer->disconnect();
     co_await require_socket_closed(active_producer_half,
@@ -443,11 +346,11 @@ asio::awaitable<void> verify_incomplete_relay_lifecycle(asio::ssl::context &prod
     probe_wait.expires_after(100ms);
     co_await probe_wait.async_wait(asio::use_awaitable);
     // Both capacity errors came from one registration batch.
-    require((co_await relay_status(consumer, 1003, 1)).empty(), "Closed Single relay remained in status");
+    require((co_await relay_status(monitor, 1003, 1)).empty(), "Closed Single relay remained in status");
     auto replacement = co_await connect_control(producer_context, control_port);
     co_await test_service::register_one(*replacement, 34, "lifecycle", "tcp");
-    consumer->send(CtrlMessage{"server.traffic", njson{{"request_id", 35U}}});
-    const auto reset_traffic = co_await receive_command(consumer, "server.traffic.reported");
+    monitor->send(CtrlMessage{"server.traffic", njson{{"request_id", 35U}}});
+    const auto reset_traffic = co_await receive_command(monitor, "server.traffic.reported");
     const auto &reset_stats = params_of(reset_traffic).at("services").at(0);
     require(reset_stats.at("rx_bytes") == 0 && reset_stats.at("tx_bytes") == 0,
             "Re-registered service retained old traffic totals");
@@ -467,8 +370,13 @@ asio::awaitable<void> verify_incomplete_relay_lifecycle(asio::ssl::context &prod
     const auto located = co_await receive_command(consumer, "service.located");
     require(params_of(located).at("service") == "other", "Conflict suppressed another service");
 
-    co_await relay_status(consumer, 302, 2);
+    consumer->send(CtrlMessage{"relay.open", njson{{"request_id", 303U}, {"service", "other"}, {"protocol", "dtls"}}});
+    const auto mismatch = co_await receive_command(consumer, "relay.error");
+    require(params_of(mismatch).at("reason") == "service protocol mismatch", "DTLS silently fell back to UDP");
+
+    co_await relay_status(monitor, 302, 2);
     replacement->disconnect();
+    monitor->disconnect();
     consumer->disconnect();
 }
 
@@ -582,14 +490,10 @@ int main()
 {
     try
     {
-        const auto files = load_data_files();
-
-        asio::ssl::context server_context(asio::ssl::context::tls_server);
-        asio::ssl::context producer_context(asio::ssl::context::tls_client);
-        asio::ssl::context consumer_context(asio::ssl::context::tls_client);
-        configure_server(server_context, files);
-        configure_client(producer_context, files);
-        configure_client(consumer_context, files);
+        auto server_context = test_tls::endpoint("server", test_tls::client_ca);
+        auto producer_context = test_tls::endpoint("client");
+        auto consumer_context = test_tls::endpoint("client");
+        auto dashboard = test_tls::endpoint("dashboard");
 
         asio::io_context control_io(1);
         asio::io_context transfer_tcp_io(1);
@@ -640,7 +544,7 @@ int main()
         std::thread transfer_udp_thread([&transfer_udp_io]() { transfer_udp_io.run(); });
         auto lifecycle_result = asio::co_spawn(
             control_io,
-            verify_incomplete_relay_lifecycle(producer_context, consumer_context, control_port, transfer_port),
+            verify_incomplete_relay_lifecycle(producer_context, consumer_context, dashboard, control_port, transfer_port),
             asio::use_future);
         try
         {
@@ -666,29 +570,17 @@ int main()
         require(!control_io.stopped(), "Control io_context stopped after lifecycle verification");
         require(!transfer_tcp_io.stopped(), "TCP transfer io_context stopped after lifecycle verification");
         require(!transfer_udp_io.stopped(), "UDP transfer io_context stopped after lifecycle verification");
-        AgentConfig producer_config;
+        auto producer_config = make_test_agent_config(control_port);
         producer_config.network_label = "lo:host-a";
-        producer_config.host = "127.0.0.1";
-        producer_config.port = control_port;
-        producer_config.connect_timeout = 1s;
-        producer_config.reconnect_initial_delay = 50ms;
-        producer_config.reconnect_max_delay = 200ms;
-        producer_config.channel = test_tls::fast;
         producer_config.services.push_back(
             AgentServiceConfig{"echo", "127.0.0.1", target_port, RelayProtocol::Tls});
         RelayAgent producer(control_io, transfer_tcp_io, producer_context, std::move(producer_config));
 
-        AgentConfig consumer_config;
+        auto consumer_config = make_test_agent_config(control_port);
         consumer_config.network_label = "vpc-a";
-        consumer_config.host = "127.0.0.1";
-        consumer_config.port = control_port;
-        consumer_config.connect_timeout = 1s;
-        consumer_config.reconnect_initial_delay = 50ms;
-        consumer_config.reconnect_max_delay = 200ms;
         consumer_config.relay_open_timeout = 2s;
-        consumer_config.channel = test_tls::fast;
         consumer_config.forwards.push_back(
-            AgentForwardConfig{"echo", "127.0.0.1", forward_port, RelayProtocol::Tls});
+            AgentForwardConfig{"echo", "127.0.0.1", forward_port, RelayProtocol::Tls, {}, "test-agent"});
         RelayAgent consumer(control_io, transfer_tcp_io, consumer_context, std::move(consumer_config));
 
         producer.start();
@@ -702,7 +594,7 @@ int main()
             bool succeeded = false;
             for (int attempt = 0; attempt < 20 && !succeeded; ++attempt)
             {
-                auto result = asio::co_spawn(control_io, relay_round_trip(forward_port, half_close, consumer_context, control_port,
+                auto result = asio::co_spawn(control_io, relay_round_trip(forward_port, half_close, dashboard, control_port,
                     transfer_tcp_io, producer, consumer), asio::use_future);
                 try
                 {

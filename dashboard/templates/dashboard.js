@@ -1601,6 +1601,23 @@ function rateCell(direction, rate, max) {
     <span class="rate-cell ${direction}"><span class="key"></span><span class="metric-value">${fmtBps(rate)}</span></span>
   </td>`;
 }
+function renderAgents(data) {
+  const sessions = data.nodes.flatMap(node => node.agents.map(agent => ({...agent, node: nodeName(node)})));
+  sessions.sort((a, b) => a.expires_at - b.expires_at || a.id.localeCompare(b.id));
+  let due = 0;
+  $("agent-body").innerHTML = sessions.map(agent => {
+    const days = agent.remaining_days;
+    const tone = days <= 7 ? "critical" : days <= 30 ? "warning" : "good";
+    if (tone !== "good") ++due;
+    const remaining = days <= 0 ? "Expired" : days === 1 ? "≤ 1 day" : days + " days";
+    return `<tr><td>${escapeText(agent.id)}</td><td>${escapeText(agent.node)}</td>
+      <td>${escapeText(agent.peer)}</td><td>${fmtUptime(data.now - agent.connected_at)}</td>
+      <td>${escapeText(new Date(agent.expires_at * 1000).toLocaleString())}</td>
+      <td>${statePill(tone, remaining)}</td></tr>`;
+  }).join("") || '<tr><td colspan="6" class="empty">No online agents reported</td></tr>';
+  $("agent-count").textContent = `${sessions.length} connections · ${due} expiring within 30 days`;
+}
+
 function renderServices(data) {
   const nodes = data.nodes;
   const query = $("svc-search").value.trim().toLowerCase();
@@ -1696,6 +1713,7 @@ function render(data) {
   const nodes = data.nodes || [];
   renderStatus(data);
   $("peer").textContent = data.entry_node_id ? "Entry: " + data.entry_node_id : (data.entry_peer || "—");
+  if (currentView === "services" || currentView === "overview") renderAgents(data);
   if (currentView === "services") renderServices(data);
   if (["analytics", "services"].includes(currentView)) renderRanks(nodes);
 

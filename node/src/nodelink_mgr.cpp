@@ -433,7 +433,7 @@ void NodeLinkMgr::handle_link_command(CtrlCommand type, const njson &p, std::uin
         }
         const auto transport = parse_relay_protocol(p.at("transport").get<std::string>());
         auto token = p.at("token").get<std::string>();
-        if (transport == RelayProtocol::Tls || token.empty())
+        if (is_encrypted(transport) || token.empty())
         {
             return;
         }
@@ -661,7 +661,7 @@ asio::awaitable<FlowResult> NodeLinkMgr::open_flow(std::vector<std::string> path
     }
     if (!topology_.is_master())
     {
-        if (path.size() < 2 || path.front() != config_.node_id || transport == RelayProtocol::Tls ||
+        if (path.size() < 2 || path.front() != config_.node_id || is_encrypted(transport) ||
             !topology_.epoch() || pending_opens_.size() >= FlowProtocol::max_flow_count)
         {
             co_return FlowResult{0, 0, "open", "requires a current ingress and tcp/udp flow"};
@@ -735,7 +735,7 @@ asio::awaitable<FlowResult> NodeLinkMgr::open_flow(std::vector<std::string> path
 std::shared_ptr<NodeLinkMgr::MasterPath> NodeLinkMgr::create_path(std::vector<std::string> path,
                                                                   RelayProtocol transport, std::uint64_t requested_id)
 {
-    if (transport == RelayProtocol::Tls || !valid_flow_path(path))
+    if (is_encrypted(transport) || !valid_flow_path(path))
     {
         throw std::runtime_error("requires an acyclic 2..8 Node path and tcp/udp");
     }
@@ -1021,7 +1021,7 @@ void NodeLinkMgr::handle_flow_command(CtrlCommand type, const njson &p, std::uin
         const auto ttl = config::require_unsigned(p, "ttl_ms", true);
         if (!valid_flow(params) || node == path.end() || ttl > std::uint64_t(max_flow_ttl_ms) ||
             edge_ids.size() + 1 != path.size() || std::ranges::find(edge_ids, 0) != edge_ids.end() ||
-            params.transport == RelayProtocol::Tls)
+            is_encrypted(params.transport))
         {
             reject("invalid flow path or identity");
             return;

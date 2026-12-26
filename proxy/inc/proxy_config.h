@@ -1,10 +1,13 @@
 #ifndef RELAYWEAVE_PROXY_CONFIG_H
 #define RELAYWEAVE_PROXY_CONFIG_H
 
+#include <asio/ip/tcp.hpp>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
+#include <set>
 #include <string>
 
 /** @brief Configure a numeric TCP listener. Port zero marks an omitted listener internally. */
@@ -29,6 +32,8 @@ struct ProxyConfig
     std::size_t udp_max_targets = 256;
     std::chrono::steady_clock::duration udp_target_timeout = std::chrono::seconds(60);
     ProxyListenerConfig socks5;
+    bool socks5_allow_udp = true;
+    std::optional<std::set<asio::ip::tcp::endpoint>> socks5_targets;
     HttpProxyListenerConfig http;
 };
 

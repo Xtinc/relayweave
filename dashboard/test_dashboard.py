@@ -81,6 +81,7 @@ def _status(
             "node_id": node_id,
             "uptime_ms": uptime_ms,
             "relays": [],
+            "agents": [],
             "services": [
                 {
                     "service": "ssh",
@@ -319,6 +320,7 @@ class DashboardConfigTest(unittest.TestCase):
             connected=True,
             last_error="",
             uptime_ms=1000,
+            agents=(),
             service_traffic={"ssh": traffic},
             service_traffic_updated=100.0,
             traffic_history={},
@@ -476,6 +478,68 @@ class ClusterPollingTest(unittest.TestCase):
                 self.assertEqual(client.snapshot(None, None).flow_map["flow_count"], 0)
                 client._set(connected=False)
                 self.assertEqual(client.snapshot(None, None).flow_map["state"], "disconnected")
+            finally:
+                client.stop()
+                client._history_store.close()
+
+    def test_dtls_service_and_flow_filter(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            client = self.make_client(directory)
+            sock = _Socket()
+            try:
+                client._set(connected=True)
+                client._poll_once(sock)
+                request_id = _request_id(sock.outgoing)
+                client._handle_message(sock, _topology(request_id))
+                head = _status(request_id, "node-a")
+                head.params["services"][0]["protocol"] = "dtls"
+                head.params["relays"] = [dict(mode="single", service="ssh", protocol="dtls", uuid=1,
+                                               consumer_peer="192.0.2.1:99", producer_peer="192.0.2.2:55")]
+                client._handle_message(sock, head)
+                client._handle_message(sock, _status(request_id, "node-b"))
+                with patch.object(dashboard_module, "_client", client):
+                    http = dashboard_module.app.test_client()
+                    self.assertIn(b'<option value="dtls">DTLS</option>', http.get("/").data)
+                    for protocol, expected in (("dtls", 1), ("udp", 0)):
+                        response = http.get("/api/snapshot?flow_protocol=" + protocol)
+                        self.assertEqual(response.status_code, 200)
+                        self.assertEqual(response.json["flow_map"]["visible_route_count"], expected)
+            finally:
+                client.stop()
+                client._history_store.close()
+
+    def test_authenticated_devices_and_stale_status(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            client = self.make_client(directory)
+            sock = _Socket()
+            try:
+                client._set(connected=True)
+                client._poll_once(sock)
+                message = _status(_request_id(sock.outgoing), "node-a")
+                agent = dict(id="phone-1", peer="127.0.0.1:1200", connected_at=100, expires_at=200 + 7 * 86400)
+                del message.params["agents"]
+                with self.assertRaises(ValueError):
+                    client._handle_message(sock, message)
+                for invalid in [None, [dict(agent, id="bad\n")], [dict(agent, expires_at=-1)],
+                                [dict(agent, connected_at=True)], [dict(agent, expires_at=253402300800)],
+                                [dict(agent, connected_at=-1)], [dict(agent, peer="")],
+                                [dict(agent, extra=1)]]:
+                    message.params["agents"] = invalid
+                    with self.assertRaises(ValueError):
+                        client._handle_message(sock, message)
+                same_second = dict(agent, id="phone-2", expires_at=100)
+                clock_skew = dict(agent, id="phone-3", expires_at=99)
+                message.params["agents"] = [agent.copy(), same_second, clock_skew]
+                client._handle_message(sock, message)
+                message.params["agents"][0]["id"] = "changed"
+                node = client.snapshot(None, None).nodes["node-a"]
+                self.assertEqual(_node_snapshot(node, 200)["agents"], [
+                    dict(agent, remaining_days=7), dict(same_second, remaining_days=0),
+                    dict(clock_skew, remaining_days=0),
+                ])
+                client._set(connected=False)
+                node = client.snapshot(None, None).nodes["node-a"]
+                self.assertEqual(_node_snapshot(node, 200)["agents"], [])
             finally:
                 client.stop()
                 client._history_store.close()

@@ -8,7 +8,7 @@ build=$1
 ip link set lo up
 ip link set lo mtu 1300
 "$build/test/tools/test_icmp" 127.0.0.1 2 | grep -Fx 'PMTU = 1300'
-ctest --test-dir "$build" -R '^(udp_relay_integration|relay_paths)$' --output-on-failure
+ctest --test-dir "$build" -R '^((udp|dtls)_relay_integration|relay_paths)$' --output-on-failure
 ip link set lo mtu 1500
 ethtool -K lo tso off gso off gro off
 nft -f - <<'RULES'
@@ -32,7 +32,7 @@ printf '%s\n' "$quality"
 grep -Fq '4 packets transmitted, 4 received, 0.0% packet loss' <<<"$quality"
 grep -Fxq 'PMTU = 1300' <<<"$quality"
 before=$(nft list table ip path_test | awk '/ip protocol icmp/ {print $(NF-3)}')
-ctest --test-dir "$build" -R '^udp_relay_integration$' --output-on-failure
+ctest --test-dir "$build" -R '^(udp|dtls)_relay_integration$' --output-on-failure
 report=$(nft list table ip path_test)
 printf '%s\n' "$report"
 after=$(awk '/ip protocol icmp/ {print $(NF-3)}' <<<"$report")
@@ -51,7 +51,7 @@ grep -Eq 'ip length 1500 counter packets 1 bytes' <<<"$report"
 nft add rule ip path_test input ip protocol icmp counter drop
 limit_relay_packets 576
 "$build/test/route/test_probe_integration" --silent-path
-ctest --test-dir "$build" -R '^udp_relay_integration$' --output-on-failure
+ctest --test-dir "$build" -R '^(udp|dtls)_relay_integration$' --output-on-failure
 report=$(nft list table ip path_test)
 printf '%s\n' "$report"
 grep -Eq 'ip protocol icmp counter packets [1-9]' <<<"$report"

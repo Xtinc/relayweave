@@ -11,7 +11,7 @@ Mirrors the C++ definitions in protocol/inc/message.h and protocol/src/message.c
         server.cluster {request_id, journal_after?: {node_id: {instance, seq}}}
                         -> every cluster node replies with one complete server.status.reported message
                               {request_id, node_id, uptime_ms, relays, journal?: {instance, next_seq, dropped, entries},
-                              services:[{service, protocol, rx_bytes, tx_bytes,
+                              agents:[{id, peer, connected_at, expires_at}, ...], services:[{service, protocol, rx_bytes, tx_bytes,
                               rx_bytes_per_second, tx_bytes_per_second,
                               accessors:{client: connections, ...}}, ...]}
     Heartbeat: server sends `ping`, client must reply `pong`.

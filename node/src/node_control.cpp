@@ -9,12 +9,21 @@
 static void validate_server_status(const njson &params, std::string_view location)
 {
     using namespace config;
-    reject_unknown_fields(params, {"request_id", "node_id", "uptime_ms", "services", "relays", "journal"}, location);
+    reject_unknown_fields(params, {"request_id", "node_id", "uptime_ms", "agents", "services", "relays", "journal"}, location);
     if (params.contains("journal"))
         NodeJournal::validate_report(params.at("journal"));
     require_unsigned(params, "request_id", true);
     required_string(params, "node_id", location);
     require_unsigned(params, "uptime_ms");
+    for (const auto &agent : params.at("agents").get_ref<const njson::array_t &>())
+    {
+        reject_unknown_fields(agent, {"id", "peer", "connected_at", "expires_at"}, location);
+        if (!valid_device_id(required_string(agent, "id", location)))
+            throw std::invalid_argument("Invalid Agent ID");
+        required_string(agent, "peer", location);
+        require_unsigned(agent, "connected_at", true);
+        require_unsigned(agent, "expires_at", true);
+    }
 
     {
         const auto relays = params.find("relays");
@@ -418,6 +427,7 @@ CtrlMessage NodeControl::server_status_message(std::uint64_t request_id, const n
     njson params{{"request_id", request_id}, {"node_id", config_.node_id}, {"uptime_ms", metrics_.uptime().count()}};
     if (const auto it = query.find("journal_after"); it != query.end())
         params["journal"] = journal_.report(*it, config_.node_id);
+    params["agents"] = registry_.agent_report();
     params["services"] = registry_.traffic_report();
     params["relays"] = njson::array();
     for (const auto &relay : relay_sessions_)

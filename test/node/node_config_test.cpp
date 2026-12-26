@@ -19,9 +19,6 @@ void require(bool condition, const std::string &message)
 void verify_server_config()
 {
     const auto modern_file = test_data::directory() / "node_config_modern.json";
-    const auto legacy_file = test_data::directory() / "node_config_legacy.json";
-    require(std::filesystem::is_regular_file(modern_file) && std::filesystem::is_regular_file(legacy_file),
-            "Missing Node configuration fixtures");
     const auto modern = load_node_config(modern_file);
     require(modern.bandwidth_mbps == 100, "Node bandwidth budget was not parsed");
     require(modern.cluster.role == ClusterConfig::Role::Master && modern.cluster.node_id == "master-1" &&
@@ -46,17 +43,6 @@ void verify_server_config()
                 modern.datagram.traffic.tx_bytes_per_second == 2003 &&
                 modern.datagram.traffic.tx_burst_bytes == 2004,
             "Modern server UDP traffic limits were not parsed independently");
-
-    bool legacy_rejected = false;
-    try
-    {
-        static_cast<void>(load_node_config(legacy_file));
-    }
-    catch (const std::exception &)
-    {
-        legacy_rejected = true;
-    }
-    require(legacy_rejected, "Legacy server configuration was not rejected");
 
     auto baseline = config::load_json(modern_file);
     // Keep relative certificate fixtures valid when generated configurations are

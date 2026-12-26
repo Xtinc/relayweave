@@ -122,7 +122,12 @@
           <div class="flow-status" id="flow-status" role="status"><span class="state-pill pending">Waiting</span></div>
           <div class="flow-options">
             <select class="svc-select" id="flow-service" aria-label="Flow service filter"><option value="">All services</option></select>
-            <select class="svc-select" id="flow-protocol" aria-label="Flow protocol filter"><option value="">All protocols</option><option value="tcp">TCP</option><option value="tls">TLS</option><option value="udp">UDP</option></select>
+            <select class="svc-select" id="flow-protocol" aria-label="Flow protocol filter">
+              <option value="">All protocols</option>
+              {% for protocol in relay_protocols %}
+              <option value="{{ protocol }}">{{ protocol|upper }}</option>
+              {% endfor %}
+            </select>
           </div>
         </div>
         <div class="flow-viewport" id="flow-viewport" aria-label="Current Flow map"><div class="flow-empty">Waiting for reports</div></div>
@@ -205,6 +210,18 @@
         <div class="rank-key"><span>RX</span><span>TX</span>Combined rate · online nodes</div>
       </section>
     </div>
+
+    <section class="card table-card" data-views="overview services" aria-labelledby="agents-heading">
+      <div class="card-head">
+        <h2 id="agents-heading"><svg class="icon" aria-hidden="true"><use href="#icon-servers"/></svg>Online agents</h2>
+        <span class="hint" id="agent-count"></span>
+      </div>
+      <div class="table-wrap agent-list"><table class="svc">
+        <thead><tr><th>Device ID</th><th>Node</th><th>Peer</th><th>Connected</th>
+          <th>Certificate expires</th><th>Remaining</th></tr></thead>
+        <tbody id="agent-body"></tbody>
+      </table></div>
+    </section>
 
     <section class="card alerts" data-views="events" hidden>
       <div class="card-head"><h2><svg class="icon" aria-hidden="true"><use href="#icon-alert"/></svg>Active alerts</h2><span id="alert-count" class="hint"></span></div>
