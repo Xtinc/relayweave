@@ -1,0 +1,21 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 18443
+  },
+  "certificate": {
+    "business_ca_file": "certs/client-ca.pem",
+    "ca_file": "certs/server-ca.pem",
+    "certificate_chain": "certs/client.pem",
+    "private_key": "certs/client.key"
+  },
+  "forwards": [
+    {
+      "service": "demo-web",
+      "protocol": "tls",
+      "peer_id": "demo-producer",
+      "listen_address": "127.0.0.1",
+      "listen_port": 18080
+    }
+  ]
+}

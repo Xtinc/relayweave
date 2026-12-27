@@ -27,12 +27,14 @@ class DashboardProvisionTest(unittest.TestCase):
         self.config.write_text(json.dumps({'server': {'host': '127.0.0.1'}}))
 
     def run_script(self, *extra, alias=False, role='dashboard'):
+        script = self.work / 'provision'
+        script.write_text(SCRIPT.read_text().replace('/etc/relayweave', str(self.work / 'etc')))
         if alias:
             executable = self.work / 'relayweave-provision-dashboard'
-            executable.symlink_to(SCRIPT)
+            executable.symlink_to(script)
             command = ['bash', str(executable)]
         else:
-            command = ['bash', str(SCRIPT), role]
+            command = ['bash', str(script), role]
         return subprocess.run(command + ['--cert-dir', str(self.work), '--config',
             str(self.config), '--dry-run', *extra], capture_output=True, text=True)
 

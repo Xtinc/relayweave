@@ -136,6 +136,7 @@ class Forwarder
     std::vector<StreamForward> stream_forwards_;
     std::vector<DatagramForward> datagram_forwards_;
     std::unordered_map<ServiceKey, std::string> service_nodes_;
+    std::unordered_set<ServiceKey> unavailable_reported_;
     Relays relays_;
     // Keys borrow immutable selected Node names until relay_finished removes the corresponding entry.
     std::multimap<std::pair<std::string_view, std::uint64_t>, AgentSession *> endpoints_;

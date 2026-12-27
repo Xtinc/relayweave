@@ -1,3 +1,5 @@
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/VERSION" "${PROJECT_VERSION}\n")
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/VERSION" DESTINATION usr/lib/relayweave/dashboard COMPONENT dashboard)
 # Python sources are architecture independent; building the package does not run Python.
 install(FILES dashboard.py proxy_client.py proxy_protocol.py history_store.py ip_location.py service_runtime.py flow_map.py
     DESTINATION usr/lib/relayweave/dashboard COMPONENT dashboard)

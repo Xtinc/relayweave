@@ -189,6 +189,14 @@ class _CollectionRound:
     sample_time: float   # Wall clock shared by all traffic reports in this round.
 
 
+def control_context(ca_file: str, cert_file: str, key_file: str) -> ssl.SSLContext:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.load_verify_locations(ca_file)
+    ctx.load_cert_chain(certfile=cert_file, keyfile=key_file, password=lambda: b"")
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
 class ProxyControlClient:
     """Thread-safe client that talks to the proxy control channel."""
 
@@ -204,9 +212,11 @@ class ProxyControlClient:
         poll_interval: float = 2.0,
         connect_timeout: float = 5.0,
         handshake_timeout: float = 5.0,
+        initial_context: ssl.SSLContext | None = None,
     ):
         self.host = host
         self.port = port
+        self._initial_context = initial_context
         self.ca_file = ca_file
         self.cert_file = cert_file
         self.key_file = key_file
@@ -346,20 +356,9 @@ class ProxyControlClient:
                 f"[{self.host}]:{self.port}" if ":" in self.host else f"{self.host}:{self.port}"
             )
 
-    def _build_ssl_context(self) -> ssl.SSLContext:
-        # Mirror agent/src/main.cpp / relay_agent.cpp: verify the server
-        # against ca_file and present a client certificate (the server runs
-        # verify_peer | verify_fail_if_no_peer_cert).
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        ctx.load_verify_locations(self.ca_file)
-        ctx.load_cert_chain(certfile=self.cert_file, keyfile=self.key_file)
-        ctx.check_hostname = True
-        ctx.verify_mode = ssl.CERT_REQUIRED
-        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        return ctx
-
     def _connect(self) -> ssl.SSLSocket:
-        ctx = self._build_ssl_context()
+        ctx = self._initial_context or control_context(self.ca_file, self.cert_file, self.key_file)
+        self._initial_context = None
         with socket.create_connection((self.host, self.port), timeout=self.connect_timeout) as raw:
             raw.settimeout(self.handshake_timeout)
             return ctx.wrap_socket(raw, server_hostname=self.server_name)
@@ -706,7 +705,8 @@ class ProxyControlClient:
             raise ValueError("server.status.reported.agents must be an array")
         snapshot = []
         for agent in agents:
-            if (not isinstance(agent, dict) or set(agent) != {"id", "peer", "connected_at", "expires_at", "fingerprint"}
+            if (not isinstance(agent, dict) or set(agent) != {"id", "role", "peer", "connected_at", "expires_at", "fingerprint"}
+                    or agent["role"] not in ("agent", "producer", "consumer")
                     or not valid_fingerprint(agent["fingerprint"]) or not valid_device_id(agent["id"])
                     or not isinstance(agent["peer"], str) or not agent["peer"]):
                 raise ValueError("invalid online Agent")

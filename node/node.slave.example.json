@@ -1,0 +1,38 @@
+{
+  "bandwidth_mbps": 100,
+  "cluster": {
+    "role": "slave",
+    "node_id": "slave-1",
+    "address": "203.0.113.10",
+    "control_port": 18447,
+    "tcp_port": 18448,
+    "udp_port": 18448
+  },
+  "control": {
+    "address": "0.0.0.0",
+    "port": 18443
+  },
+  "tcp": {
+    "address": "0.0.0.0",
+    "port": 18444,
+    "max_relays": 128
+  },
+  "udp": {
+    "address": "0.0.0.0",
+    "port": 18445,
+    "max_relays": 128
+  },
+  "certificate": {
+    "revoked_file": "revoked.json",
+    "server_ca_file": "certs/server-ca.pem",
+    "ca_file": "certs/client-ca.pem",
+    "certificate_chain": "certs/server.pem",
+    "private_key": "certs/server.key"
+  },
+  "network_ports": [
+    {
+      "label": "default",
+      "address": "203.0.113.11"
+    }
+  ]
+}

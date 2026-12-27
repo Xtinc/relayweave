@@ -19,6 +19,10 @@ import json
 import math
 import re
 import signal
+import ssl
+import subprocess
+from datetime import datetime, timezone
+from cryptography import x509
 import sys
 import time
 from pathlib import Path
@@ -30,17 +34,18 @@ from markupsafe import Markup
 DASHBOARD_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(DASHBOARD_DIR))
 
-from history_store import HistoryStore, MAX_HISTORY_SECONDS  # noqa: E402
+from history_store import IncompatibleHistory, HistoryStore, MAX_HISTORY_SECONDS  # noqa: E402
 from flow_map import RELAY_PROTOCOLS, FlowMapRenderer  # noqa: E402
-from ip_location import IpLocationCache  # noqa: E402
-from proxy_client import DeviceMismatch, ProxyControlClient, Snapshot  # noqa: E402
-from proxy_protocol import valid_device_id, valid_fingerprint  # noqa: E402
+from ip_location import IpLocationCache, PENDING_LOCATION  # noqa: E402
+from proxy_client import control_context, DeviceMismatch, ProxyControlClient, Snapshot  # noqa: E402
+from proxy_protocol import valid_device_id  # noqa: E402
 from service_runtime import RequestDrain  # noqa: E402
 
 app = Flask(__name__, template_folder="templates", static_folder=None)
 _client: ProxyControlClient | None = None
 _flow_renderer = FlowMapRenderer()
 _location_cache: IpLocationCache | None = None
+_location_fallback = PENDING_LOCATION
 MAX_HISTORY_RANGE_SECONDS = MAX_HISTORY_SECONDS
 GZIP_MINIMUM_SIZE = 512
 GZIP_MIMETYPES = {
@@ -96,6 +101,16 @@ def index():
     )
 
 
+def _normalize_fingerprint(value):
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(
+        r"(?:sha256(?: fingerprint)?=)?([a-f0-9]{64}|(?:[a-f0-9]{2}:){31}[a-f0-9]{2})",
+        value.strip(), re.IGNORECASE | re.ASCII,
+    )
+    return match[1].replace(":", "").lower() if match else None
+
+
 @app.route("/api/revocations", methods=["GET", "POST"])
 def api_revocations():
     # No browser accounts. Access is restricted at the TLS publisher, before HTTP.
@@ -120,8 +135,10 @@ def api_revocations():
         if action in ("disable", "enable"):
             if not valid_device_id(value):
                 return jsonify(error="Enter a 1–64 character device ID starting with a letter or digit. Allowed punctuation is . _ -"), 400
-        elif not valid_fingerprint(value):
-            return jsonify(error="Enter a SHA-256 fingerprint with 64 lowercase hexadecimal characters."), 400
+        else:
+            edit["value"] = _normalize_fingerprint(value)
+            if edit["value"] is None:
+                return jsonify(error="Enter a SHA-256 fingerprint as 64 hex digits or 32 colon-separated bytes."), 400
         edit["version"] = int(version)
     assert _client
     try:
@@ -223,7 +240,7 @@ def _node_snapshot(snap, now: float) -> dict:
                     endpoint: (
                         _location_cache.location_for_endpoint(endpoint)
                         if _location_cache is not None
-                        else {"label": "🌐 ---", "title": "Location lookup pending"}
+                        else _location_fallback
                     )
                     for endpoint in tr.accessors
                 },
@@ -388,30 +405,127 @@ def _history_cursor(snap: Snapshot, previous: float | None) -> float | None:
 def _load_agent_config(path: Path) -> dict:
     with path.open("r", encoding="utf-8") as stream:
         root = json.load(stream)
+
+    def fields(obj, name, required, optional=()):
+        if not isinstance(obj, dict):
+            raise ValueError(f"{name} must be an object")
+        for field in required:
+            if field not in obj:
+                raise ValueError(f"missing {name}.{field}")
+        for field in obj.keys() - set(required) - set(optional):
+            hint = " (use certificate)" if field == "tls" else ""
+            raise ValueError(f"unknown field {name}.{field}{hint}")
+
+    # Agent-format files may also contain settings unused by the Dashboard.
+    fields(root, "root", ("server", "certificate"),
+           ("channel", "log", "network_label", "routing", "relay", "reconnect", "services", "forwards"))
     server = root["server"]
     certificate = root["certificate"]
     channel = root.get("channel", {})
+    fields(server, "server", ("host", "port"), ("connect_timeout_ms",))
+    fields(certificate, "certificate", ("ca_file", "certificate_chain", "private_key"),
+           ("server_name", "business_ca_file", "revoked_file"))
+    fields(channel, "channel", (), ("handshake_timeout_ms", "disconnect_timeout_ms", "heartbeat_interval_ms",
+                                    "heartbeat_timeout_ms", "max_queued_messages"))
 
-    def certificate_file(name: str) -> str:
-        value = Path(certificate[name])
-        return str(value if value.is_absolute() else path.parent / value)
+    def text(obj, key):
+        value = obj.get(key, "")
+        if not isinstance(value, str) or (key != "server_name" and not value) or "\0" in value:
+            raise ValueError(f"invalid string for {key}")
+        return value
+
+    def number(obj, key, limit=3600000):
+        value = obj.get(key, 5000)
+        if type(value) is not int or not 1 <= value <= limit:
+            raise ValueError(f"{key}={value!r} must be an integer in [1, {limit}]")
+        return value
 
     return {
-        "host": server["host"],
-        "port": int(server["port"]),
-        "ca_file": certificate_file("ca_file"),
-        "cert_file": certificate_file("certificate_chain"),
-        "key_file": certificate_file("private_key"),
-        "server_name": certificate.get("server_name"),
-        "connect_timeout": float(server.get("connect_timeout_ms", 5000)) / 1000.0,
-        "handshake_timeout": float(channel.get("handshake_timeout_ms", 5000)) / 1000.0,
+        "host": text(server, "host"),
+        "port": number(server, "port", 65535),
+        "ca_file": str(path.parent / text(certificate, "ca_file")),
+        "cert_file": str(path.parent / text(certificate, "certificate_chain")),
+        "key_file": str(path.parent / text(certificate, "private_key")),
+        "server_name": text(certificate, "server_name"),
+        "connect_timeout": number(server, "connect_timeout_ms") / 1000,
+        "handshake_timeout": number(channel, "handshake_timeout_ms") / 1000,
     }
 
 
+def _version() -> str:
+    installed = DASHBOARD_DIR / "VERSION"
+    try:
+        if installed.is_file():
+            return installed.read_text().strip() or "unknown"
+        project = (DASHBOARD_DIR.parent / "CMakeLists.txt").read_text()
+    except (OSError, UnicodeError):
+        return "unknown"
+    match = re.search(r"project\(relayweave\s+VERSION\s+([\d.]+)", project)
+    return match.group(1) if match else "unknown"
+
+
+def _check_credentials(config: dict) -> tuple[ssl.SSLContext, str]:
+    ctx = control_context(config["ca_file"], config["cert_file"], config["key_file"])
+    cert = Path(config["cert_file"])
+    leaf = x509.load_pem_x509_certificate(cert.read_bytes())
+    now = datetime.now(timezone.utc)
+
+    def remaining(item):
+        if hasattr(item, "not_valid_after_utc"):
+            start, end = item.not_valid_before_utc, item.not_valid_after_utc
+        else:
+            start = item.not_valid_before.replace(tzinfo=timezone.utc)
+            end = item.not_valid_after.replace(tzinfo=timezone.utc)
+        return (end - now).days if start <= now < end else None
+
+    server_cas = set(ctx.get_ca_certs(binary_form=True))
+    ca_days = [days for der in server_cas if (days := remaining(x509.load_der_x509_certificate(der))) is not None]
+    if not ca_days:
+        raise ValueError("ca_file contains no currently valid Server CA")
+    days = remaining(leaf)
+    if days is None:
+        raise ValueError("Dashboard certificate expired or not yet valid")
+    extensions = leaf.extensions
+    san = extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    prefix = "urn:relayweave:dashboard:"
+    if len(san) != 1 or not isinstance(san[0], x509.UniformResourceIdentifier) or not san[0].value.startswith(prefix):
+        raise ValueError("expected a single dashboard device SAN URI")
+    device = san[0].value[len(prefix):]
+    if not valid_device_id(device):
+        raise ValueError("invalid Dashboard device ID")
+    try:
+        is_ca = extensions.get_extension_for_class(x509.BasicConstraints).value.ca
+    except x509.ExtensionNotFound:
+        is_ca = False
+    usage = extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
+    if is_ca or x509.oid.ExtendedKeyUsageOID.CLIENT_AUTH not in usage:
+        raise ValueError("expected a clientAuth leaf certificate")
+    client_ca = cert.with_name("client-ca.pem")
+    chain = "not checked (no local client-ca.pem)"
+    if client_ca.exists():
+        issuers = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        issuers.load_verify_locations(str(client_ca))
+        if server_cas.intersection(issuers.get_ca_certs(binary_form=True)):
+            raise ValueError("Server and Client CAs must be distinct, check ca_file and client-ca.pem")
+        try:
+            result = subprocess.run(["openssl", "verify", "-purpose", "sslclient", "-no-CApath", "-no-CAstore",
+                                     "-CAfile", str(client_ca), "-untrusted", str(cert), str(cert)],
+                                    capture_output=True, text=True)
+        except FileNotFoundError as error:
+            raise ValueError("openssl CLI not found in PATH, required to verify client-ca.pem") from error
+        if result.returncode:
+            raise ValueError(f"client-ca.pem verification failed: {result.stderr}")
+        chain = "verified"
+    return ctx, (f"role=dashboard device={device} entry={_format_endpoint(config['host'], config['port'])} leaf_days={days} "
+                 f"server_ca_days={min(ca_days)} revocations=remote client_chain={chain}")
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Proxy cluster dashboard")
+    parser = argparse.ArgumentParser(description="Proxy cluster dashboard", allow_abbrev=False)
+    parser.add_argument("--version", action="version", version=f"RelayWeave Dashboard {_version()}")
+    parser.add_argument("--check-config", action="store_true", help="validate without connecting or opening SQLite")
     parser.add_argument(
-        "config", type=Path, help="dashboard entry-node JSON (Agent server/certificate format is also accepted)"
+        "config", type=Path, help="dashboard entry-node JSON (Agent format also accepted)"
     )
     parser.add_argument(
         "--poll-interval", type=float, default=2.0, help="seconds between dashboard queries"
@@ -428,6 +542,7 @@ def main() -> int:
         default=50 * 1024 * 1024,
         help="history DB size cap in bytes; oldest samples roll off when exceeded (default: 50 MiB)",
     )
+    parser.add_argument("--disable-ip-lookup", action="store_true", help="disable all external IP location requests")
     parser.add_argument("--http-port", type=int, default=5000, help="dashboard HTTP port")
     args = parser.parse_args()
     if not math.isfinite(args.poll_interval) or not 0 < args.poll_interval <= 3600:
@@ -439,20 +554,31 @@ def main() -> int:
     config_path = args.config.resolve()
     try:
         config = _load_agent_config(config_path)
-    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
-        parser.error(f"failed to load {config_path}: {error}")
+        context, summary = _check_credentials(config)
+    except (OSError, KeyError, TypeError, ValueError, x509.ExtensionNotFound, x509.DuplicateExtension) as error:
+        print(f"[FAIL] failed to load {config_path}: {error}", file=sys.stderr)
+        return 78
+    if args.check_config:
+        print(f"Dashboard http=127.0.0.1:{args.http_port} {summary}")
+        return 0
 
-    global _client, _location_cache
+    global _client, _location_cache, _location_fallback
     previous_sigterm = signal.signal(signal.SIGTERM, _request_shutdown)
     try:
         with ExitStack() as cleanup:
             history_store = HistoryStore(args.database.resolve(), max_bytes=args.max_db_bytes)
             cleanup.callback(history_store.close)
-            _location_cache = IpLocationCache(history_store)
-            cleanup.callback(_location_cache.close)
+            if args.disable_ip_lookup:
+                _location_cache = None
+                _location_fallback = {"label": "🌐 ---", "title": "Location lookup disabled"}
+            else:
+                _location_fallback = PENDING_LOCATION
+                _location_cache = IpLocationCache(history_store)
+                cleanup.callback(_location_cache.close)
             _client = ProxyControlClient(
                 poll_interval=args.poll_interval,
                 history_store=history_store,
+                initial_context=context,
                 **config,
             )
             cleanup.callback(_client.stop)
@@ -467,6 +593,9 @@ def main() -> int:
                 serve(requests, host="127.0.0.1", port=args.http_port)
             except KeyboardInterrupt:
                 pass
+    except IncompatibleHistory as error:
+        print(f"[FAIL] {error}", file=sys.stderr)
+        return 78
     except KeyboardInterrupt:
         pass
     finally:

@@ -18,7 +18,11 @@ static void validate_server_status(const njson &params, std::string_view locatio
     require_unsigned(params, "revocation_version", true);
     for (const auto &agent : params.at("agents").get_ref<const njson::array_t &>())
     {
-        reject_unknown_fields(agent, {"id", "peer", "connected_at", "expires_at", "fingerprint"}, location);
+        reject_unknown_fields(agent, {"id", "role", "peer", "connected_at", "expires_at", "fingerprint"}, location);
+        if (parse_peer_role(required_string(agent, "role", location)) == PeerRole::Dashboard)
+        {
+            throw std::invalid_argument("Invalid online Agent certificate role");
+        }
         if (!valid_device_id(required_string(agent, "id", location)))
             throw std::invalid_argument("Invalid Agent ID");
         if (!valid_fingerprint(required_string(agent, "fingerprint", location)))

@@ -1,0 +1,145 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "RelayWeave Node",
+  "definitions": {
+    "port": {"type": "integer", "minimum": 1, "maximum": 65535},
+    "duration": {"type": "integer", "minimum": 1, "maximum": 3600000},
+    "bytes": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615}
+  },
+  "type": "object",
+  "properties": {
+    "log": {
+      "type": "object",
+      "properties": {"debug_enable": {"type": "boolean"}},
+      "additionalProperties": false
+    },
+    "channel": {
+      "type": "object",
+      "properties": {
+        "handshake_timeout_ms": {"$ref": "#/definitions/duration"},
+        "disconnect_timeout_ms": {"$ref": "#/definitions/duration"},
+        "heartbeat_interval_ms": {"$ref": "#/definitions/duration"},
+        "heartbeat_timeout_ms": {"$ref": "#/definitions/duration"},
+        "max_queued_messages": {"type": "integer", "minimum": 1, "maximum": 10000}
+      },
+      "additionalProperties": false
+    },
+    "bandwidth_mbps": {"type": "integer", "minimum": 1, "maximum": 18446744073709551615},
+    "cluster": {
+      "type": "object",
+      "properties": {
+        "role": {"enum": ["master", "slave"]},
+        "node_id": {"type": "string", "minLength": 1, "maxLength": 256, "not": {"const": "all"}},
+        "address": {"type": "string", "minLength": 1},
+        "control_port": {"$ref": "#/definitions/port"},
+        "tcp_port": {"$ref": "#/definitions/port"},
+        "udp_port": {"$ref": "#/definitions/port"}
+      },
+      "additionalProperties": false,
+      "required": ["role", "node_id", "address", "control_port", "tcp_port", "udp_port"],
+      "if": {"properties": {"role": {"const": "master"}}, "required": ["role"]},
+      "then": {"properties": {"address": {"type": "string", "format": "ipv4"}}}
+    },
+    "control": {
+      "type": "object",
+      "properties": {
+        "address": {"type": "string", "format": "ipv4"},
+        "port": {"$ref": "#/definitions/port"},
+        "max_connections": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 1000},
+        "max_services": {"type": "integer", "minimum": 1, "maximum": 256},
+        "max_services_per_session": {"type": "integer", "minimum": 1, "maximum": 256},
+        "dashboard_admin_id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"}
+      },
+      "additionalProperties": false,
+      "required": ["address", "port"]
+    },
+    "tcp": {
+      "type": "object",
+      "properties": {
+        "address": {"type": "string", "format": "ipv4"},
+        "port": {"$ref": "#/definitions/port"},
+        "max_relays": {"type": "integer", "minimum": 1, "maximum": 10000},
+        "setup_timeout_ms": {"$ref": "#/definitions/duration"},
+        "rx_bytes_per_second": {"$ref": "#/definitions/bytes"},
+        "rx_max_burst_bytes": {"$ref": "#/definitions/bytes"},
+        "tx_bytes_per_second": {"$ref": "#/definitions/bytes"},
+        "tx_max_burst_bytes": {"$ref": "#/definitions/bytes"},
+        "max_setup_connections": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 1000}
+      },
+      "additionalProperties": false,
+      "required": ["address", "port", "max_relays"]
+    },
+    "udp": {
+      "type": "object",
+      "properties": {
+        "address": {
+          "anyOf": [{"type": "string", "format": "ipv4"}, {"type": "string", "format": "ipv6"}]
+        },
+        "port": {"$ref": "#/definitions/port"},
+        "max_relays": {"type": "integer", "minimum": 1, "maximum": 10000},
+        "setup_timeout_ms": {"$ref": "#/definitions/duration"},
+        "rx_bytes_per_second": {"$ref": "#/definitions/bytes"},
+        "rx_max_burst_bytes": {"$ref": "#/definitions/bytes"},
+        "tx_bytes_per_second": {"$ref": "#/definitions/bytes"},
+        "tx_max_burst_bytes": {"$ref": "#/definitions/bytes"}
+      },
+      "additionalProperties": false,
+      "required": ["address", "port", "max_relays"],
+      "allOf": [
+        {
+          "if": {
+            "properties": {"rx_bytes_per_second": {"minimum": 1}},
+            "required": ["rx_bytes_per_second"]
+          },
+          "then": {
+            "required": ["rx_max_burst_bytes"],
+            "properties": {"rx_max_burst_bytes": {"minimum": 1}}
+          }
+        },
+        {
+          "if": {
+            "properties": {"tx_bytes_per_second": {"minimum": 1}},
+            "required": ["tx_bytes_per_second"]
+          },
+          "then": {
+            "required": ["tx_max_burst_bytes"],
+            "properties": {"tx_max_burst_bytes": {"minimum": 1}}
+          }
+        }
+      ]
+    },
+    "certificate": {
+      "type": "object",
+      "properties": {
+        "ca_file": {"type": "string", "minLength": 1},
+        "certificate_chain": {"type": "string", "minLength": 1},
+        "private_key": {"type": "string", "minLength": 1},
+        "revoked_file": {"type": "string", "minLength": 1},
+        "server_ca_file": {"type": "string", "minLength": 1}
+      },
+      "additionalProperties": false,
+      "required": ["ca_file", "certificate_chain", "private_key", "revoked_file", "server_ca_file"]
+    },
+    "network_ports": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "label": {"type": "string", "minLength": 1},
+          "address": {"type": "string", "minLength": 1}
+        },
+        "additionalProperties": false,
+        "required": ["label", "address"],
+        "if": {"properties": {"label": {"not": {"const": "default"}}}},
+        "then": {"properties": {"address": {"format": "ipv4"}}}
+      },
+      "minItems": 1,
+      "maxItems": 4,
+      "contains": {"properties": {"label": {"const": "default"}}}
+    }
+  },
+  "additionalProperties": false,
+  "required": ["bandwidth_mbps", "cluster", "control", "tcp", "udp", "network_ports", "certificate"],
+  "if": {"properties": {"control": {"required": ["dashboard_admin_id"]}}, "required": ["control"]},
+  "then": {"properties": {"cluster": {"properties": {"role": {"const": "master"}}}}}
+}

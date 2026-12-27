@@ -2,5 +2,39 @@
     "C_Cpp.default.configurationProvider": "ms-vscode.cmake-tools",
     "cmake.configureOnOpen": false,
     "cmake.ctest.testExplorerIntegrationEnabled": false,
-    "C_Cpp.workspaceParsingPriority": "low"
+    "C_Cpp.workspaceParsingPriority": "low",
+    "json.schemas": [
+        {
+            "fileMatch": [
+                "/**/node.json",
+                "/**/node.example.json",
+                "/**/node.*.example.json"
+            ],
+            "url": "./schemas/node.schema.json"
+        },
+        {
+            "fileMatch": [
+                "/**/agent.json",
+                "/**/agent.example.json",
+                "/**/agent.*.example.json"
+            ],
+            "url": "./schemas/agent.schema.json"
+        },
+        {
+            "fileMatch": [
+                "/**/proxy.json",
+                "/**/proxy.example.json",
+                "/**/proxy.*.example.json"
+            ],
+            "url": "./schemas/proxy.schema.json"
+        },
+        {
+            "fileMatch": [
+                "/**/dashboard.json",
+                "/**/dashboard.example.json",
+                "/**/dashboard.*.example.json"
+            ],
+            "url": "./schemas/dashboard.schema.json"
+        }
+    ]
 }

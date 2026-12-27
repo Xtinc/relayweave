@@ -25,7 +25,7 @@
 
 ## 构建与运行
 
-Linux 签发和部署测试需要 Bash、OpenSSL CLI、tar、zip、unzip、gpg。Deb 测试需要 CPack、dpkg-dev 和 C 编译器。Windows ZIP 布局测试在临时目录用 C++ 小程序执行实际的 CPack 规则，检查三个包的文件清单、更换 OpenSSL 根目录后导入库和 DLL 的选择、缺失 DLL 的报错以及切回静态模式后不残留 DLL。测试使用占位库。Windows 上还要分别执行 `scripts/build_zip.ps1` 和 `scripts/build_zip.ps1 -OpenSSLRoot <开发包目录>`，在干净系统上解压验证。
+Schema 和跨配置回归分别需要 Python jsonschema 和 cryptography，缺少时对应测试跳过。Linux 签发和部署测试需要 Bash、OpenSSL CLI、tar、zip、unzip、gpg。Deb 测试需要 CPack、dpkg-dev 和 C 编译器。Windows ZIP 布局测试在临时目录用 C++ 小程序执行实际的 CPack 规则，检查三个包的文件清单、更换 OpenSSL 根目录后导入库和 DLL 的选择、缺失 DLL 的报错以及切回静态模式后不残留 DLL。测试使用占位库。Windows 上还要分别执行 `scripts/build_zip.ps1` 和 `scripts/build_zip.ps1 -OpenSSLRoot <开发包目录>`，在干净系统上解压验证。
 
 Windows 下请从所用 Visual Studio 版本的 x64 开发者终端启动全量 CTest。`openssl_build` 会单独配置临时 CMake 工程，即使主工程使用动态 OpenSSL，测试进程仍需能找到 `cl`、`nmake`、原生 Perl 和 NASM。动态链接时将对应 OpenSSL 的 `bin` 加入当前终端 PATH。
 
@@ -54,6 +54,7 @@ python3 -m unittest discover -s test/deployment -p '*_test.py' -v
 # Dashboard 的环境须安装 dashboard/requirements.txt
 python3 -m unittest discover -s dashboard -p 'test_*.py'
 python3 test/tools/dashboard_service_smoke.py --build-dir build --two-nodes
+python3 test/integration/preflight_test.py build/node/relayweave-node build/agent/relayweave-agent build/proxy/relayweave-proxy --dashboard
 ```
 
 `slow` 标出需要真实超时、集群重连、大报文或外部构建的场景，包括 `tcp_relay`、`node_links`、`node_flows`、`cluster_integration`、`relay_paths`、`device_identity` 及部署测试。标签只用于筛选，默认运行全部测试。

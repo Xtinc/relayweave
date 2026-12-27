@@ -43,6 +43,7 @@ struct AgentConfig
     std::uint16_t port = 0;
     std::filesystem::path ca_file;
     std::filesystem::path revoked_file;
+    bool implicit_cache = false;
     std::filesystem::path business_ca_file;
     std::filesystem::path certificate_chain;
     std::filesystem::path private_key;

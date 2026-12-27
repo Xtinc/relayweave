@@ -7,6 +7,7 @@ Wants=network-online.target
 Type=simple
 ExecStart=/usr/bin/relayweave-proxy /etc/relayweave/proxy.json
 Restart=on-failure
+RestartPreventExitStatus=78
 RestartSec=5s
 DynamicUser=true
 NoNewPrivileges=true

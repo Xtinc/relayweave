@@ -23,7 +23,7 @@ Forwarder::DatagramForward::DatagramForward(asio::any_io_executor executor, cons
 Forwarder::Forwarder(RelayAgent &agent, asio::any_io_executor executor, asio::ssl::context &ssl_context,
                      const AgentConfig &config)
     : agent_(agent), executor_(std::move(executor)), config_(config),
-      revocations_(config.revoked_file), udp_idle_timer_(executor_)
+      revocations_(config.revoked_file, config.implicit_cache), udp_idle_timer_(executor_)
 {
     const auto prepare = [&](RelayProtocol protocol) {
         if (!is_encrypted(protocol))
@@ -118,6 +118,7 @@ void Forwarder::set_service(ServiceKey service, std::string node)
     {
         clear_service(service, "service location changed");
     }
+    unavailable_reported_.erase(service);
     service_nodes_.insert_or_assign(std::move(service), std::move(node));
 }
 
@@ -193,9 +194,11 @@ std::shared_ptr<AgentSession> Forwarder::make_consumer(const ServiceKey &service
     const auto destination = service_nodes_.find(service);
     if (destination == service_nodes_.end())
     {
-        if (!is_datagram(service.protocol))
-            PROXY_DEBUG_PRINT("Relay unavailable service=%s/%s", service.service.c_str(),
-                              relay_protocol_name(service.protocol).data());
+        if (unavailable_reported_.insert(service).second)
+        {
+            PROXY_ERROR_PRINT("Relay failed %s consumer service=%s reason=service unavailable",
+                              relay_protocol_name(service.protocol).data(), service.service.c_str());
+        }
         return {};
     }
     if (!can_start_relay())

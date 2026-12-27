@@ -49,7 +49,7 @@ relayweave-proxy_1.1.0-1_arm64.deb
 
 应用输出的版本、CMake project version 和包的 upstream version 来自同一 `PROJECT_VERSION`。只修改 Debian 构建或维护脚本而应用版本不变时，可以递增 revision，例如从 `1.1.0-1` 变为 `1.1.0-2`。
 
-Dashboard 是纯 Python 包，架构固定为 `all`。构建时只复制源码，不绑定构建机的 Python 版本；运行时使用系统 `python3` 及发行版提供的 Flask、cbor2 和 Waitress。安装包中的 Python 最低版本约束（当前为 `>= 3.10`）不是固定版本要求，部署端无需与构建机使用相同的 Python 版本。其他包的架构由 CPack/DPKG 根据当前构建目标自动填写，例如 `amd64`、`arm64` 或 `armhf`。包文件名始终包含架构；交叉编译时必须确保工具链目标与 Debian architecture 一致。
+Dashboard 是纯 Python 包，架构固定为 `all`。构建时只复制源码，不绑定构建机的 Python 版本；运行时使用系统 `python3` 及发行版提供的 cryptography、Flask、cbor2 和 Waitress。安装包中的 Python 最低版本约束（当前为 `>= 3.10`）不是固定版本要求，部署端无需与构建机使用相同的 Python 版本。其他包的架构由 CPack/DPKG 根据当前构建目标自动填写，例如 `amd64`、`arm64` 或 `armhf`。包文件名始终包含架构；交叉编译时必须确保工具链目标与 Debian architecture 一致。
 
 ## 2. 构建环境
 
@@ -106,9 +106,9 @@ vendor 静态构建固定包含 `no-zlib no-zstd no-brotli`，不查找或链接
 cmake -S . -B build -DOPENSSL_USE_STATIC_LIBS=OFF
 ```
 
-动态模式配置时会重新查找系统 OpenSSL 头文件和库，避免沿用旧缓存的静态库路径；切换方式无需手动清理缓存。Deb 不硬依赖系统 `openssl` 命令行工具。证书部署默认只处理文件；显式指定 `--verify-certs` 或 `--verify-host` 时才使用系统 `openssl` 校验证书，与程序链接的 libssl/libcrypto 分开，不设置相同的版本要求。
+动态模式配置时会重新查找系统 OpenSSL 头文件和库，避免沿用旧缓存的静态库路径；切换方式无需手动清理缓存。系统 OpenSSL 命令行工具的用途见[启动前检查](#启动前检查与退出状态)及[组合部署](#一次部署配置证书和清单)。
 
-Linux 上 GCC 的 `libstdc++` 和 `libgcc` 也被静态链接，glibc 等其他系统库仍按动态依赖处理。Node、Agent 和 Dashboard 的 Deb 依赖 `unzip` 读取证书 ZIP。Agent/Node/Proxy 的 Deb 保留服务部署所需的 `systemd` 依赖，共享库依赖由 `dpkg-shlibdeps` 按实际 ELF 自动计算，不额外硬依赖 `openssl`。默认静态模式无需部署 OpenSSL 3.2+ 共享库；glibc 的最低版本由构建产物决定，需在预期支持的最老系统上构建。Deb 的默认部署方式通过 systemd 管理服务。二进制也可手动运行，但这不改变 Deb 的服务部署依赖。Dashboard 是 Python 应用，保留 `systemd`、`adduser`、Python 和 Python 模块依赖。
+Linux 上 GCC 的 `libstdc++` 和 `libgcc` 也被静态链接，glibc 等其他系统库仍按动态依赖处理。Node、Agent 和 Dashboard 的 Deb 依赖 `unzip` 读取证书 ZIP，组合部署使用 Python 3 准备暂存目录。Agent/Node/Proxy 的 Deb 保留服务部署所需的 `systemd` 依赖，共享库依赖由 `dpkg-shlibdeps` 按实际 ELF 自动计算，不额外硬依赖 `openssl`。默认静态模式无需部署 OpenSSL 3.2+ 共享库；glibc 的最低版本由构建产物决定，需在预期支持的最老系统上构建。Deb 的默认部署方式通过 systemd 管理服务。二进制也可手动运行，但这不改变 Deb 的服务部署依赖。Dashboard 是 Python 应用，保留 `systemd`、`adduser`、Python 和 Python 模块依赖。
 
 ## Windows 便携包
 
@@ -132,8 +132,8 @@ Linux 上 GCC 的 `libstdc++` 和 `libgcc` 也被静态链接，glibc 等其他�
 
 | 文件示例 | 单层组件目录内的文件（动态模式另含两个 OpenSSL DLL） |
 |---|---|
-| `relayweave-node_1.1.0_windows_amd64.zip` | `relayweave-node.exe`、`node.json`、`revoked.json`、空 `certs/` |
-| `relayweave-agent_1.1.0_windows_amd64.zip` | `relayweave-agent.exe`、`agent.json`、`agent-revoked.json`、`start-agent.ps1`、空 `certs/` |
+| `relayweave-node_1.1.0_windows_amd64.zip` | `relayweave-node.exe`、`node.json`、`node.slave.example.json`、`revoked.example.json`、空 `certs/` |
+| `relayweave-agent_1.1.0_windows_amd64.zip` | `relayweave-agent.exe`、`agent.json`、三份角色示例、`revoked.example.json`、`start-agent.ps1`、空 `certs/` |
 | `relayweave-proxy_1.1.0_windows_amd64.zip` | `relayweave-proxy.exe`、`proxy.json` |
 
 Dashboard 保留 Python 源码和 Linux Deb 部署方式。Windows 软件 ZIP 不含证书、私钥或服务注册脚本。下面以 Agent 首次安装为例，先将软件包和签发端的 `deploy/agent-exit-a.zip` 传到本机，仅允许受信任的账户访问含私钥的压缩包和解压目录。
@@ -145,7 +145,11 @@ notepad .\relayweave-agent\agent.json
 .\relayweave-agent\relayweave-agent.exe .\relayweave-agent\agent.json
 ```
 
-启动前将随包的 `agent-revoked.json` 更新为集群当前版本，设置真实的 `server.host`，检查 `services` 和 `forwards`，移除不需要的示例服务。通常直接运行 EXE 即可。可选的 `start-agent.ps1` 会在运行期间修改当前用户的系统代理，要求已配置对应的本地代理转发。
+Windows 包只提供 `revoked.example.json` 模板。启动前为发布端安装集群当前的 `agent-revoked.json`，为 Node 安装独立的 `revoked.json`。仅全新集群可手动复制空模板。纯 Consumer 可省略该字段。设置真实的 `server.host`，检查 `services` 和 `forwards`，移除不需要的示例服务。通常直接运行 EXE 即可。可选的 `start-agent.ps1` 会在运行期间修改当前用户的系统代理，要求已配置对应的本地代理转发。
+
+后台运行或配置 Windows 计划任务时，直接以 `relayweave-agent.exe` 为程序，参数填写带双引号的 agent.json 绝对路径，起始目录设为程序目录。先以任务账户运行 `relayweave-agent.exe --check-config "C:\RelayWeave\agent.json"`，核实私钥可读和清单目录可写。后台实例不修改交互用户的代理。
+
+交互运行可用 `.\start-agent.ps1 -NoSystemProxy`，或在配置本地 HTTP 代理转发后用 `.\start-agent.ps1 -ProxyEndpoint 127.0.0.1:8080`（默认此端点，也支持 `[::1]:端口`）。脚本要求回环地址与 TCP/TLS forward 匹配，等待该 Agent 进程监听后才改 WinINet。端口就绪无法证明目标支持 HTTP/CONNECT。退出时自动恢复。崩溃后先确认该 Agent 已停止，再由同一用户运行 `.\start-agent.ps1 -RestoreProxy`。原设置通过当前用户 DPAPI 加密保存在 `%LOCALAPPDATA%\RelayWeave\proxy-recovery.dpapi`。若当前值已被改动，脚本保留恢复文件并拒绝覆盖，请先人工核对代理设置。
 
 Node 使用自己的 `node-<ID>.zip`，解压到 `relayweave-node\certs`，设置 `node.json` 中的节点 ID、角色、引导地址和宣告地址。Proxy 无需证书。两者均在组件目录内执行 `.\relayweave-<角色>.exe .\<角色>.json`。示例配置中证书路径以 JSON 所在目录为基准，原有绝对路径仍有效。
 
@@ -249,7 +253,7 @@ sudo apt install ./build-package/packages/relayweave-proxy_1.1.0-1_arm64.deb
 
 随后编辑当前角色的 `/etc/relayweave/node.json`、`/etc/relayweave/agent.json` 或 `/etc/relayweave/dashboard.json`，将签发端生成的本机证书压缩包传到目标机器。安装 Deb 并编辑配置后，部署证书和对应的吊销清单，再手动启用并启动服务。仅需本次运行时可以用 `systemctl start` 代替 `enable --now`。
 
-示例 JSON 中的证书路径相对于配置文件所在目录。Node 和 Agent 使用 `certs/`，Dashboard 使用 `dashboard-certs/`。使用签发机 `deploy/` 下各自的设备 ZIP。按照[证书部署说明](证书制作与部署.md)将当前清单分别安装到 `/etc/relayweave/revoked.json`（Node）和 `/etc/relayweave/agent-revoked.json`（Agent）。同机升级时请分开文件并调整 Agent 的 `certificate.revoked_file`。全新集群可从 `/usr/share/relayweave-node/revoked.example.json` 或 `/usr/share/relayweave-agent/revoked.example.json` 初始化。升级保留线上清单，禁止用空模板覆盖。
+按[证书部署说明](证书制作与部署.md#3-部署和配置)准备各自的证书包和独立吊销清单。升级时保留线上清单。
 
 所有 Deb 随附的部署工具均通过命令参数指定操作，不读取交互输入或请求确认。缺少操作参数时显示用法并退出；`--help` 查看参数，`--dry-run` 与具体操作一起使用。首次安装和更新证书使用同一命令：
 
@@ -270,11 +274,24 @@ sudo systemctl enable --now relayweave-dashboard
 sudo systemctl enable --now relayweave-proxy
 ```
 
-更新后需要加载新证书时手工执行 `systemctl restart relayweave-node`、`relayweave-agent` 或 `relayweave-dashboard`。证书流程不调用 systemd，不覆盖配置；`--remove-certs` 备份并卸载当前角色证书，也不改变服务状态。Node 和 Agent 各安装四个证书文件，Dashboard 安装三个；具体内容和生成方法见 [证书制作与部署](证书制作与部署.md)。Node/Agent 同机且共用证书目录时，卸载一方保留另一方使用的两套 CA 证书。Dashboard 默认使用独立的 `/etc/relayweave/dashboard-certs/`，自动设置专用用户的读取权限。`--cert-dir DEST` 可指定目标目录，配置中的路径须与之对应。
+更新后需要加载新证书时手工执行 `systemctl restart relayweave-node`、`relayweave-agent` 或 `relayweave-dashboard`。单独安装证书不调用 systemd，不覆盖配置；`--remove-certs` 备份并卸载当前角色证书，也不改变服务状态。Node 和 Agent 各安装四个证书文件，Dashboard 安装三个；具体内容和生成方法见 [证书制作与部署](证书制作与部署.md)。Node/Agent 同机且共用证书目录时，卸载一方保留另一方使用的两套 CA 证书。Dashboard 默认使用独立的 `/etc/relayweave/dashboard-certs/`，自动设置专用用户的读取权限。`--cert-dir DEST` 可指定目标目录，配置中的路径须与之对应。
 
 覆盖或卸载前备份到 `/var/backups/relayweave/<role>-<UTC时间>-<随机后缀>/`；写入失败时尝试恢复。`--dry-run` 检查文件清单、非空和目标路径，不修改目标或服务，无需 root。证书默认只安装、备份和替换，不调用系统 `openssl`。需要额外检查有效期、用途、私钥匹配以及 Node 签发链和已有身份时，显式添加 `--verify-certs`，并自行提供 `openssl` 命令；程序运行时的 TLS 校验不受此选项影响。
 
-原有完整部署接口继续保留：
+### 一次部署配置、证书和清单
+
+```bash
+sudo relayweave-provision-node --install-certs ./node-master-1.zip --config ./node.json \
+  --verify-host 127.0.0.1 --init-revoked --dry-run
+sudo relayweave-provision-agent --install-certs ./agent-exit-a.zip --config ./agent.json \
+  --revoked-file ./trusted.json --verify-certs --start
+```
+
+第一条演示**全新集群**的空清单，确认场景和路径后移除 `--dry-run`。第二条导入同一集群的可信快照。两种参数互斥，需在配置中显式指定独立的 `certificate.revoked_file`，内容为 JSON，文件名不限。可使用绝对路径或相对配置目录的路径。请提前建好自定义目录。目标存在即拒绝。更新已有实例时省略两者，沿用现有清单。单独使用清单参数时会预检已安装的配置和证书，只创建新清单。ZIP 搭配启停参数且省略 `--config` 时，按现有配置预检，不替换配置。切勿在丢失策略的线上集群重新初始化。纯 Consumer 无需清单参数。
+
+ZIP 与配置组合部署会核对目标路径，将快照送到对应程序的 `--check-config`，预检失败不写现网。组合预检负责证书用途、密钥匹配及本地可用的签发链。`--verify-certs` 补充证书摘要和已有 Node 身份比对，`--verify-host` 另核验指定端点。安装原始 JSON，路径以最终配置目录为准。`--cert-dir` 搭配 ZIP 时指定目标目录。Node 和 Agent 共用证书目录时要求两套 CA 文件与另一方一致。宣告地址只作 SAN 候选提示，显式指定需要核验的地址。文件提交失败会尝试回滚，检查备份目录并核对权限。systemd 操作在提交后进行，失败保留新文件，先看 status 和 journal，再决定修复重启或停机从打印的备份目录恢复。若首次安装没有备份，请核对新增文件，不要重置清单。
+
+各角色的附加示例在 `/usr/share/relayweave-<role>/`。原有完整部署接口继续保留。
 
 ```console
 sudo relayweave-provision-node \
@@ -370,7 +387,8 @@ Node 升级时先停止服务、安装新包、迁移配置，再使用部署工
 | 删除节点定位命令与 `service.located.port` | 使用这些旧字段的 Agent 与 Node | 旧 Agent 若强制读取 port，不能继续配套使用；没有旧命令兼容分支。 |
 | Flow 事务精简 | Master 与全部 Slave | Prepare 传完整授权，后续阶段复用事务身份。UDP 的 Prepared 和 Opened 另带分片预算。须同步升级，不能以 Agent 仍可连接作为集群兼容证明。 |
 | 端到端 TLS 与控制绑定 | 全部 Node 与 Agent | 删除 Node 的 `tls` 段，统一使用 `tcp` 端口、容量和限速；流式接入改为读取 32 字节编号后经控制 mTLS 提交 attach。旧数据 TLS、数据 socket 票据和 `tls_framing` 协商均已移除，无明文回退。 |
-| 质量格式与集群端口 | Node、Agent、Dashboard 及对应配置 | 按本节迁移 quality、routing 和 cluster 端口字段；conffile 保留不自动转换内容。 |
+| 在线设备证书角色 | 全部 Node 和 Dashboard | 状态报告新增必填的 `agents[].role`，见[控制身份](RelayWeave设计.md#612-控制身份)。 |
+| 质量格式与集群端口 | Node、Agent、Dashboard 及对应配置 | 按本节迁移 quality、routing 和 cluster 端口字段。保留的 conffile 不自动转换。 |
 
 TLS / DTLS 两端使用各自的设备私钥。Producer 需要 `serverAuth`，Consumer 在 `forwards` 校验 `peer_id`。换证和吊销详见[证书制作与部署](证书制作与部署.md)。
 
@@ -537,6 +555,19 @@ systemctl show relayweave-node.service -p AmbientCapabilities -p CapabilityBound
 
 ## Dashboard 独立服务
 
-Dashboard 通过 `relayweave-dashboard` 包独立安装，由专用用户运行。配置位于 `/etc/relayweave/dashboard.json`，证书位于 `/etc/relayweave/dashboard-certs/`，历史数据库位于 `/var/lib/relayweave-dashboard/history.sqlite3`。首次安装不启用开机启动，也不启动服务；准备证书并编辑配置后执行 `sudo systemctl enable --now relayweave-dashboard`。包升级或重复安装不启动或重启看板服务，保留开机启动设置；手动重启或下次开机启动时加载新程序。卸载不主动清理历史库。
+看板由专用用户运行。证书权限、回环入口、发布与消费配置见 [Dashboard 部署说明](../dashboard/README.md#独立服务部署)。升级前阅读[运维与历史迁移](../dashboard/README.md#4-运维与历史迁移)。
 
-服务默认监听服务器的 `127.0.0.1:5000`。由同机 Agent 的 `services` 发布 `dashboard`，客户端 Agent 用 `forwards` 监听 `127.0.0.1:15000`，浏览器即可访问 `http://127.0.0.1:15000/`。Node 无需新增功能或配置字段，客户端无需安装 Python。详细的证书权限、发布/消费配置和历史迁移步骤见 [Dashboard 部署说明](../dashboard/README.md#独立服务部署)。
+## 启动前检查与退出状态
+
+在实际服务身份下运行以下命令。Dashboard 的 Deb 会安装 Python cryptography 与 OpenSSL CLI，源码运行需安装 dashboard/requirements.txt，若在叶证书目录另放了 client-ca.pem，还需 OpenSSL 3 CLI。
+
+```sh
+relayweave-node --check-config /etc/relayweave/node.json
+relayweave-agent --check-config /etc/relayweave/agent.json
+relayweave-proxy --check-config /etc/relayweave/proxy.json
+sudo -u relayweave-dashboard relayweave-dashboard --check-config /etc/relayweave/dashboard.json
+```
+
+预检使用启动时的解析器，检查本机文件、证书和静态监听冲突，不绑定端口、不解析远端 DNS、不发包、不创建吊销缓存或历史库。Linux 上的目录权限提示只反映当前用户，未试写。Windows 下请单独核对服务账户的目录 ACL。纯 Consumer 的隐式缓存只有在首次同步时才写入。Dashboard 三文件包只检查 Server CA、设备证书身份、用途、有效期和私钥匹配，客户端签发链由 Node 验证。未准备证书时可用 `relayweave-node --check-cluster-config FILE` 单独检查集群字段。
+
+`--version` 显示软件版本。命令行参数错误返回 2，确定的配置、证书或吊销清单错误返回 78，四个 unit 都会阻止这种情况下的自动重启。修正后先预检，再手动启动服务。端口实际被占用等运行异常返回 1。对端离线还可能触发进程内部重连，需结合日志判断。

@@ -220,7 +220,7 @@
         <button id="access-info" class="quiet-btn" aria-expanded="false" aria-controls="access-note" hidden>
           <svg class="icon" aria-hidden="true"><use href="#icon-lock"/></svg><span id="access-label">Read-only</span>
         </button>
-        <label class="search"><svg class="icon" aria-hidden="true"><use href="#icon-search"/></svg><input id="agent-search" type="search" placeholder="Search ID, node or IP" aria-label="Search device, node or IP"></label>
+        <label class="search"><svg class="icon" aria-hidden="true"><use href="#icon-search"/></svg><input id="agent-search" type="search" placeholder="Search ID, role, node or IP" aria-label="Search device, node or IP"></label>
         <select class="svc-select" id="agent-node" aria-label="Filter agents by node"><option value="">All nodes</option></select>
       </div>
       <p id="access-note" class="hint" hidden>To manage access, connect the Dashboard locally to the Master and match its certificate ID to control.dashboard_admin_id.</p>
@@ -230,7 +230,7 @@
         <button data-filter="expired" aria-pressed="false">Expired <span id="agent-expired">0</span></button>
       </div>
       <div class="table-wrap"><table class="svc agent-table">
-        <thead><tr><th>Device ID</th><th>Node</th><th>Peer</th><th>Connected</th>
+        <thead><tr><th>Device ID</th><th>Certificate role</th><th>Node</th><th>Peer</th><th>Connected</th>
           <th>Certificate expires</th><th>Remaining</th><th><span class="sr-only">Details</span></th></tr></thead>
         <tbody id="agent-body"></tbody>
       </table></div>
@@ -276,7 +276,7 @@
           <option value="disable">Disable device</option>
           <option value="revoke">Revoke certificate</option>
         </select>
-        <input id="policy-value" maxlength="64" required aria-label="Device ID or SHA-256 fingerprint" autofocus>
+        <input id="policy-value" required aria-label="Device ID or SHA-256 fingerprint" autofocus>
         <input id="policy-device" maxlength="64" hidden placeholder="Device ID" aria-label="Certificate device ID" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,63}">
         <span class="hint" id="policy-help"></span>
         <div class="dialog-actions">

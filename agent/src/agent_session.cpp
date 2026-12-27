@@ -141,7 +141,11 @@ void AgentSession::handle(CtrlCommand command, const njson &p)
             return;
         }
 
-        if (command == CtrlCommand::RelayError)
+        if (!producer() && tunnel_ready() && !ready() && is_encrypted(service.protocol))
+        {
+            fail(std::string(peer ? "waiting for service confirmation: " : "business handshake: ") + cause);
+        }
+        else if (command == CtrlCommand::RelayError)
         {
             fail(std::move(cause));
         }
@@ -261,13 +265,18 @@ asio::awaitable<void> AgentSession::run(std::vector<std::string> configured_path
         {
             cause = "relay establishment deadline exceeded: " + cause;
         }
+        if (!producer() && (stage == "end-to-end TLS" || stage == "end-to-end DTLS"))
+        {
+            stage += peer ? " waiting for service confirmation" : " handshake or peer verification";
+        }
         fail(stage + ": " + cause);
     }
 
     const auto uuid = endpoint ? endpoint->uuid : 0;
     if (!reason.empty() && !node_closed && (submitted || producer()))
     {
-        njson values{{uuid ? "uuid" : "request_id", uuid ? uuid : request}, {"reason", reason}};
+        const auto *public_reason = is_encrypted(service.protocol) && !ready() ? "business setup failed" : reason.c_str();
+        njson values{{uuid ? "uuid" : "request_id", uuid ? uuid : request}, {"reason", public_reason}};
         owner.send_control(selection.server, CtrlMessage(producer() && !tunnel_ready() ? CtrlCommand::RelayReject
                                                                                        : CtrlCommand::RelayCancel,
                                                          std::move(values)));
@@ -432,14 +441,28 @@ void AgentSession::authorize(PeerIdentity identity)
 {
     throw_if_cancelled();
     if (owner.revocations_.denied(identity))
+    {
         throw std::runtime_error("peer revoked or expired device=" + identity.id);
+    }
     if (producer())
     {
         if (!target->allows(identity))
-            throw std::runtime_error("service denied for device " + identity.id);
+        {
+            const auto &allowed = target->allowed_peer_ids;
+            const auto mode = !identity.can_consume(service.protocol) ? "role-denied" :
+                              !allowed ? "agent-only" : allowed->empty() ? "deny-all" : "allowlist";
+            throw std::runtime_error("service denied device=" + identity.id + " role=" +
+                                     peer_role_name(identity.role) + " mode=" + mode);
+        }
     }
-    else if (!identity.can_produce() || identity.id != expected_peer)
-        throw std::runtime_error("unauthorized peer " + identity.id);
+    else if (!identity.can_produce())
+    {
+        throw std::runtime_error("peer cannot produce device=" + identity.id + " role=" + peer_role_name(identity.role));
+    }
+    else if (identity.id != expected_peer)
+    {
+        throw std::runtime_error("peer_id mismatch expected=" + std::string(expected_peer) + " actual=" + identity.id);
+    }
 
     peer = std::move(identity);
     expiry.expires_at(peer->expires_at);

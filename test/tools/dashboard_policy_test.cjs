@@ -10,7 +10,7 @@ function dashboard(admin) {
   const elements = {};
   const actions = ["disable", "revoke"].map(action => ({dataset: {action}, hidden: true}));
   const $ = id => elements[id] ??= {
-    dataset: {}, value: "", hidden: true, scrollIntoView() {}, setAttribute() {},
+    dataset: {}, value: "", hidden: true, setCustomValidity(message) { this.validation = message; }, scrollIntoView() {}, setAttribute() {},
     replaceChildren() { this.innerHTML = ""; }, contains: () => false, querySelectorAll: () => id === "agent-dialog" ? actions : [],
     close(value) {
       if (!this.open) return;
@@ -30,7 +30,7 @@ function dashboard(admin) {
 
     document: {querySelectorAll: () => [$("policy-refresh"), $("policy-value")]},
     currentData: {dashboard_admin: admin, entry_connected: true, nodes: [
-      {node_id: "master", revocation_version: "1", connected: true, agents: [{id: "test", peer: "localhost", remaining_days: 30, fingerprint: "a".repeat(64), expires_at: 2000000000}]}
+      {node_id: "master", revocation_version: "1", connected: true, agents: [{id: "test", role: "consumer", peer: "localhost", remaining_days: 30, fingerprint: "a".repeat(64), expires_at: 2000000000}]}
     ]},
     escapeText: String, escapeAttribute: String, nodeName: n => n.node_id, statePill: (tone, label) => label, fmtUptime: String,
   };
@@ -220,11 +220,20 @@ test("manual revocation prefills an online ID and submits the offline ID with th
   value.value = "A".repeat(64);
   value.oninput();
   assert.equal(device.value, "test");
-  value.value = "B".repeat(64);
+  assert.match(ui.$("agent-body").innerHTML, /Certificate role">consumer/);
+  for (const bad of ["a".repeat(63), "SHA1=" + "a".repeat(64), "aa:".repeat(32), "a:".repeat(63) + "a"]) {
+    value.value = bad;
+    value.oninput();
+    assert.ok(value.validation);
+    ui.$("policy-form").onsubmit({preventDefault() {}});
+    assert.ok(!ui.$("policy-confirm").open);
+  }
+  value.value = "sha256 Fingerprint=" + Array(32).fill("BB").join(":");
   value.oninput();
   assert.equal(device.value, "");
   device.value = "offline-phone";
   const pending = ui.$("policy-form").onsubmit({preventDefault() {}});
+  assert.equal(ui.$("confirm-value").textContent, "b".repeat(64));
   assert.equal(ui.$("confirm-device").textContent, "offline-phone");
   ui.$("policy-confirm").close("apply");
   await pending;

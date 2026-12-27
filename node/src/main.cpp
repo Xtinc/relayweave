@@ -1,3 +1,4 @@
+#include "config_check.h"
 #include "relay_node.h"
 #include "relayweave_version.h"
 #include <csignal>
@@ -5,61 +6,51 @@
 #include <iostream>
 #include <thread>
 
-void print_usage(std::string_view program)
-{
-    std::cerr << "Usage: " << program << " <node-config.json>\n"
-              << "       " << program << " --check-cluster-config <node-config.json>\n";
-}
-
 int main(int argc, char *argv[])
 {
-    if (argc == 2 && std::string_view(argv[1]) == "--help")
+    const auto command = parse_config_command(argc, argv, "Node", RELAYWEAVE_VERSION);
+    if (!command.path)
     {
-        print_usage(argc > 0 ? argv[0] : "relayweave-node");
-        return 0;
-    }
-    if (argc == 2 && std::string_view(argv[1]) == "--version")
-    {
-        std::cout << "RelayWeave Node " << RELAYWEAVE_VERSION << '\n';
-        return 0;
+        return command.status;
     }
 
-    if (argc == 3 && std::string_view(argv[1]) == "--check-cluster-config")
-    {
-        try
-        {
-            static_cast<void>(parse_cluster_config(config::load_json(argv[2])));
-            return 0;
-        }
-        catch (const std::exception &e)
-        {
-            std::cerr << "[FAIL] " << e.what() << '\n';
-            return 1;
-        }
-    }
-    if (argc != 2)
-    {
-        print_usage(argc > 0 ? argv[0] : "relayweave-node");
-        return 1;
-    }
-
+    int failure_status = 78;
     try
     {
-        const std::filesystem::path config_path = argv[1];
-        auto config = load_node_config(config_path);
+        if (command.cluster_only)
+        {
+            parse_cluster_config(config::load_json(command.path));
+            return 0;
+        }
+        auto config = load_node_config(command.path);
 
-        asio::io_context control_io(1);
-        asio::io_context transfer_tcp_io(1);
-        asio::io_context transfer_udp_io(1);
-        asio::io_context cluster_data_io(1);
-        asio::io_context signal_io(1);
         asio::ssl::context ssl_context(asio::ssl::context::tls_server);
         configure_control_tls(ssl_context, config.certificate_chain, config.private_key, config.ca_file);
         SSL_CTX_set_session_cache_mode(ssl_context.native_handle(), SSL_SESS_CACHE_OFF);
         SSL_CTX_set_options(ssl_context.native_handle(), SSL_OP_NO_TICKET | SSL_OP_NO_RENEGOTIATION);
         SSL_CTX_set_num_tickets(ssl_context.native_handle(), 0);
 
+        const auto credentials = check_credentials(ssl_context, config.server_ca_file, config.revoked_file,
+                                                   false, nullptr, command.checking);
+        if (command.checking)
+        {
+            std::cout << "Node role=" << (config.cluster.role == ClusterConfig::Role::Master ? "master" : "slave")
+                      << " node_id=" << config.cluster.node_id << " control=" << config.control.address << ":" << config.control.port
+                      << " tcp=" << config.tcp.address << ":" << config.tcp.port
+                      << " udp=" << config.datagram.address << ":" << config.datagram.port
+                      << " cluster=" << config.cluster.address << ":" << config.cluster.control_port
+                      << " link_tcp=" << config.cluster.tcp_port << " link_udp=" << config.cluster.udp_port << '\n'
+                      << credentials << '\n';
+            return 0;
+        }
+        PROXY_INFO_PRINT("RelayWeave Node version=%s node=%s", RELAYWEAVE_VERSION, config.cluster.node_id.c_str());
+        asio::io_context control_io(1);
+        asio::io_context transfer_tcp_io(1);
+        asio::io_context transfer_udp_io(1);
+        asio::io_context cluster_data_io(1);
+        asio::io_context signal_io(1);
         RelayNode node(control_io, transfer_tcp_io, transfer_udp_io, cluster_data_io, ssl_context, std::move(config));
+        failure_status = 1;
         asio::signal_set signals(signal_io, SIGINT, SIGTERM);
         auto signal = signals.async_wait(asio::use_future);
         std::exception_ptr failure;
@@ -140,6 +131,6 @@ int main(int argc, char *argv[])
     catch (const std::exception &exception)
     {
         std::cerr << "[FAIL] " << exception.what() << '\n';
-        return 1;
+        return failure_status;
     }
 }

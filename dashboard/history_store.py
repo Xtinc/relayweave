@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import sqlite3
 import threading
 import time
@@ -10,12 +11,67 @@ from pathlib import Path
 from time import time as _wall_time
 
 
+SCHEMA_VERSION = 1
 MAX_HISTORY_SECONDS = 7 * 24 * 60 * 60
 # Table, series key, catalog. The primary key serves both reads and cleanup.
 HISTORY_TABLES = (
     ("node_queue_history", "node_id", "history_nodes"),
     ("node_traffic_history", "service_id", "history_services"),
 )
+
+
+class IncompatibleHistory(ValueError):
+    def __init__(self, path, version):
+        super().__init__(
+            f"Incompatible history database {path} (user_version={version}, supported={SCHEMA_VERSION}). "
+            "Stop the Dashboard and back up the database with its -wal and -shm files. "
+            "Use the matching software or select a new --database path to rebuild history."
+        )
+
+
+TABLES = (
+    """CREATE TABLE history_nodes (
+        node_id INTEGER PRIMARY KEY,
+        node_key TEXT NOT NULL UNIQUE
+    )""",
+    """CREATE TABLE history_services (
+        service_id INTEGER PRIMARY KEY,
+        node_id INTEGER NOT NULL REFERENCES history_nodes(node_id),
+        service TEXT NOT NULL,
+        UNIQUE (node_id, service)
+    )""",
+    """CREATE TABLE node_queue_history (
+        node_id INTEGER NOT NULL REFERENCES history_nodes(node_id),
+        timestamp REAL NOT NULL,
+        control_queue_delay_us INTEGER NOT NULL,
+        transfer_tcp_queue_delay_us INTEGER NOT NULL,
+        transfer_udp_queue_delay_us INTEGER NOT NULL,
+        PRIMARY KEY (node_id, timestamp)
+    ) WITHOUT ROWID""",
+    """CREATE TABLE node_traffic_history (
+        service_id INTEGER NOT NULL REFERENCES history_services(service_id),
+        timestamp REAL NOT NULL,
+        rx_bytes_per_second INTEGER NOT NULL,
+        tx_bytes_per_second INTEGER NOT NULL,
+        PRIMARY KEY (service_id, timestamp)
+    ) WITHOUT ROWID""",
+    """CREATE TABLE ip_location_cache (
+        ip TEXT PRIMARY KEY,
+        country_code TEXT NOT NULL,
+        location_code TEXT NOT NULL,
+        city TEXT NOT NULL,
+        region TEXT NOT NULL
+    ) WITHOUT ROWID""",
+    """CREATE TABLE unlocode_country_cache (
+        country_code TEXT PRIMARY KEY,
+        csv_data TEXT NOT NULL
+    ) WITHOUT ROWID""",
+)
+
+
+def _schema(statements):
+    """Compare table declarations independent of creation order, case and spacing."""
+    return sorted(re.findall(r"\w+|[^\w\s]", sql.lower()) for sql in statements)
 
 
 class HistoryStore:
@@ -39,10 +95,10 @@ class HistoryStore:
         self._last_retention_check = 0.0
         self._connection = sqlite3.connect(database, check_same_thread=False)
         try:
-            self._connection.execute("PRAGMA journal_mode=WAL")
-            self._connection.execute("PRAGMA synchronous=NORMAL")
             self._connection.execute("PRAGMA foreign_keys=ON")
             self._initialize_schema()
+            self._connection.execute("PRAGMA journal_mode=WAL")
+            self._connection.execute("PRAGMA synchronous=NORMAL")
         except Exception:
             self._connection.close()
             raise
@@ -51,68 +107,19 @@ class HistoryStore:
     def _initialize_schema(self) -> None:
         with self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
-            self._connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS history_nodes (
-                    node_id INTEGER PRIMARY KEY,
-                    node_key TEXT NOT NULL UNIQUE
-                )
-                """
-            )
-            self._connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS history_services (
-                    service_id INTEGER PRIMARY KEY,
-                    node_id INTEGER NOT NULL REFERENCES history_nodes(node_id),
-                    service TEXT NOT NULL,
-                    UNIQUE (node_id, service)
-                )
-                """
-            )
-            # One B-tree per sample table, no rowid copy or secondary indexes.
-            # Series catalogs let cleanup seek each primary-key timestamp range.
-            self._connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS node_queue_history (
-                    node_id INTEGER NOT NULL REFERENCES history_nodes(node_id),
-                    timestamp REAL NOT NULL,
-                    control_queue_delay_us INTEGER NOT NULL,
-                    transfer_tcp_queue_delay_us INTEGER NOT NULL,
-                    transfer_udp_queue_delay_us INTEGER NOT NULL,
-                    PRIMARY KEY (node_id, timestamp)
-                ) WITHOUT ROWID
-                """
-            )
-            self._connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS node_traffic_history (
-                    service_id INTEGER NOT NULL REFERENCES history_services(service_id),
-                    timestamp REAL NOT NULL,
-                    rx_bytes_per_second INTEGER NOT NULL,
-                    tx_bytes_per_second INTEGER NOT NULL,
-                    PRIMARY KEY (service_id, timestamp)
-                ) WITHOUT ROWID
-                """
-            )
-            self._connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS ip_location_cache (
-                    ip TEXT PRIMARY KEY,
-                    country_code TEXT NOT NULL,
-                    location_code TEXT NOT NULL,
-                    city TEXT NOT NULL,
-                    region TEXT NOT NULL
-                ) WITHOUT ROWID
-                """
-            )
-            self._connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS unlocode_country_cache (
-                    country_code TEXT PRIMARY KEY,
-                    csv_data TEXT NOT NULL
-                ) WITHOUT ROWID
-                """
-            )
+            version, = self._connection.execute("PRAGMA user_version").fetchone()
+            if version not in (0, SCHEMA_VERSION):
+                raise IncompatibleHistory(self._path, version)
+            existing = self._connection.execute(
+                "SELECT sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' AND type != 'index'"
+            ).fetchall()
+            if not existing and version == 0:
+                for statement in TABLES:
+                    self._connection.execute(statement)
+            elif _schema(sql for sql, in existing) != _schema(TABLES):
+                raise IncompatibleHistory(self._path, version)
+            if version == 0:
+                self._connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             self._expire_history(_wall_time())
 
     def _node_id(self, node_key: str, *, create: bool = False) -> int | None:

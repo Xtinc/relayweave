@@ -54,18 +54,7 @@ bool alphanumeric(char c)
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
 }
 
-PeerRole parse_role(std::string_view role)
-{
-    if (role == "consumer")
-        return PeerRole::Consumer;
-    if (role == "producer")
-        return PeerRole::Producer;
-    if (role == "agent")
-        return PeerRole::Agent;
-    if (role == "dashboard")
-        return PeerRole::Dashboard;
-    throw std::invalid_argument("Unknown certificate role");
-}
+constexpr const char *role_names[] = {"consumer", "producer", "agent", "dashboard"};
 
 std::string fingerprint(X509 *certificate)
 {
@@ -88,6 +77,21 @@ std::chrono::system_clock::time_point expires_at(X509 *certificate)
         throw std::invalid_argument("Certificate expiration out of range");
     return expiry;
 }
+}
+
+const char *peer_role_name(PeerRole role)
+{
+    return role_names[static_cast<std::size_t>(role)];
+}
+
+PeerRole parse_peer_role(std::string_view name)
+{
+    const auto role = std::ranges::find(role_names, name);
+    if (role == std::end(role_names))
+    {
+        throw std::invalid_argument("Unknown certificate role");
+    }
+    return static_cast<PeerRole>(role - role_names);
 }
 
 bool valid_device_id(std::string_view id)
@@ -125,14 +129,14 @@ PeerIdentity certificate_identity(X509 *cert)
     const auto colon = uri.find(':');
     if (colon == uri.npos || !valid_device_id(uri.substr(colon + 1)))
         throw std::invalid_argument("Invalid device ID");
-    return {parse_role(uri.substr(0, colon)), std::string(uri.substr(colon + 1)), fingerprint(cert), expires_at(cert)};
+    return {parse_peer_role(uri.substr(0, colon)), std::string(uri.substr(colon + 1)), fingerprint(cert), expires_at(cert)};
 }
 
-Revocations::Revocations(const std::filesystem::path &path)
+Revocations::Revocations(const std::filesystem::path &path, bool cache)
 {
     if (path.empty())
         return;
-    if (!std::filesystem::exists(path))
+    if (cache && !std::filesystem::exists(path))
     {
         version_ = 0; // A new Consumer cache must accept the first snapshot, including version 1.
         return;

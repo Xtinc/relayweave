@@ -9,6 +9,20 @@
 
 enum class PeerRole { Consumer, Producer, Agent, Dashboard };
 
+/**
+ * @brief Format a signed device role for logs and status reports.
+ * @param role Authenticated certificate role.
+ * @return Lowercase wire name with static storage.
+ */
+const char *peer_role_name(PeerRole role);
+
+/**
+ * @brief Parse a device role from a SAN or status report.
+ * @param name Lowercase wire name.
+ * @return The role, throwing for unknown names.
+ */
+PeerRole parse_peer_role(std::string_view name);
+
 /** @brief Own the signed attributes of one device independently of the SSL session. */
 struct PeerIdentity
 {
@@ -61,8 +75,9 @@ class Revocations
     /**
      * @brief Load an initial policy before accepting connections.
      * @param path Required policy file in deployed configurations, empty for an in-memory setup.
+     * @param cache Allow an absent implicit cache until the first snapshot.
      */
-    explicit Revocations(const std::filesystem::path &path);
+    explicit Revocations(const std::filesystem::path &path, bool cache = false);
     /** Compact enforcement policy for Node and Agent connections. */
     njson snapshot() const;
     /** Master file and Dashboard response, including optional certificate labels. */

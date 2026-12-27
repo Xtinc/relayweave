@@ -1,4 +1,5 @@
 #include "relay_agent.h"
+#include "config_check.h"
 #include <algorithm>
 #include <future>
 #include <unordered_set>
@@ -100,6 +101,7 @@ AgentConfig load_agent_config(const std::filesystem::path &path)
     else
     {
         result.revoked_file = std::filesystem::absolute(path);
+        result.implicit_cache = true;
         result.revoked_file += ".revoked.json";
     }
 
@@ -110,7 +112,8 @@ AgentConfig load_agent_config(const std::filesystem::path &path)
         {
             throw std::runtime_error("root.forwards must be an array");
         }
-        std::unordered_set<std::string> listen_endpoints;
+        ListenerSet tcp;
+        ListenerSet udp;
         for (std::size_t index = 0; index < forwards->size(); ++index)
         {
             const auto &forward = forwards->at(index);
@@ -157,12 +160,8 @@ AgentConfig load_agent_config(const std::filesystem::path &path)
                     parsed.path.push_back(id);
                 }
             }
-            const auto endpoint_key = std::string(is_datagram(parsed.protocol) ? "udp" : "stream") + ":" +
-                                      parsed.listen_address + ":" + std::to_string(parsed.listen_port);
-            if (!listen_endpoints.insert(endpoint_key).second)
-            {
-                throw std::runtime_error("Duplicate forward listen endpoint: " + endpoint_key);
-            }
+            auto &listeners = is_datagram(parsed.protocol) ? udp : tcp;
+            listeners.add(parsed.listen_address, parsed.listen_port, location + ".listen_address");
             result.forwards.push_back(std::move(parsed));
         }
     }

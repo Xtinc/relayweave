@@ -23,14 +23,14 @@ set(CPACK_DEBIAN_PACKAGE_CONTROL_STRICT_PERMISSION ON)
 set(CPACK_DEBIAN_AGENT_PACKAGE_NAME "relayweave-agent")
 set(CPACK_DEBIAN_AGENT_FILE_NAME DEB-DEFAULT)
 set(CPACK_DEBIAN_AGENT_PACKAGE_SHLIBDEPS ON)
-set(CPACK_DEBIAN_AGENT_PACKAGE_DEPENDS "systemd, unzip")
+set(CPACK_DEBIAN_AGENT_PACKAGE_DEPENDS "systemd, unzip, python3")
 set(CPACK_DEBIAN_AGENT_PACKAGE_DESCRIPTION
     "RelayWeave agent for publishing services and forwarding local TCP, TLS, and UDP traffic.")
 
 set(CPACK_DEBIAN_NODE_PACKAGE_NAME "relayweave-node")
 set(CPACK_DEBIAN_NODE_FILE_NAME DEB-DEFAULT)
 set(CPACK_DEBIAN_NODE_PACKAGE_SHLIBDEPS ON)
-set(CPACK_DEBIAN_NODE_PACKAGE_DEPENDS "systemd, unzip")
+set(CPACK_DEBIAN_NODE_PACKAGE_DEPENDS "systemd, unzip, python3")
 set(CPACK_DEBIAN_NODE_PACKAGE_DESCRIPTION
     "RelayWeave node for clustered service discovery and TCP, TLS, and UDP traffic relay.")
 
@@ -46,7 +46,7 @@ set(CPACK_COMPONENT_DASHBOARD_DESCRIPTION "Independent cluster dashboard publish
 set(CPACK_DEBIAN_DASHBOARD_PACKAGE_NAME "relayweave-dashboard")
 set(CPACK_DEBIAN_DASHBOARD_FILE_NAME DEB-DEFAULT)
 set(CPACK_DEBIAN_DASHBOARD_PACKAGE_ARCHITECTURE "all")
-set(CPACK_DEBIAN_DASHBOARD_PACKAGE_DEPENDS "systemd, unzip, adduser, python3 (>= 3.10), python3-flask, python3-cbor2, python3-waitress")
+set(CPACK_DEBIAN_DASHBOARD_PACKAGE_DEPENDS "systemd, unzip, adduser, python3 (>= 3.10), openssl, python3-cryptography, python3-flask, python3-cbor2, python3-waitress")
 set(CPACK_DEBIAN_DASHBOARD_PACKAGE_DESCRIPTION
     "Single-process cluster dashboard with persistent history and a loopback HTTP listener, published by a separate RelayWeave Agent.")
 

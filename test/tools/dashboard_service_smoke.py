@@ -208,6 +208,7 @@ def main() -> None:
                             agents = [a for n in snapshot["nodes"] for a in n["agents"]]
                             assert {a["id"] for a in agents} == {"test-producer", visitor}
                             assert all(a["remaining_days"] > 0 for a in agents)
+                            assert all(a["role"] == a["id"].removeprefix("test-") for a in agents)
                             events = snapshot["events"]
                             assert {e["node_id"] for e in events if e["code"] == "node.started"} == {
                                 n["node_id"] for n in snapshot["nodes"]}
@@ -225,7 +226,7 @@ def main() -> None:
         def dashboard_command(name, port):
             return [sys.executable, str(ROOT / 'dashboard' / 'dashboard.py'),
                     str(work / (name + '.json')), '--http-port', str(port),
-                    '--poll-interval', '0.2', '--database', str(work / (name + '.sqlite3'))]
+                    '--disable-ip-lookup', '--poll-interval', '0.2', '--database', str(work / (name + '.sqlite3'))]
 
         try:
             master = start([str(build / 'node' / 'relayweave-node'), str(work / 'node.json')], 'node')

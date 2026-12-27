@@ -1842,11 +1842,17 @@ $("access-info").onclick = () => {
 $("policy-refresh").onclick = () => managePolicy();
 $("policy-add").onclick = () => $("policy-dialog").showModal();
 $("policy-cancel").onclick = () => $("policy-dialog").close();
+function normalizeFingerprint(input) {
+  const match = /^(?:sha256(?: fingerprint)?=)?([a-f0-9]{64}|(?:[a-f0-9]{2}:){31}[a-f0-9]{2})$/i.exec(input.trim());
+  return match ? match[1].replaceAll(":", "").toLowerCase() : "";
+}
+
 $("policy-action").onchange = () => {
   const revoke = $("policy-action").value === "revoke";
   $("policy-value").value = $("policy-device").value = "";
-  $("policy-value").placeholder = revoke ? "64-character SHA-256 fingerprint" : "Device ID";
-  $("policy-value").pattern = revoke ? "[a-fA-F0-9]{64}" : $("policy-device").pattern;
+  $("policy-value").placeholder = revoke ? "SHA-256 hex or OpenSSL fingerprint" : "Device ID";
+  $("policy-value").pattern = revoke ? ".*" : $("policy-device").pattern;
+  $("policy-value").setCustomValidity("");
   $("policy-device").hidden = !revoke;
   $("policy-device").required = revoke;
   $("policy-help").textContent = revoke
@@ -1856,15 +1862,18 @@ $("policy-action").onchange = () => {
 $("policy-action").onchange();
 $("policy-value").oninput = () => {
   if ($("policy-action").value !== "revoke") return;
-  const fingerprint = $("policy-value").value.trim().toLowerCase();
-  $("policy-device").value = fingerprint.length === 64 ? certificateDevices().get(fingerprint) || "" : "";
+  const fingerprint = normalizeFingerprint($("policy-value").value);
+  $("policy-value").setCustomValidity(fingerprint ? "" : "Expected 64 hex digits or 32 colon-separated bytes.");
+  $("policy-device").value = certificateDevices().get(fingerprint) || "";
 };
 $("policy-form").onsubmit = event => {
   event.preventDefault();
   const action = $("policy-action").value;
   const value = $("policy-value").value.trim();
   if (action === "revoke") {
-    return managePolicy(action, value.toLowerCase(), $("policy-device").value.trim());
+    const fingerprint = normalizeFingerprint(value);
+    if (!fingerprint) return;
+    return managePolicy(action, fingerprint, $("policy-device").value.trim());
   }
   return managePolicy(action, value);
 };
@@ -1893,7 +1902,7 @@ $("agent-body").onclick = event => {
   const agent = visibleAgents[button.dataset.index];
   const dialog = $("agent-dialog");
   const fields = [
-    ["Device ID", agent.id], ["Node", agent.node], ["Peer", agent.peer],
+    ["Device ID", agent.id], ["Certificate role", agent.role], ["Node", agent.node], ["Peer", agent.peer],
     ["Connected since", new Date(agent.connected_at * 1000).toLocaleString()],
     ["Certificate expires", new Date(agent.expires_at * 1000).toLocaleString()],
     ["SHA-256", agent.fingerprint],
@@ -1917,7 +1926,7 @@ function renderAgents(data) {
     const name = nodeName(entry);
     if (node && node !== name) continue;
     for (const agent of entry.agents) {
-      if (query && ![agent.id, name, agent.peer].some(v => v.toLowerCase().includes(query))) continue;
+      if (query && ![agent.id, agent.role, name, agent.peer].some(v => v.toLowerCase().includes(query))) continue;
       count++;
       const group = agent.remaining_days <= 0 ? "expired" : agent.remaining_days <= 30 ? "due" : "valid";
       if (group === "due") due++;
@@ -1941,6 +1950,7 @@ function renderAgents(data) {
     const key = JSON.stringify([agent.node, agent.peer, agent.fingerprint, agent.connected_at]);
     return `<tr>
       <td data-label="Device ID"><strong>${escapeText(agent.id)}</strong></td>
+      <td data-label="Certificate role">${escapeText(agent.role)}</td>
       <td data-label="Node"><span class="node-cell-name">${escapeText(agent.node)}</span></td>
       <td data-label="Peer" class="mono">${escapeText(agent.peer)}</td>
       <td data-label="Connected">${fmtUptime(data.now - agent.connected_at)}</td>
@@ -1949,7 +1959,7 @@ function renderAgents(data) {
       <td><button class="quiet-btn" data-index="${index}" data-key="${escapeAttribute(key)}" aria-haspopup="dialog"
         aria-label="Details for ${escapeAttribute(agent.id)} on ${escapeAttribute(agent.node)}"><svg class="icon" aria-hidden="true"><use href="#icon-more"/></svg></button></td>
     </tr>`;
-  }).join("") || `<tr><td colspan="7" class="empty">${query || node || agentFilter !== "all" ? "No matching agents" : "No online agents reported"}</td></tr>`;
+  }).join("") || `<tr><td colspan="8" class="empty">${query || node || agentFilter !== "all" ? "No matching agents" : "No online agents reported"}</td></tr>`;
   if (updateMarkup(body, rows) && focused) {
     [...body.querySelectorAll("button")].find(b => b.dataset.key === focused)?.focus({preventScroll: true});
   }

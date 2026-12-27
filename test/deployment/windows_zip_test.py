@@ -23,8 +23,8 @@ class WindowsZipTest(unittest.TestCase):
         shutil.copyfile(ROOT / 'scripts/start-agent.ps1', self.source / 'scripts/start-agent.ps1')
         for role in ROLES:
             (self.source / role).mkdir()
-            config = Path(role) / f'{role}.example.json'
-            shutil.copyfile(ROOT / config, self.source / config)
+            for config in (ROOT / role).glob('*.example.json'):
+                shutil.copyfile(config, self.source / role / config.name)
         (self.source / 'main.cpp').write_text('int main() { return 0; }\n')
         (self.source / 'CMakeLists.txt').write_text('''cmake_minimum_required(VERSION 3.22)
 project(relayweave VERSION 1.2.3 LANGUAGES CXX)
@@ -90,9 +90,14 @@ include(cmake/Packaging.cmake)
                     self.assertEqual(archive.read(f'{folder}/{dll}'), data)
                 if role == 'agent':
                     expected.add('start-agent.ps1')
+                    script = archive.read(f'{folder}/start-agent.ps1')
+                    self.assertEqual(script, (ROOT / 'scripts/start-agent.ps1').read_bytes())
                 if role != 'proxy':
                     config = json.loads(archive.read(f'{folder}/{role}.json'))
-                    expected.update(('certs/', config['certificate']['revoked_file']))
+                    expected.update(('certs/', 'revoked.example.json'))
+                    self.assertNotIn(config['certificate']['revoked_file'], expected)
+                    expected.update({'node.slave.example.json'} if role == 'node' else {
+                        'agent.producer.example.json', 'agent.consumer.example.json', 'agent.dashboard.example.json'})
                     for key, value in config['certificate'].items():
                         if key not in ('server_name', 'revoked_file'):
                             self.assertTrue(value.startswith('certs/'), value)

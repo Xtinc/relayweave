@@ -419,6 +419,9 @@ void configure_control_tls(asio::ssl::context &context, const std::filesystem::p
     context.set_options(asio::ssl::context::default_workarounds | asio::ssl::context::no_sslv2 |
                         asio::ssl::context::no_sslv3 | asio::ssl::context::no_tlsv1 | asio::ssl::context::no_tlsv1_1);
     context.use_certificate_chain_file(chain.string());
+    context.set_password_callback([](std::size_t, asio::ssl::context_base::password_purpose) {
+        return std::string{};
+    });
     context.use_private_key_file(key.string(), asio::ssl::context::pem);
     if (SSL_CTX_check_private_key(context.native_handle()) != 1)
         throw std::runtime_error("Control certificate and private key do not match");

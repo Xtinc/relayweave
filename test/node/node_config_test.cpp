@@ -68,6 +68,20 @@ void verify_server_config()
     // relocated fixture cannot find its certificates.
     write_candidate(baseline);
     static_cast<void>(load_node_config(temporary));
+    {
+        auto candidate = baseline;
+        candidate["control"].erase("max_connections");
+        candidate["tcp"].erase("max_setup_connections");
+        write_candidate(candidate);
+        const auto defaults = load_node_config(temporary);
+        candidate["control"]["max_connections"] = defaults.control.max_connections;
+        candidate["tcp"]["max_setup_connections"] = defaults.tcp.max_setup_connections;
+        write_candidate(candidate);
+        const auto expanded = load_node_config(temporary);
+        require(expanded.control.max_connections == config::max_connection_count &&
+                    expanded.tcp.max_setup_connections == config::max_connection_count,
+                "Explicit Node defaults must round-trip");
+    }
     const auto require_rejected = [&](njson candidate, std::string_view description,
                                       std::string_view expected_reason = {}) {
         write_candidate(candidate);
@@ -87,6 +101,12 @@ void verify_server_config()
     };
     {
         auto candidate = baseline;
+        candidate["control"]["max_connections"] = config::max_connection_count + 1;
+        require_rejected(candidate, "control capacity exceeds limit", "control.max_connections");
+        candidate = baseline;
+        candidate["tcp"]["max_setup_connections"] = config::max_connection_count + 1;
+        require_rejected(candidate, "setup capacity exceeds limit", "tcp.max_setup_connections");
+        candidate = baseline;
         candidate["control"]["dashboard_admin_id"] = "invalid id";
         require_rejected(candidate, "invalid Dashboard ID", "dashboard_admin_id");
         candidate["control"]["dashboard_admin_id"] = "monitor";
@@ -185,6 +205,17 @@ void verify_server_config()
         auto candidate = baseline;
         candidate["cluster"]["port"] = 18447;
         require_rejected(candidate, "legacy cluster.port");
+    }
+    {
+        auto candidate = baseline;
+        candidate["cluster"]["address"] = "127.0.0.2";
+        candidate["cluster"]["control_port"] = candidate["tcp"]["port"];
+        write_candidate(candidate);
+        static_cast<void>(load_node_config(temporary));
+        candidate["cluster"]["role"] = "slave";
+        candidate["cluster"]["address"] = "master.example";
+        write_candidate(candidate);
+        static_cast<void>(load_node_config(temporary));
     }
     for (const auto *field : {"control_port", "tcp_port"})
     {

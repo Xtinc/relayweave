@@ -186,6 +186,39 @@ sys.exit(subprocess.run([tools[name], *args]).returncode)
                 self.assertIn(error, result.stderr)
                 self.assertFalse(output.exists())
 
+    def test_retry_preserves_previously_entered_identities(self):
+        output = self.work / 'retry'
+        entries = ['2', str(self.backup), str(output), '', 'node1', '127.0.0.1', '',
+                   'first', 'consumer', '5', 'bad/id', 'oops', 'admin', 'FIRST',
+                   'Egress', 'producer', 'egress', 'agent', 'second', 'producer', '5', '', 'y']
+        result = run('bash', str(GENERATOR), input='\n'.join(entries) + '\n', env=self.passwords)
+        self.assert_success(result)
+        self.assertEqual(result.stderr.count('Conflicting spelling or role'), 2)
+        self.assertIn('CA remaining days', result.stdout)
+        self.assertNotIn('egress role=', result.stdout)
+        self.assertEqual({p.name for p in (output / 'deploy').iterdir()},
+                         {'agent-first.zip', 'agent-second.zip', 'node-node1.zip'})
+
+    def test_inspect_and_manifest(self):
+        for source in (self.backup, self.backup.parent / 'issued.json'):
+            result = run('bash', str(GENERATOR), '--inspect', str(source), '--days', '32',
+                         env=self.passwords, stdin=subprocess.DEVNULL)
+            self.assert_success(result)
+            self.assertIn('phone role=consumer', result.stdout)
+            self.assertNotIn('egress role=', result.stdout)
+            self.assertIn('4 certificates', result.stdout)
+        manifest = self.work / 'plan.json'
+        plan = dict(output=str(self.work / 'manifest'), backup=str(self.backup),
+                    devices=[dict(id='phone', role='consumer', days=12)])
+        for invalid in (dict(plan, password='no'), dict(plan, devices=[dict(id='PHONE', role='agent')])):
+            manifest.write_text(json.dumps(invalid))
+            self.assertNotEqual(run('bash', str(GENERATOR), '--manifest', str(manifest),
+                                    env=self.passwords, stdin=subprocess.DEVNULL).returncode, 0)
+        manifest.write_text(json.dumps(plan))
+        self.assert_success(run('bash', str(GENERATOR), '--manifest', str(manifest),
+                                env=self.passwords, stdin=subprocess.DEVNULL))
+        self.assertTrue((self.work / 'manifest/deploy/agent-phone.zip').is_file())
+
     def test_devices(self):
         from email.utils import parsedate_to_datetime
         ledger = json.loads((self.authority / 'issued.json').read_text())
@@ -247,11 +280,12 @@ sys.exit(subprocess.run([tools[name], *args]).returncode)
 
     def test_wrong_ca_password_does_not_publish_output(self):
         output = self.work / 'bad-password'
-        answers = ['2', str(self.backup), str(output), '', '', 'abc', 'agent', '', '', 'y']
+        answers = ['2', str(self.backup), str(output)]
         environment = dict(self.passwords, PROXY_SERVER_CA_PASSWORD='wrong')
         result = run('bash', str(GENERATOR), input='\n'.join(answers) + '\n', env=environment)
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(output.exists())
+        self.assertIn('Cannot decrypt CA backup', result.stderr)
         self.assertFalse(list(self.work.glob('.generate-certificates.*')))
 
     def test_leaf_validity_cannot_exceed_ca_validity(self):
@@ -398,6 +432,122 @@ sys.exit(subprocess.run([tools[name], *args]).returncode)
         self.assertFalse((self.work / 'backups').exists())
         self.assertFalse({'install', 'mv', 'systemctl'} & {cmd[0] for cmd in self.commands()})
 
+    def test_zip_config_transaction(self):
+        script = self.work / 'provision'
+        script.write_text(PROVISION.read_text().replace('/etc/relayweave', str(self.work / 'etc')))
+        config = self.work / 'source.json'
+        config.write_bytes((ROOT / 'node/node.example.json').read_bytes())
+        node = self.tools / 'relayweave-node'
+        node.unlink()
+        node.write_text("""#!/bin/bash
+set -e
+[[ $1 == --check-config ]]
+python3 - "$2" <<'PYTHON'
+import json, sys
+from pathlib import Path
+config = Path(sys.argv[1])
+cert = json.loads(config.read_text())['certificate']
+for field in ('private_key', 'certificate_chain', 'ca_file', 'server_ca_file', 'revoked_file'):
+    assert (config.parent / cert[field]).is_file(), field
+PYTHON
+[[ -z $FAIL_CHECK ]]
+""")
+        node.chmod(0o755)
+        systemctl = self.tools / 'systemctl'
+        systemctl.unlink()
+        systemctl.write_text('#!/bin/bash\n[[ $1 == show ]] || exit 1\necho cap_net_raw\n')
+        systemctl.chmod(0o755)
+
+        def deploy(*args):
+            return run('bash', str(script), 'node', '--install-certs', str(self.deploy / PACKAGES['node']),
+                       '--verify-certs', '--config', str(config), *args, env=self.environment)
+
+        target = self.work / 'etc'
+        target.mkdir()
+        live = target / 'node.json'
+        live.write_text('original')
+        openssl = self.tools / 'openssl'
+        openssl.write_text('#!/bin/bash\n[[ $1 == x509 ]] || exit 99\nexec ' + shutil.which('openssl') + ' "$@"\n')
+        openssl.chmod(0o755)
+        self.environment['FAIL_CHECK'] = '1'
+        result = deploy('--init-revoked')
+        self.assertIn('Staged preflight failed', result.stderr)
+        self.assertEqual(live.read_text(), 'original')
+        self.assertEqual(list(target.iterdir()), [live])
+        del self.environment['FAIL_CHECK']
+        other = target / 'agent.json'
+        other.write_text('{"certificate":{"revoked_file":"revoked.json"}}')
+        self.assertIn('must not share', deploy('--init-revoked').stderr)
+        other.unlink()
+        self.assert_success(deploy('--init-revoked', '--dry-run'))
+        trusted = self.work / 'trusted'
+        trusted.write_text('{"version":8,"disabled_ids":["lost"],"revoked_fingerprints":[]}')
+        result = deploy('--revoked-file', str(trusted), '--start')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('AFTER file commit', result.stderr)
+        self.assertEqual(live.read_bytes(), config.read_bytes())
+        self.assertIn('Refusing to overwrite', deploy('--init-revoked').stderr)
+        self.assertEqual((target / 'revoked.json').read_bytes(), trusted.read_bytes())
+        (target / 'revoked.json').unlink()
+        openssl.unlink()
+        (target / 'certs').rename(target / 'installed certs')
+        live.write_text(live.read_text().replace('certs/', 'installed certs/'))
+        before = live.stat().st_ino
+        self.assert_success(run('bash', str(script), 'node', '--init-revoked',
+                                '--verify-host', '127.0.0.1', env=self.environment))
+        self.assertEqual(before, live.stat().st_ino)
+        self.assertEqual(json.loads((target / 'revoked.json').read_text())['disabled_ids'], [])
+        custom = self.work / 'custom policy'
+        settings = json.loads(config.read_text())
+        settings['certificate']['revoked_file'] = str(custom)
+        config.write_text(json.dumps(settings))
+        self.assert_success(deploy('--revoked-file', str(trusted)))
+        self.assertEqual(custom.read_bytes(), trusted.read_bytes())
+        live.write_bytes((ROOT / 'node/node.example.json').read_bytes())
+        other.write_text('{"certificate":{"revoked_file":"revoked.json"}}')
+        result = run('bash', str(script), 'node', '--install-certs', str(self.deploy / PACKAGES['node']),
+                     '--dry-run', env=self.environment)
+        self.assertIn('must not share', result.stderr)
+        other.unlink()
+        self.assertNotEqual(run('bash', str(script), 'node', '--revoked-file', str(trusted),
+                                env=self.environment).returncode, 0)
+
+    def test_only_certificate_install_tolerates_broken_peer_config(self):
+        target = self.work / 'etc'
+        target.mkdir()
+        script = self.work / 'provision'
+        script.write_text(PROVISION.read_text().replace('/etc/relayweave', str(target)))
+        config = target / 'node.json'
+        config.write_bytes((ROOT / 'node/node.example.json').read_bytes())
+        other = target / 'agent.json'
+        command = ['bash', str(script), 'node', '--install-certs', str(self.deploy / PACKAGES['node'])]
+        for content in (b'{', b'\xff'):
+            with self.subTest(content=content):
+                other.write_bytes(content)
+                result = run(*command, env=self.environment)
+                self.assert_success(result)
+                self.assertIn('Warning:', result.stderr)
+                self.assertIn(str(other), result.stderr)
+                self.assertIn('distinct revocation file paths', result.stderr)
+                self.assertEqual((target / 'certs/server.pem').read_bytes(), (self.node / 'server.pem').read_bytes())
+                self.assertEqual(other.read_bytes(), content)
+                self.assertNotEqual(run(*command, '--config', str(config), '--dry-run',
+                                        env=self.environment).returncode, 0)
+        if os.geteuid() != 0:
+            other.chmod(0)
+            result = run(*command, '--dry-run', env=self.environment)
+            self.assert_success(result)
+            self.assertIn('distinct revocation file paths', result.stderr)
+        config.write_text('{')
+        self.assertNotEqual(run(*command, '--dry-run', env=self.environment).returncode, 0)
+
+    def test_shared_ca_mismatch(self):
+        self.assert_success(self.install())
+        (self.target / 'client-ca.pem').write_text('different')
+        before = self.snapshot()
+        self.assertIn('Shared CA mismatch', self.install('agent').stderr)
+        self.assertEqual(before, self.snapshot())
+
     def test_remove_backs_up_preserves_shared_ca_and_is_idempotent(self):
         self.assert_success(self.install())
         self.assert_success(self.install('agent'))
@@ -515,7 +665,9 @@ sys.exit(subprocess.run([tools[name], *args]).returncode)
                 options = ['--config', str(config), '--dry-run']
                 if cert_dir:
                     options += ['--cert-dir', str(cert_dir)]
-                self.assert_success(self.provision(role, *options))
+                script = self.work / 'legacy'
+                script.write_text(PROVISION.read_text().replace('/etc/relayweave', str(self.work / 'etc')))
+                self.assert_success(run('bash', str(script), role, *options, env=self.environment))
 
     def test_certificate_operations_without_system_openssl(self):
         # Fail every OpenSSL invocation, even on hosts where it is installed.

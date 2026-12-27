@@ -176,7 +176,7 @@ def exercise(tmp, stack, node_bin, agent_bin):
         path = tmp / "invalid.json"
         path.write_text(json.dumps(config))
         result = subprocess.run([agent_bin, path], cwd=tmp, capture_output=True, text=True, timeout=3)
-        assert result.returncode == 1 and reason in result.stderr, result.stderr
+        assert result.returncode == 78 and reason in result.stderr, result.stderr
 
     agent("producer", "producer")
     agent("phone", "consumer")
@@ -200,6 +200,9 @@ def exercise(tmp, stack, node_bin, agent_bin):
         return app, target
 
     phone, other, short = connect("phone"), connect("other"), connect("short")
+    assert log_count("short", "Certificate expiry warning") == 1
+    assert log_count("short", "Agent device=short role=consumer version=") == 1
+    assert log_count("node", "RelayWeave Node version=") == 1
     assert time.time() < deadline
     reject_start(agent_config("phone", "dashboard"), "Dashboard credential cannot run an Agent")
     reject_start(agent_config("phone", "producer"), "Producer credential cannot configure forwards")
@@ -217,12 +220,14 @@ def exercise(tmp, stack, node_bin, agent_bin):
     wait_for(lambda: time.time() >= deadline, 15)
     check_closed(*short)
     wait_log("node", "Control expired device=short")
-    reject_start(agent_config("short", "short"), "Agent certificate expired: short")
+    reject_start(agent_config("short", "short"), "expired")
     synced("phone.json.revoked.json", 1)
     # Discovery succeeds, but each denied TLS and DTLS request must stop at the publisher.
     for (name, service), (tcp_port, udp_port) in denied_ports.items():
         device = "test-consumer" if name == "phone" else "test-agent"
-        marker = "service denied for device " + device
+        mode = {"omitted": "agent-only", "empty": "deny-all", "private": "allowlist"}[service]
+        role = "consumer" if name == "phone" else "agent"
+        marker = f"service denied device={device} role={role} mode={mode}"
         wait_log(name, f"Service located service={service}/")
         previous = log_count("producer", marker)
         with socket.create_connection((HOST, tcp_port), timeout=3) as app:
@@ -234,6 +239,10 @@ def exercise(tmp, stack, node_bin, agent_bin):
             client.sendto(b"denied", (HOST, udp_port))
             wait_log("producer", marker, previous)
         assert not select.select([listener, udp_target], [], [], .15)[0], (name, service)
+    for name in ("node", "slave", "phone", "other"):
+        assert not log_count(name, "service denied device=")
+        for mode in ("agent-only", "deny-all", "allowlist"):
+            assert not log_count(name, "mode=" + mode)
     echo(phone)
     echo(other)
 
@@ -297,7 +306,7 @@ def exercise(tmp, stack, node_bin, agent_bin):
     wait_log("wrong", "Service located")
     with socket.create_connection((HOST, ports["wrong"]), timeout=3) as app:
         check_closed(app)
-    wait_log("wrong", "unauthorized peer test-producer")
+    wait_log("wrong", "peer_id mismatch expected=bad-id actual=test-producer")
     assert not select.select([listener], [], [], .15)[0], "Unexpected producer reached target"
 
     def denied(identity, command, params=b"\xa1\x6arequest_id\x01"):

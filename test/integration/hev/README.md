@@ -35,7 +35,7 @@ unshare -Urnm python3 test/integration/hev/interop.py build "$work/hev/bin/hev-s
 - mapdns 使用 `198.18.0.2:53`、`100.64.0.0/10`、10000 个缓存槽。
   直接向虚拟 DNS 查询 `his.hospital.test` 两次，检查映射稳定且出口尚未收到查询。
   AAAA 查询没有合成记录。生产环境需另行核对地址冲突和应用的 DNS 使用方式。
-- Consumer 将本地 1080 转发至 `lly-sock5` 的 `tls` 服务，Producer 通过 `allowed_peer_ids` 授权 `test-consumer` 并连接出口
+- Consumer 将本地 1080 转发至 `demo-socks5` 的 `tls` 服务，Producer 通过 `allowed_peer_ids` 授权 `test-consumer` 并连接出口
   `127.0.0.1:11080`。目标白名单只允许回环地址的 8080 和 8443，禁止 UDP ASSOCIATE。
   通过 Fake-IP 发起一次 HTTP 和 8 次 HTTPS 请求（并发度 4），校验 Host 和测试域名证书。
   断言出口日志保留目标域名且只有出口 DNS 收到真实 A 查询。原始 Fake-IP 不在白名单中。

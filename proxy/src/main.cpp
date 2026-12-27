@@ -1,41 +1,38 @@
 #include "proxy_server.h"
-#include "message.h"
+#include "config_check.h"
 #include "relayweave_version.h"
 
 #include <csignal>
 #include <iostream>
 
-namespace
-{
-void print_usage(std::string_view program)
-{
-    std::cerr << "Usage: " << program << " <proxy-config.json>\n";
-}
-} // namespace
-
 int main(int argc, char *argv[])
 {
-    if (argc == 2 && std::string_view(argv[1]) == "--help")
+    const auto command = parse_config_command(argc, argv, "Proxy", RELAYWEAVE_VERSION);
+    if (!command.path)
     {
-        print_usage(argc > 0 ? argv[0] : "relayweave-proxy");
-        return 0;
-    }
-    if (argc == 2 && std::string_view(argv[1]) == "--version")
-    {
-        std::cout << "RelayWeave Proxy " << RELAYWEAVE_VERSION << '\n';
-        return 0;
-    }
-    if (argc != 2)
-    {
-        print_usage(argc > 0 ? argv[0] : "relayweave-proxy");
-        return 1;
+        return command.status;
     }
 
+    int failure_status = 78;
     try
     {
-        const std::filesystem::path config_path = argv[1];
-        auto config = load_proxy_config(config_path);
+        auto config = load_proxy_config(command.path);
 
+        if (command.checking)
+        {
+            std::cout << "Proxy";
+            if (config.socks5.port)
+            {
+                std::cout << " socks5=" << config.socks5.address << ":" << config.socks5.port;
+            }
+            if (config.http.port)
+            {
+                std::cout << " http=" << config.http.address << ":" << config.http.port;
+            }
+            std::cout << '\n';
+            return 0;
+        }
+        failure_status = 1;
         asio::io_context io{asio::config_from_string{proxy_io_config}};
         ProxyServer proxy(io, std::move(config));
         proxy.start();
@@ -53,6 +50,6 @@ int main(int argc, char *argv[])
     catch (const std::exception &exception)
     {
         std::cerr << "[FAIL] " << exception.what() << '\n';
-        return 1;
+        return failure_status;
     }
 }

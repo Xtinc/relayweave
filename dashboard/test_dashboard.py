@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from datetime import datetime, timedelta, timezone
 import json
 import math
 import socket
@@ -15,6 +16,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
 from werkzeug.exceptions import BadRequest
 
 import dashboard as dashboard_module
@@ -30,7 +33,7 @@ from dashboard import (
 )
 from history_store import HistoryStore
 from flow_map import FlowCollection
-from proxy_client import DeviceMismatch, NodeSnapshot, ProxyControlClient, Snapshot, _default_network_address
+from proxy_client import DeviceMismatch, NodeSnapshot, ProxyControlClient, ServiceTraffic, Snapshot, _default_network_address
 from proxy_protocol import CtrlMessage, HEADER_LENGTH, from_cbor, pack_frame
 
 
@@ -191,6 +194,88 @@ class DashboardConfigTest(unittest.TestCase):
             self.assertEqual(config["key_file"], str(path.parent / "client.key"))
             self.assertNotIn("expected_node_id", config)
 
+    def test_strict_dashboard_configuration(self):
+        example = Path(__file__).with_name("dashboard.example.json")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.json"
+            for section, key, value in [
+                ("server", "host", 1), ("server", "port", True), ("server", "port", 65536),
+                ("server", "connect_timeout_ms", 0), ("channel", "handshake_timeout_ms", 3600001),
+                ("channel", "unexpected", 1), ("certificate", "server_name", None),
+                ("certificate", "private_key", ""), ("certificate", "ca_path", "other"),
+            ]:
+                with self.subTest(key=key, value=value):
+                    config = json.loads(example.read_text())
+                    config[section][key] = value
+                    path.write_text(json.dumps(config))
+                    with self.assertRaises(ValueError):
+                        _load_agent_config(path)
+
+    def test_agent_config_compatibility(self):
+        path = Path(__file__).resolve().parents[1] / "agent/agent.example.json"
+        config = _load_agent_config(path)
+        self.assertEqual(config["ca_file"], str(path.parent / "certs/server-ca.pem"))
+        self.assertNotIn("services", config)
+
+    def test_standalone_version(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory) / "dashboard"
+            folder.mkdir()
+            with patch.object(dashboard_module, "DASHBOARD_DIR", folder):
+                self.assertEqual(dashboard_module._version(), "unknown")
+                (folder.parent / "CMakeLists.txt").write_text("project(other)")
+                self.assertEqual(dashboard_module._version(), "unknown")
+                (folder / "VERSION").write_text("1.2.3\n")
+                self.assertEqual(dashboard_module._version(), "1.2.3")
+
+    def test_dashboard_leaf_constraints_and_missing_openssl(self):
+        data = Path(__file__).resolve().parents[1] / "test/data"
+        key_path = data / "tls_channel_test_dashboard.key"
+        key = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
+        name = x509.Name([x509.NameAttribute(x509.oid.NameOID.COMMON_NAME, "dashboard")])
+        san = x509.SubjectAlternativeName([x509.UniformResourceIdentifier("urn:relayweave:dashboard:view")])
+        now = datetime.now(timezone.utc)
+        leaf = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+                .serial_number(1).not_valid_before(now - timedelta(days=1)).not_valid_after(now + timedelta(days=1))
+                .add_extension(san, False)
+                .add_extension(x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.CLIENT_AUTH]), False))
+        with tempfile.TemporaryDirectory() as directory:
+            cert = Path(directory) / "client.pem"
+            config = dict(host="localhost", port=18443, cert_file=str(cert), key_file=str(key_path),
+                          ca_file=str(data / "tls_channel_test_ca.pem"))
+            cert.write_bytes(leaf.sign(key, hashes.SHA256()).public_bytes(serialization.Encoding.PEM))
+            self.assertIn("device=view", dashboard_module._check_credentials(config)[1])
+            (cert.parent / "client-ca.pem").write_bytes((data / "tls_channel_test_client_ca.pem").read_bytes())
+            with patch("subprocess.run", side_effect=FileNotFoundError), self.assertRaisesRegex(ValueError, "openssl CLI"):
+                dashboard_module._check_credentials(config)
+            ca = leaf.add_extension(x509.BasicConstraints(ca=True, path_length=None), True)
+            cert.write_bytes(ca.sign(key, hashes.SHA256()).public_bytes(serialization.Encoding.PEM))
+            with self.assertRaisesRegex(ValueError, "clientAuth leaf"):
+                dashboard_module._check_credentials(config)
+
+    def test_disable_ip_lookup_skips_background_worker(self):
+        endpoint = "8.8.8.8:53"
+        traffic = ServiceTraffic("dns", "udp", 1, 2, 3, 4, {endpoint: 1})
+        node = NodeSnapshot("node-a", service_traffic={"dns": traffic})
+
+        def location():
+            return _node_snapshot(node, 100)["service_traffic"][0]["accessor_locations"][endpoint]
+
+        with (patch("sys.argv", ["dashboard", "fake.json", "--disable-ip-lookup"]),
+              patch.object(dashboard_module, "_load_agent_config", return_value={}),
+              patch.object(dashboard_module, "_check_credentials", return_value=(Mock(), "")),
+              patch.object(dashboard_module, "HistoryStore"),
+              patch.object(dashboard_module, "IpLocationCache") as lookup,
+              patch.object(dashboard_module, "ProxyControlClient"),
+              patch.object(dashboard_module, "_client"), patch.object(dashboard_module, "_location_cache", None),
+              patch.object(dashboard_module, "_location_fallback", dashboard_module.PENDING_LOCATION),
+              patch("waitress.serve")):
+            self.assertEqual(location()["title"], "Location lookup pending")
+            self.assertEqual(dashboard_module.main(), 0)
+            lookup.assert_not_called()
+            self.assertIsNone(dashboard_module._location_cache)
+            self.assertEqual(location(), {"label": "🌐 ---", "title": "Location lookup disabled"})
+
     def test_endpoint_formatting_is_unambiguous(self) -> None:
         self.assertEqual(_format_endpoint("192.0.2.1", 443), "192.0.2.1:443")
         self.assertEqual(_format_endpoint("2001:db8::1", 443), "[2001:db8::1]:443")
@@ -304,7 +389,7 @@ class DashboardConfigTest(unittest.TestCase):
             self.assertEqual(http.post(url, json=edit, headers={"Origin": "http://foreign"}).status_code, 403)
             self.assertEqual(http.get(url, base_url="http://foreign").status_code, 403)
             for invalid in [dict(action="delete"), dict(value=""), dict(value=[]), dict(value="a" * 65), dict(action="revoke"),
-                            dict(action="revoke", value="A" * 64), dict(version=True), dict(device_id="phone"),
+                            dict(action="revoke", value="A" * 63), dict(version=True), dict(device_id="phone"),
                             dict(action="revoke", value="a" * 64, device_id="invalid id")]:
                 response = http.post(url, json={**edit, **invalid}, headers=origin)
                 self.assertEqual(response.status_code, 400)
@@ -318,6 +403,13 @@ class DashboardConfigTest(unittest.TestCase):
             revoke = dict(edit, action="revoke", value="a" * 64)
             self.assertEqual(http.post(url, json=revoke, headers=origin).status_code, 200)
             collector.revocations.assert_called_with(dict(revoke, version=2**60))
+            separated = ":".join(["AA"] * 32)
+            for pasted in ("A" * 64, separated, "SHA256=" + separated, "sha256 Fingerprint=" + separated):
+                response = http.post(url, json=dict(revoke, value=pasted), headers=origin)
+                self.assertEqual(response.status_code, 200)
+                collector.revocations.assert_called_with(dict(revoke, version=2**60))
+            for pasted in ("SHA1=" + separated, separated + ":", "A:" * 63 + "A", "text " + separated):
+                self.assertEqual(http.post(url, json=dict(revoke, value=pasted), headers=origin).status_code, 400)
             named = dict(revoke, device_id="phone")
             collector.revocations.return_value = dict(policy=dict(policy, revoked_fingerprints=["a" * 64],
                                                                 revoked_devices={"a" * 64: "phone"}))
@@ -773,13 +865,13 @@ class ClusterPollingTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 client._handle_message(sock, message)
         message.params["revocation_version"] = 9
-        agent = dict(fingerprint="a" * 64, id="phone-1", peer="127.0.0.1:1200", connected_at=100, expires_at=200 + 7 * 86400)
+        agent = dict(fingerprint="a" * 64, role="consumer", id="phone-1", peer="127.0.0.1:1200", connected_at=100, expires_at=200 + 7 * 86400)
         del message.params["agents"]
         with self.assertRaises(ValueError):
             client._handle_message(sock, message)
         missing = agent.copy()
         del missing["fingerprint"]
-        for invalid in [None, [missing], [dict(agent, id="bad\n")], [dict(agent, expires_at=-1)],
+        for invalid in [None, [missing], [dict(agent, role="dashboard")], [dict(agent, id="bad\n")], [dict(agent, expires_at=-1)],
                         [dict(agent, connected_at=True)], [dict(agent, expires_at=253402300800)],
                         [dict(agent, connected_at=-1)], [dict(agent, peer="")],
                         [dict(agent, fingerprint="bad")], [dict(agent, extra=1)]]:

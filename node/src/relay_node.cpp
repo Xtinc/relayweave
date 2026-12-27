@@ -24,8 +24,6 @@ RelayNode::RelayNode(asio::io_context &control_io, asio::io_context &transfer_tc
             "Control, TCP transfer, UDP transfer, and cluster data require distinct io_context instances");
     }
 
-    if (!revocations_.version())
-        throw std::invalid_argument("Missing Node revocation list");
     configure_control_tls(cluster_context_, config_.certificate_chain, config_.private_key, config_.server_ca_file);
 }
 

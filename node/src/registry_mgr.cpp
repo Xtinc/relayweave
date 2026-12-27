@@ -98,6 +98,7 @@ njson RegistryMgr::agent_report() const
         if (auto session = entry.session.lock())
         {
             report.push_back({{"id", entry.identity->id}, {"peer", session->peer()},
+                              {"role", peer_role_name(entry.identity->role)},
                               {"fingerprint", entry.identity->fingerprint},
                               {"connected_at", std::chrono::system_clock::to_time_t(entry.connected_at)},
                               {"expires_at", std::chrono::system_clock::to_time_t(entry.identity->expires_at)}});

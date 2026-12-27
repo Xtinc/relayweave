@@ -1,3 +1,4 @@
+#include "config_check.h"
 #include "relay_agent.h"
 #include "relayweave_version.h"
 #include "xfr_channel.h"
@@ -8,58 +9,65 @@
 #include <iostream>
 #include <thread>
 
-void print_usage(std::string_view program)
-{
-    std::cerr << "Usage: " << program << " <agent-config.json>\n";
-}
-
 int main(int argc, char *argv[])
 {
-    if (argc == 2 && std::string_view(argv[1]) == "--help")
+    const auto command = parse_config_command(argc, argv, "Agent", RELAYWEAVE_VERSION);
+    if (!command.path)
     {
-        print_usage(argc > 0 ? argv[0] : "relayweave-agent");
-        return 0;
-    }
-    if (argc == 2 && std::string_view(argv[1]) == "--version")
-    {
-        std::cout << "RelayWeave Agent " << RELAYWEAVE_VERSION << '\n';
-        return 0;
-    }
-    if (argc != 2)
-    {
-        print_usage(argc > 0 ? argv[0] : "relayweave-agent");
-        return 1;
+        return command.status;
     }
 
+    int failure_status = 78;
     try
     {
-        const std::filesystem::path config_path = argv[1];
         setvbuf(stdout, nullptr, _IONBF, 0);
         setvbuf(stderr, nullptr, _IONBF, 0);
-        auto config = load_agent_config(config_path);
+        auto config = load_agent_config(command.path);
 
-        asio::io_context control_io(1);
-        asio::io_context transfer_io(1);
-        asio::io_context signal_io(1);
         asio::ssl::context ssl_context(asio::ssl::context::tls_client);
         configure_control_tls(ssl_context, config.certificate_chain, config.private_key, config.ca_file);
         const auto identity = certificate_identity(SSL_CTX_get0_certificate(ssl_context.native_handle()));
-        if (identity.expires_at <= std::chrono::system_clock::now())
-            throw std::invalid_argument("Agent certificate expired: " + identity.id);
         if (identity.role == PeerRole::Dashboard)
+        {
             throw std::invalid_argument("Dashboard credential cannot run an Agent");
+        }
         if (identity.role == PeerRole::Producer && !config.forwards.empty())
+        {
             throw std::invalid_argument("Producer credential cannot configure forwards");
+        }
         if (identity.role == PeerRole::Consumer)
         {
             if (!config.services.empty())
+            {
                 throw std::invalid_argument("Consumer credential cannot configure services");
+            }
             if (!std::ranges::all_of(config.forwards, is_encrypted, &AgentForwardConfig::protocol))
+            {
                 throw std::invalid_argument("Consumer credential requires TLS or DTLS forwards");
+            }
         }
-        PROXY_INFO_PRINT("Agent device=%s", identity.id.c_str());
 
+        const auto credentials = check_credentials(ssl_context, config.business_ca_file, config.revoked_file,
+                                                   config.implicit_cache, &identity, command.checking);
+        if (command.checking)
+        {
+            std::cout << "Agent role=" << peer_role_name(identity.role) << " device=" << identity.id
+                      << " entry=" << config.host << ":" << config.port << " services=" << config.services.size() << '\n'
+                      << credentials << '\n';
+            for (const auto &forward : config.forwards)
+            {
+                std::cout << forward.service << "/" << relay_protocol_name(forward.protocol) << " listen="
+                          << forward.listen_address << ":" << forward.listen_port << '\n';
+            }
+            return 0;
+        }
+        PROXY_INFO_PRINT("Agent device=%s role=%s version=%s", identity.id.c_str(), peer_role_name(identity.role),
+                         RELAYWEAVE_VERSION);
+        asio::io_context control_io(1);
+        asio::io_context transfer_io(1);
+        asio::io_context signal_io(1);
         RelayAgent agent(control_io, transfer_io, ssl_context, std::move(config));
+        failure_status = 1;
         asio::signal_set signals(signal_io, SIGINT, SIGTERM);
         auto signal = signals.async_wait(asio::use_future);
         std::exception_ptr failure;
@@ -127,6 +135,6 @@ int main(int argc, char *argv[])
     catch (const std::exception &exception)
     {
         std::cerr << "[FAIL] " << exception.what() << '\n';
-        return 1;
+        return failure_status;
     }
 }

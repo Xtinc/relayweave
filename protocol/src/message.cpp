@@ -1,4 +1,5 @@
 #include "message.h"
+#include <map>
 #include <algorithm>
 #include <asio/ip/address.hpp>
 #include <cassert>
@@ -185,7 +186,20 @@ void reject_unknown_fields(const njson &object, std::initializer_list<std::strin
             std::ranges::any_of(allowed, [&name](std::string_view allowed_name) { return name == allowed_name; });
         if (!known)
         {
-            throw std::runtime_error("Unknown configuration field: " + std::string(location) + "." + name);
+            const auto field = std::string(location) + "." + name;
+            static const std::map<std::string, std::string> migrations{
+                {"cluster.port", "set cluster.control_port, tcp_port and udp_port explicitly"},
+                {"routing.enabled", "remove enabled, use routing.max_nodes or forwards[].path"},
+                {"udp.service_wait_timeout_ms", "remove this field, use udp.setup_timeout_ms for setup deadlines"},
+                {"control.advertise_address", "set root.network_ports with a default label"},
+                {"cluster.label", "move labels to root.network_ports[]"},
+                {"cluster.label_address", "move addresses to root.network_ports[]"},
+                {"root.tls", "use certificate for credentials and tcp for the shared TCP/TLS listener"},
+                {"proxy.auth_file", "remove auth_file, restrict listeners to loopback and authorize via Agent TLS"},
+            };
+            const auto hint = migrations.find(field);
+            throw std::runtime_error("Unknown configuration field: " + field +
+                                     (hint == migrations.end() ? "" : ". Migration: " + hint->second));
         }
     }
 }
@@ -227,17 +241,14 @@ std::uint64_t optional_unsigned(const njson &parent, std::string_view name, std:
     {
         return default_value;
     }
-    if (!iterator->is_number_unsigned())
+    const auto *value = iterator->get_ptr<const njson::number_unsigned_t *>();
+    if (!value || *value < minimum || *value > maximum)
     {
-        throw std::runtime_error(std::string(location) + "." + std::string(name) + " must be an unsigned integer");
+        throw std::runtime_error(std::string(location) + "." + std::string(name) + "=" + iterator->dump() +
+                                 " must be an unsigned integer in [" + std::to_string(minimum) + ", " +
+                                 std::to_string(maximum) + "]");
     }
-
-    const auto value = iterator->get<std::uint64_t>();
-    if (value < minimum || value > maximum)
-    {
-        throw std::runtime_error(std::string(location) + "." + std::string(name) + " is outside the valid range");
-    }
-    return value;
+    return *value;
 }
 
 std::uint16_t required_port(const njson &parent, std::string_view name, std::string_view location)

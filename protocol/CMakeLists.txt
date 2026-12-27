@@ -1,6 +1,7 @@
 add_library(relayweave_protocol
     src/message.cpp
     src/peer_identity.cpp
+    src/config_check.cpp
     src/node_journal.cpp
     src/random_id.cpp
     src/icmp.cpp

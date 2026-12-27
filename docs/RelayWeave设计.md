@@ -1368,7 +1368,7 @@ Server CA 只签发 Node 证书，节点间 mTLS 和客户端对 Node 的校验�
 
 Node 证书同时具备 `serverAuth` 和 `clientAuth`。设备证书具有 `clientAuth`，能发布服务的 `producer` 和 `agent` 另具备 `serverAuth`。从已验证的唯一 SAN URI `urn:relayweave:<role>:<id>` 提取角色和 ID，与叶证书 SHA-256 指纹、到期时间组成 `PeerIdentity`。
 
-Node 按身份授权控制指令。`consumer` 仅可查询并请求 TLS / DTLS 服务，`producer` 发布服务，`agent` 可兼任两者并使用明文服务，`dashboard` 可读取监控状态。`server.status.reported` 固定包含 `agents` 数组，按在线非 Dashboard 控制会话报告 `id`、`fingerprint`、`peer`、`connected_at`、`expires_at`，时间为 Unix 秒。Node 用 `revocation_version` 报告已应用版本。
+Node 按身份授权控制指令。`consumer` 仅可查询并请求 TLS / DTLS 服务，`producer` 发布服务，`agent` 可兼任两者并使用明文服务，`dashboard` 可读取监控状态。`server.status.reported` 固定包含 `agents` 数组，按在线非 Dashboard 控制会话报告 `id`、证书角色 `role`（consumer、producer 或 agent，与拓扑业务 `roles` 分开）、`fingerprint`、`peer`、`connected_at`、`expires_at`，时间为 Unix 秒。Node 用 `revocation_version` 报告已应用版本。
 
 #### 6.1.3 Agent 端到端身份与信任边界
 
@@ -1758,7 +1758,7 @@ Node 与 Agent 共用可选的 `channel` 配置。握手、断开和心跳间隔
 | **`cluster.address`、`control_port`** | 字符串、端口 | 必填 | Master 的集群监听地址与端口，Slave 用它们连接 Master。 |
 | **`cluster.tcp_port`、`udp_port`** | 端口 | 必填 | NodeLink 端口，监听地址分别复用 `tcp.address`、`udp.address`。 |
 | **`control`、`tcp`、`udp` 下的 `address`、`port`** | 字符串、端口 | 必填 | 分别配置 Agent 控制、流式业务、数据报业务入口。 |
-| **`control.max_connections`、`tcp.max_setup_connections`** | 整数 | 省略时各 1024，显式值 1～1000 | 前者限制 Agent 控制连接，Master 还按相同数值单独限制集群连接。后者限制未绑定的业务 TCP 连接。 |
+| **`control.max_connections`、`tcp.max_setup_connections`** | 整数 | 省略时各 1000，显式值 1～1000 | 前者限制 Agent 控制连接，Master 还按相同数值单独限制集群连接。后者限制未绑定的业务 TCP 连接。 |
 | **`control.dashboard_admin_id`** | 设备 ID | 默认关闭 | 仅 Master 可配置，指定本机管理看板证书 ID。 |
 | **`control.max_services`、`max_services_per_session`** | 整数 | 默认 256、16，均为 1～256 | 单连接上限不能超过本机上限。 |
 | **`tcp.max_relays`、`udp.max_relays`** | 整数 | 必填，1～10000 | TCP 与 TLS 共用流式额度，UDP 与 DTLS 共用数据报额度。首末节点的多跳会话总数还受 `control.max_connections` 限制。每个节点的 `FlowProtocol` 最多管理 1000 条 Flow。 |
@@ -2570,7 +2570,6 @@ SessionTransfer 通过 `RelayTransport&` 借用管理器，多节点会话通过
 
 | 跟踪项 | 已核实的边界 | 下一步与验收方法 |
 |---|---|---|
-| 配置默认值 | `control.max_connections` 和 `tcp.max_setup_connections` 缺省均为 1024，显式上限却为 1000。把缺省值写回配置会导致加载失败。`node/node.example.json` 两项都填 512，不会触发该差异。 | 优先统一各字段的默认值和允许范围，并评估已有部署的容量变化。给 `node_config` 增加省略、显式默认值、上限和上限加一的用例，要求默认配置写回后仍能加载且有效值不变。 |
 | 停机诊断（N4） | 单条 TLS 连接的关闭超时无法保证控制线程的退出时间。 | 先记录排空耗时、未退出参与者数量和所处阶段。分别模拟握手未完成、入会未完成、对端不响应关闭与回调延迟，检查超时可定位、回调结束前对象仍存活、重复停止能完成。 |
 | UDP 路径 MTU 下降 | `UdpChannel::activate` 在建立时固定双向预算。`send` 遇到 `EMSGSIZE` 会放弃当前数据报，不会下调预算。路径变窄时大报文可能持续丢失。 | 先统计发送超限事件，在存量会话上降低路径 MTU，分别验证小包、大包和重建后的双向交付。若引入自动恢复，需验证收发双方按一致预算重组，且不会频繁重建。 |
 | 成员发布成本（N5） | 单播索引降低了查找成本，全量发布仍受成员数和地址表长度影响。 | 固定每个成员的地址数量和变更频率，分档增加成员数，记录每次变更的编码字节数、总发送量和成员视图收敛时间。若需增量发布，验证丢失版本或切换 epoch 后能用全量快照恢复。 |
@@ -2578,7 +2577,7 @@ SessionTransfer 通过 `RelayTransport&` 借用管理器，多节点会话通过
 
 **验证范围**　本次重跑 24 项相关 CTest，全部通过。`cluster_integration` 验证广播、快照来源和 Master 队列溢出，`node_shutdown` 与 `session_transfer` 验证停止、取消与排空，`node_relay_capacity` 和 `forwarder` 验证准入与回收，`udp_relay` 验证固定预算下的分片与重组。全量基线见附录 E.1。
 
-另以 `test/data/node_config_modern.json` 为基准，分别对两个连接数参数调用 `load_node_config`。省略得到 1024，显式 1000 通过，1001 和 1024 均被拒绝。这是单独的解析实验，未计入上述 CTest。N4 的停机路径和 N5 的复杂度来自源码核对，本次未做停机回调延迟注入、大集群压测或运行中 MTU 切换实验。
+连接数参数现已统一，`node_config` 验证省略后写回默认值 1000 能解析，1001 被拒绝。N4 的停机路径和 N5 的复杂度来自源码核对，本次未做停机回调延迟注入、大集群压测或运行中 MTU 切换实验。
 
 ## 附录 E. 实施验证与性能测量 (Validation & Measurements)
 

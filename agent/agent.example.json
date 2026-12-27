@@ -17,20 +17,20 @@
   },
   "services": [
     {
-      "name": "lly-ssh",
+      "name": "demo-ssh",
       "target_host": "127.0.0.1",
       "target_port": 22,
       "protocol": "tls"
     },
     {
-      "name": "lly-sock5",
+      "name": "demo-socks5",
       "target_host": "127.0.0.1",
       "target_port": 11080,
       "allowed_peer_ids": ["phone-042", "admin-laptop"],
       "protocol": "tls"
     },
     {
-      "name": "lly-http-proxy",
+      "name": "demo-http-proxy",
       "target_host": "127.0.0.1",
       "target_port": 11081,
       "protocol": "tls"

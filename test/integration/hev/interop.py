@@ -154,11 +154,11 @@ def exercise(args, tmp, stack):
         else:
             config["certificate"]["business_ca_file"] = prefix + "client_ca.pem"
             config["server"]["host"] = LOCAL
-            config["services"] = [s for s in config["services"] if name == "producer" and s["name"] == "lly-sock5"]
+            config["services"] = [s for s in config["services"] if name == "producer" and s["name"] == "demo-socks5"]
             if name == "producer":
                 config["services"][0]["allowed_peer_ids"] = ["test-consumer"]
             else:
-                config["forwards"] = [dict(service="lly-sock5", protocol="tls", peer_id="test-producer",
+                config["forwards"] = [dict(service="demo-socks5", protocol="tls", peer_id="test-producer",
                                            listen_address=LOCAL, listen_port=1080)]
         (tmp / (name + ".json")).write_text(json.dumps(config))
         proc = start(name, args.build / role / ("relayweave-" + role), name + ".json")

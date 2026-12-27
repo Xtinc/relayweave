@@ -1,6 +1,5 @@
 #include "proxy_config.h"
-#include "message.h"
-#include <asio/ip/address.hpp>
+#include "config_check.h"
 
 const char *proxy_protocol_name(ProxyProtocol protocol) noexcept
 {
@@ -24,15 +23,11 @@ ProxyConfig load_proxy_config(const std::filesystem::path &path)
     result.udp_max_targets = static_cast<std::size_t>(
         optional_unsigned(proxy, "udp_max_targets", result.udp_max_targets, 1, 4096, "proxy"));
     result.udp_target_timeout = optional_duration(proxy, "udp_target_timeout_ms", result.udp_target_timeout, "proxy");
-    const auto load_listener = [](ProxyListenerConfig &listener, const njson &value, std::string_view name) {
+    ListenerSet listeners;
+    const auto load_listener = [&](ProxyListenerConfig &listener, const njson &value, std::string_view name) {
         listener.address = required_string(value, "address", name);
         listener.port = required_port(value, "port", name);
-        asio::error_code error;
-        static_cast<void>(asio::ip::make_address(listener.address, error));
-        if (error)
-        {
-            throw std::runtime_error(std::string(name) + ".address must be a numeric IP address");
-        }
+        listeners.add(listener.address, listener.port, std::string(name) + ".address");
     };
     if (root.contains("socks5"))
     {
@@ -70,15 +65,6 @@ ProxyConfig load_proxy_config(const std::filesystem::path &path)
     if (!result.socks5.port && !result.http.port)
     {
         throw std::runtime_error("at least one proxy listener is required");
-    }
-    if (result.socks5.port == result.http.port)
-    {
-        const auto socks = asio::ip::make_address(result.socks5.address);
-        const auto http = asio::ip::make_address(result.http.address);
-        if (socks == http || socks.is_unspecified() || http.is_unspecified())
-        {
-            throw std::runtime_error("socks5 and http listener addresses overlap");
-        }
     }
     initialize_logger_config(root);
     return result;

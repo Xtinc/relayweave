@@ -36,6 +36,10 @@ if(NOT WIN32)
         RENAME node.json
         COMPONENT node
     )
+    install(FILES node.slave.example.json
+        DESTINATION usr/share/relayweave-node
+        COMPONENT node
+    )
     install(FILES "${PROJECT_SOURCE_DIR}/revoked.example.json"
         DESTINATION usr/share/relayweave-node
         COMPONENT node

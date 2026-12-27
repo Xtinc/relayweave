@@ -52,7 +52,7 @@ struct ControlNodeConfig
 {
     std::string address;
     std::uint16_t port = 0;
-    std::size_t max_connections = 1024;
+    std::size_t max_connections = config::max_connection_count;
     std::size_t max_services = 256;
     std::size_t max_services_per_session = 16;
     std::string dashboard_admin_id;
@@ -63,7 +63,7 @@ struct StreamNodeConfig
 {
     std::string address;
     std::uint16_t port = 0;
-    std::size_t max_setup_connections = 1024;
+    std::size_t max_setup_connections = config::max_connection_count;
     std::size_t max_relays = 1024;
     std::chrono::steady_clock::duration setup_timeout = std::chrono::seconds(10);
     TrafficLimitConfig traffic;

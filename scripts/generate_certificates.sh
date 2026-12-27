@@ -5,6 +5,11 @@ export LC_ALL=C
 
 die() { echo "$*" >&2; exit 1; }
 ask() {
+    if [[ -n "$manifest" ]]; then
+        ((${#answers[@]} > index)) || die "Incomplete manifest"
+        REPLY=${answers[index++]}
+        return
+    fi
     read -r -p "$1: " REPLY || die "End of input; cancelled."
     REPLY=${REPLY:-${2:-}}
 }
@@ -22,12 +27,13 @@ read_days() {
     while true; do
         ask "$1 [$2]" "$2"
         [[ "$REPLY" =~ ^[1-9][0-9]{0,4}$ ]] && ((REPLY <= 36500)) && return
-        echo "Please enter an integer from 1 to 36500." >&2
+        invalid "Please enter an integer from 1 to 36500."
     done
 }
 read_password() {
     local name=$1 confirmation
     [[ -z "${!name:-}" ]] || return 0
+    [[ -z "$manifest" ]] || die "Manifest signing requires $name in the environment."
     while true; do
         read -r -s -p "$2: " REPLY || die "End of input; cancelled."
         echo >&2
@@ -66,96 +72,6 @@ print(",".join(names))
 PYTHON
 }
 
-if [[ $# -gt 0 ]]; then
-    echo "Usage: bash $0"
-    echo "Interactively generate Node, Agent and Dashboard certificate bundles and an offline CA backup; supports CA reuse and renewal."
-    [[ $# == 1 && "$1" == --help ]] && exit 0
-    exit 2
-fi
-for tool in openssl tar zip gpg date sort python3; do
-    command -v "$tool" >/dev/null || die "Required command not found: $tool"
-done
-
-while true; do
-    ask "1) Create new CAs  2) Reuse a CA backup [1]" 1
-    [[ "$REPLY" == 1 || "$REPLY" == 2 ]] && break
-done
-mode=$REPLY
-backup=
-if [[ "$mode" == 2 ]]; then
-    ask "Path to latest offline ca-backup.tar.gz.gpg"
-    [[ -f "$REPLY" ]] || die "CA backup not found."
-    backup=$(realpath -- "$REPLY")
-fi
-default_output="./relayweave-certificates-$(date +%Y%m%d-%H%M%S)"
-ask "Output directory (must not exist)[$default_output]" "$default_output"
-output_dir=$(realpath -ms -- "$REPLY")
-[[ ! -e "$output_dir" && ! -L "$output_dir" ]] || die "Refusing to overwrite existing output directory: $output_dir"
-ca_days=3650
-if [[ "$mode" == 1 ]]; then
-    read_days "CA validity in days" 3650
-    ca_days=$REPLY
-fi
-read_days "Node certificate validity in days" 365
-leaf_days=$REPLY
-
-id_pattern='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
-declare -A nodes=()
-while true; do
-    ask "Node ID (leave blank to finish)"
-    [[ -n "$REPLY" ]] || break
-    node_id=$REPLY
-    [[ "$node_id" != all && "$node_id" =~ $id_pattern ]] || { echo "Invalid Node ID." >&2; continue; }
-    [[ ! -v 'nodes[${node_id,,}]' ]] || { echo "Duplicate Node ID." >&2; continue; }
-    ask "IP addresses/DNS names for $node_id (comma-separated, include 127.0.0.1 for local Dashboard access)"
-    if ! sans=$(node_sans "$REPLY"); then
-        echo "Invalid or duplicate addresses; add this Node again." >&2
-        continue
-    fi
-    nodes[${node_id,,}]="$node_id $sans"
-done
-
-declare -A clients=()
-while true; do
-    ask "Device ID (leave blank to finish)"
-    [[ -n "$REPLY" ]] || break
-    id=$REPLY
-    [[ "$id" =~ $id_pattern ]] || die "Invalid device ID."
-    [[ ! -v 'clients[${id,,}]' ]] || die "Duplicate device ID."
-    ask "Role (consumer/producer/agent/dashboard)"
-    role=$REPLY
-    case "$role" in
-    consumer|producer|agent|dashboard) ;;
-    *) die "Invalid device role." ;;
-    esac
-    read_days "Certificate validity for $id in days" 365
-    clients[${id,,}]="$id $role $REPLY"
-done
-((${#nodes[@]} + ${#clients[@]})) || die "No identities requested."
-echo "Output: $output_dir"
-for node in "${nodes[@]}"; do
-    echo "Node (id SAN): $node ($leaf_days days)"
-done
-for client in "${clients[@]}"; do
-    echo "Device (id role days): $client"
-done
-echo "Each device receives a NEW key. Reissuing an ID does not revoke earlier certificates."
-yes_no "Proceed with generation?" || exit 0
-mkdir -p -- "$(dirname -- "$output_dir")"
-work_dir=$(mktemp -d "$(dirname -- "$output_dir")/.generate-certificates.XXXXXX")
-cleanup() {
-    unset PROXY_SERVER_CA_PASSWORD PROXY_CLIENT_CA_PASSWORD
-    rm -rf -- "$work_dir"
-}
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-read_password PROXY_SERVER_CA_PASSWORD "Server CA password"
-read_password PROXY_CLIENT_CA_PASSWORD "Client CA password"
-export PROXY_SERVER_CA_PASSWORD PROXY_CLIENT_CA_PASSWORD
-cd "$work_dir"
-mkdir gnupg
-# Reuse the Server CA passphrase for the outer archive. Never put it in argv.
 backup_gpg() {
     gpg --no-options --homedir "$work_dir/gnupg" --batch --no-autostart \
         --no-symkey-cache --s2k-count 65011712 --pinentry-mode loopback \
@@ -176,8 +92,6 @@ new_key() {
 sign_leaf() {
     local kind=$1 name=$2 purpose=$3 san=$4 days=$5
     local key=$kind.key certificate=$kind.pem ca=$kind-ca password=PROXY_${kind^^}_CA_PASSWORD
-    openssl x509 -in "$ca.pem" -checkend "$((days * 86400))" -noout ||
-        die "CA expires too soon; shorten the new certificate validity."
     new_key "$key"
     openssl req -new -sha256 -batch -key "$key" -out leaf.csr -subj "/CN=$name"
     cat >leaf.ext <<EOF
@@ -188,6 +102,8 @@ subjectKeyIdentifier=hash
 authorityKeyIdentifier=keyid,issuer
 subjectAltName=$san
 EOF
+    openssl x509 -in "$ca.pem" -checkend "$((days * 86400))" -noout ||
+        die "CA expires too soon; shorten the new certificate validity."
     openssl x509 -req -in leaf.csr -CA "$ca.pem" -CAkey "$ca.key" \
         -passin "env:$password" -set_serial "0x$(openssl rand -hex 16)" \
         -days "$days" -sha256 -extfile leaf.ext -out "$certificate"
@@ -197,7 +113,176 @@ EOF
 }
 
 ca_files=(server-ca.pem server-ca.key client-ca.pem client-ca.key issued.json)
+invalid() {
+    [[ -z "$manifest" ]] || die "$1"
+    echo "$1" >&2
+}
+ledger_summary() {
+    python3 - "$1" "$2" "$inspect" <<'PYTHON'
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+import json, pathlib, re, sys
+
+records = json.loads(pathlib.Path(sys.argv[1]).read_text())
+if not isinstance(records, list):
+    sys.exit("Invalid issued.json")
+known = {}
+now = datetime.now(timezone.utc)
+print("issued.json records client issuance history only; excludes Nodes and does not reflect revocation status.")
+for row in records:
+    device, role = row["id"], row["role"]
+    if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", device)
+            or role not in ("consumer", "producer", "agent", "dashboard")
+            or known.setdefault(device.lower(), (device, role)) != (device, role)
+            or not re.fullmatch("[0-9a-f]{64}", row["fingerprint"])):
+        sys.exit("Invalid or conflicting issued.json entry")
+    expires = parsedate_to_datetime(row["not_after"])
+    days = (expires - now).days
+    if not sys.argv[2] or (expires - now).total_seconds() <= int(sys.argv[2]) * 86400:
+        print(f"{device} role={role} days={days} expires={expires.isoformat()} sha256={row['fingerprint']}")
+print(f"{len(records)} certificates, {len(known)} devices")
+if not sys.argv[3]:
+    with open("known", "w") as out:
+        for device, role in known.values():
+            print(device, role, file=out)
+PYTHON
+}
+declare -A ca_expiry=()
+check_authorities() {
+    for kind in server client; do
+        password="PROXY_${kind^^}_CA_PASSWORD"
+        check_pair "$kind-ca.pem" "$kind-ca.key" "env:$password"
+        [[ "$(openssl x509 -in "$kind-ca.pem" -noout -ext basicConstraints)" == *CA:TRUE* ]] ||
+            die "$kind-ca.pem is not a CA certificate."
+        openssl verify -check_ss_sig -CAfile "$kind-ca.pem" "$kind-ca.pem"
+        expiry=$(openssl x509 -in "$kind-ca.pem" -enddate -noout)
+        ca_expiry[$kind]=$(date -d "${expiry#notAfter=}" +%s)
+        echo "$kind CA remaining days: $(((ca_expiry[$kind] - EPOCHSECONDS) / 86400))"
+    done
+}
+
+manifest=
+inspect=
+filter=
+mode=2
+backup=
+if [[ $# == 2 && $1 == --manifest ]]; then
+    manifest=$(realpath -- "$2")
+    plan=$(python3 - "$manifest" <<'PYTHON'
+import json, sys
+
+def fields(obj, allowed, required=()):
+    if not isinstance(obj, dict) or obj.keys() - set(allowed) or set(required) - obj.keys():
+        sys.exit("Unexpected or missing manifest field")
+
+def string(value):
+    if not isinstance(value, str) or not value or any(c in value for c in "\r\n\0"):
+        sys.exit("Expected nonempty single-line string")
+    return value
+
+def days(value):
+    if type(value) is not int:
+        sys.exit("Expected integer validity in days")
+    return value
+
+with open(sys.argv[1]) as source:
+    spec = json.load(source)
+fields(spec, ("output", "backup", "ca_days", "node_days", "nodes", "devices"), ("output",))
+if "backup" in spec and "ca_days" in spec:
+    sys.exit("Cannot change CA validity during reuse")
+if not all(isinstance(spec.get(k, []), list) for k in ("nodes", "devices")):
+    sys.exit("Expected nodes and devices arrays")
+if "backup" in spec:
+    print("2")
+    print(string(spec["backup"]))
+else:
+    print("1")
+print(string(spec["output"]))
+if "backup" not in spec:
+    print(days(spec.get("ca_days", 3650)))
+print(days(spec.get("node_days", 365)))
+for node in spec.get("nodes", []):
+    fields(node, ("id", "sans"), ("id", "sans"))
+    if not isinstance(node["sans"], list) or not node["sans"] or any("," in string(v) for v in node["sans"]):
+        sys.exit("Expected a list of individual SANs")
+    print(string(node["id"]))
+    print(",".join(node["sans"]))
+print()
+for device in spec.get("devices", []):
+    fields(device, ("id", "role", "days"), ("id", "role"))
+    print(string(device["id"]))
+    print(string(device["role"]))
+    print(days(device.get("days", 365)))
+print()
+print("y")
+PYTHON
+    )
+    mapfile -t answers <<< "$plan"
+    index=0
+elif [[ $# -ge 2 && $1 == --inspect ]]; then
+    inspect=$(realpath -- "$2")
+    shift 2
+    if (( $# )); then
+        [[ $# == 2 && $1 == --days && $2 =~ ^[0-9]{1,5}$ ]] || die "Expected --days N"
+        filter=$2
+    fi
+elif (( $# )); then
+    echo "Usage: bash $0 [--manifest FILE | --inspect issued.json|ca-backup.tar.gz.gpg [--days N]]"
+    [[ $# == 1 && $1 == --help ]] && exit 0
+    exit 2
+fi
+required_tools=(python3)
+if [[ -z "$inspect" ]]; then
+    required_tools+=(openssl tar zip gpg date sort)
+elif [[ "$inspect" != *.json ]]; then
+    required_tools+=(tar gpg sort)
+fi
+for tool in "${required_tools[@]}"; do
+    command -v "$tool" >/dev/null || die "Required command not found: $tool"
+done
+
+if [[ -z "$inspect" ]]; then
+    while true; do
+        ask "1) Create new CAs  2) Reuse a CA backup [1]" 1
+        [[ "$REPLY" == 1 || "$REPLY" == 2 ]] && break
+    done
+    mode=$REPLY
+    if [[ "$mode" == 2 ]]; then
+        ask "Path to latest offline ca-backup.tar.gz.gpg"
+        [[ -f "$REPLY" ]] || die "CA backup not found."
+        backup=$(realpath -- "$REPLY")
+    fi
+    default_output="./relayweave-certificates-$(date +%Y%m%d-%H%M%S)"
+    ask "Output directory (must not exist)[$default_output]" "$default_output"
+    output_dir=$(realpath -ms -- "$REPLY")
+    [[ ! -e "$output_dir" && ! -L "$output_dir" ]] || die "Refusing to overwrite existing output directory: $output_dir"
+    if [[ "$mode" == 1 ]]; then
+        read_days "CA validity in days" 3650
+        ca_days=$REPLY
+    fi
+    parent=$(dirname -- "$output_dir")
+    mkdir -p -- "$parent"
+elif [[ "$inspect" == *.json ]]; then
+    ledger_summary "$inspect" "$filter"
+    exit 0
+else
+    parent=${TMPDIR:-/tmp}
+    backup=$inspect
+fi
+work_dir=$(mktemp -d "$parent/.generate-certificates.XXXXXX")
+cleanup() {
+    unset PROXY_SERVER_CA_PASSWORD PROXY_CLIENT_CA_PASSWORD
+    rm -rf -- "$work_dir"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+cd "$work_dir"
+mkdir gnupg
+declare -A history=()
 if [[ "$mode" == 2 ]]; then
+    read_password PROXY_SERVER_CA_PASSWORD "Server CA password"
+    export PROXY_SERVER_CA_PASSWORD
     backup_gpg --output ca-backup.tar.gz --decrypt "$backup" || die "Cannot decrypt CA backup."
     backup=ca-backup.tar.gz
     members=$(tar -tzf "$backup") || die "Cannot read CA backup."
@@ -207,9 +292,92 @@ if [[ "$mode" == 2 ]]; then
     while IFS= read -r entry; do
         [[ "$entry" == -* ]] || die "CA backup must contain only regular files."
     done <<< "$types"
+    if [[ -n "$inspect" ]]; then
+        tar -xOzf "$backup" issued.json > issued.json
+        ledger_summary issued.json "$filter"
+        exit 0
+    fi
     tar -xzf "$backup" --no-same-owner --no-same-permissions
+    read_password PROXY_CLIENT_CA_PASSWORD "Client CA password"
+    export PROXY_CLIENT_CA_PASSWORD
+    check_authorities
+    echo "Certificates expiring within 30 days (including expired):"
+    ledger_summary issued.json 30
+    while read -r id role; do
+        history[${id,,}]="$id $role"
+    done < known
 else
     echo '[]' > issued.json
+fi
+valid_lifetime() {
+    if [[ "$mode" == 1 ]]; then
+        (( $2 < ca_days ))
+    else
+        (( EPOCHSECONDS + $2 * 86400 < ca_expiry[$1] ))
+    fi
+}
+read_days "Node certificate validity in days" 365
+leaf_days=$REPLY
+
+id_pattern='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+declare -A nodes=()
+while true; do
+    ask "Node ID (leave blank to finish)"
+    [[ -n "$REPLY" ]] || break
+    node_id=$REPLY
+    [[ "$node_id" != all && "$node_id" =~ $id_pattern ]] || { invalid "Invalid Node ID."; continue; }
+    [[ ! -v 'nodes[${node_id,,}]' ]] || { invalid "Duplicate Node ID."; continue; }
+    ask "IP addresses/DNS names for $node_id (comma-separated, include 127.0.0.1 for local Dashboard access)"
+    if ! sans=$(node_sans "$REPLY"); then
+        invalid "Invalid or duplicate addresses; add this Node again."
+        continue
+    fi
+    while (( ! ${#nodes[@]} )) && ! valid_lifetime server "$leaf_days"; do
+        invalid "CA expires too soon; shorten the new certificate validity."
+        read_days "Node certificate validity in days" 365
+        leaf_days=$REPLY
+    done
+    nodes[${node_id,,}]="$node_id $sans"
+done
+
+declare -A clients=()
+while true; do
+    ask "Device ID (leave blank to finish)"
+    [[ -n "$REPLY" ]] || break
+    id=$REPLY
+    [[ "$id" =~ $id_pattern ]] || { invalid "Invalid device ID."; continue; }
+    [[ ! -v 'clients[${id,,}]' ]] || { invalid "Duplicate device ID."; continue; }
+    ask "Role (consumer/producer/agent/dashboard)"
+    role=$REPLY
+    case "$role" in
+    consumer|producer|agent|dashboard) ;;
+    *) { invalid "Invalid device role."; continue; } ;;
+    esac
+    if [[ -v 'history[${id,,}]' && "${history[${id,,}]}" != "$id $role" ]]; then
+        invalid "Conflicting spelling or role for $id"
+        continue
+    fi
+    read_days "Certificate validity for $id in days" 365
+    if ! valid_lifetime client "$REPLY"; then
+        invalid "CA expires too soon; shorten the new certificate validity."
+        continue
+    fi
+    clients[${id,,}]="$id $role $REPLY"
+done
+((${#nodes[@]} + ${#clients[@]})) || die "No identities requested."
+echo "Output: $output_dir"
+for node in "${nodes[@]}"; do
+    echo "Node (id SAN): $node ($leaf_days days)"
+done
+for client in "${clients[@]}"; do
+    echo "Device (id role days): $client"
+done
+echo "Each device receives a NEW key. Reissuing an ID does not revoke earlier certificates."
+yes_no "Proceed with generation?" || exit 0
+if [[ "$mode" == 1 ]]; then
+    read_password PROXY_SERVER_CA_PASSWORD "Server CA password"
+    read_password PROXY_CLIENT_CA_PASSWORD "Client CA password"
+    export PROXY_SERVER_CA_PASSWORD PROXY_CLIENT_CA_PASSWORD
     for kind in server client; do
         password="PROXY_${kind^^}_CA_PASSWORD"
         new_key "$kind-ca.key" "$password"
@@ -218,15 +386,8 @@ else
             -addext "basicConstraints=critical,CA:TRUE" \
             -addext "keyUsage=critical,keyCertSign,cRLSign" -addext "subjectKeyIdentifier=hash"
     done
+    check_authorities
 fi
-for kind in server client; do
-    password="PROXY_${kind^^}_CA_PASSWORD"
-    check_pair "$kind-ca.pem" "$kind-ca.key" "env:$password"
-    [[ "$(openssl x509 -in "$kind-ca.pem" -noout -ext basicConstraints)" == *CA:TRUE* ]] ||
-        die "$kind-ca.pem is not a CA certificate."
-    openssl verify -check_ss_sig -CAfile "$kind-ca.pem" "$kind-ca.pem"
-done
-
 mkdir -p packages/private packages/deploy
 chmod 644 server-ca.pem client-ca.pem
 for node in "${nodes[@]}"; do
@@ -262,11 +423,8 @@ import json, pathlib, sys
 
 ledger = pathlib.Path("issued.json")
 records = json.loads(ledger.read_text())
-known = {row["id"].lower(): (row["id"], row["role"]) for row in records}
 for client in sys.argv[1:]:
     device, role, _ = client.split()
-    if known.get(device.lower(), (device, role)) != (device, role):
-        sys.exit(f"Conflicting spelling or role for {device}")
     serial, start, end, digest = [line.split("=", 1)[1] for line in
                                   pathlib.Path(device + ".details").read_text().splitlines()]
     records.append(dict(id=device, role=role, serial=serial, not_before=start, not_after=end,

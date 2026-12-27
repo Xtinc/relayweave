@@ -46,10 +46,7 @@ and expiration both seek each series' primary-key timestamp range. Size-based
 trimming removes the oldest samples per series, retaining each series' latest
 point until it expires. Location cache tables also use `WITHOUT ROWID`.
 Raw sampling frequency and timestamp precision are unchanged.
-When upgrading from the old schema, stop the old dashboard and remove its
-database and WAL/SHM files before deploying the new dashboard. Startup opens the
-database and creates any missing tables using this schema; it contains no old
-schema detection or migration. New history survives normal restarts.
+See [operations and history migration](#4-运维与历史迁移) for SQLite compatibility, backups and disabling public IP lookups.
 
 ## Protocol summary (from the C++ source)
 
@@ -59,13 +56,7 @@ schema detection or migration. New history survives normal restarts.
   server against `server-ca.pem`. The Dashboard passes `certificate.server_name`
   to Python TLS for identity verification, falling back to `server.host` when
   the setting is empty or omitted. The C++ Agent always verifies `server.host`.
-- **Frame**: `struct { uint32_be length; uint8_t payload[length]; }`, length in
-  `[1, 64 KiB]`.
-- **Payload**: CBOR object `{"command": str, "params": obj?}` (nlohmann::json
-  `to_cbor`).
-- **Heartbeat**: the Node sends `ping` every `heartbeat_interval_ms` (5s by default).
-  Each complete inbound frame refreshes its `heartbeat_timeout_ms` deadline
-  (30s by default, 20s in the example). The client replies `pong` to each `ping`.
+- See [WireMessage framing and fragmentation](../docs/RelayWeave设计.md#351-wiremessage-帧结构与分片机制) for the CBOR wire format. The Dashboard replies to Node heartbeats with `pong`.
 - The Dashboard reconnects after three times the longer of the poll interval
   and handshake timeout (15s by default) without a valid message or accepted
   fragment. Partial frames and discarded fragments do not reset this timer.
@@ -112,12 +103,7 @@ schema detection or migration. New history survives normal restarts.
     Node queue delays, and directed ICMP link summaries with `quality:{cost,confidence,usable}`. The protocol layer assembles
     the message before the Dashboard replaces its current topology data.
 
-Large messages use consecutive CBOR fragment envelopes
-`{"__fragment": [page_index, page_count, bytes]}` with a maximum 65472-byte chunk.
-The TCP receiver uses one ordered assembly buffer. A final page with missing
-predecessors discards the message while leaving the connection usable; no
-reordering cache, message IDs, or assembly timers are needed. Node, Agent, and
-Dashboard must be upgraded together; the former business pagination fields are removed.
+Upgrade the Node, Agent and Dashboard together as described in the [upgrade guide](../docs/RelayWeave打包与安装.md#61-协议与配置迁移边界).
 
 ## Topology collection and page content
 
@@ -138,7 +124,7 @@ unknown link health independently of that metric. Select a cell to open both lin
 Services shows the five busiest groups above the registrations. Filter registrations
 by client activity or offline status. Events provides the searchable journal.
 Agents (`/#agents`) lists online connections in pages of 12. Search by device,
-node or peer, filter by expiry, and open a row’s details to inspect the fingerprint.
+certificate role, node or peer, filter by expiry, and open a row’s details to inspect the fingerprint.
 Authorized Dashboards also provide device and certificate controls on this page.
 The Node picker belongs to the queue chart; the header identifies the collection
 entry. The map shows established TCP/TLS/UDP/DTLS businesses, independently of the
@@ -450,7 +436,7 @@ cpack --config build/CPackConfig.cmake -G DEB -D CPACK_COMPONENTS_ALL=dashboard
 
 Dashboard 采集进程使用独立的 `dashboard` 角色证书。离线签发的 `deploy/dashboard-monitor.zip` 含 `server-ca.pem`、`client.pem`、`client.key`。发布网页的 Agent 另用自己的 `producer` 或 `agent` 角色证书。
 
-节点状态必须包含正整数 `revocation_version` 和 `agents`，每个已验证的在线 Agent 控制连接提供 `id`、`fingerprint`、`peer`、`connected_at` 和 `expires_at`，时间为 Unix 秒。设备表按接入节点展示，30 天内提醒，7 天内突出显示。连接和到期时间独立校验，即使同秒或时钟偏差导致时间倒置，仍保留节点快照，按到期时间显示 `Expired`。列表排除 Dashboard 和已断开的节点，未入库，不推断多跳流量归属。
+设备表显示[在线 Agent 证书身份](../docs/RelayWeave设计.md#612-控制身份)。到期前 30 天提醒，7 天内突出显示。设备列表不写入历史库。
 
 与其他 Deb 随附的部署工具一致，必须通过参数指定操作，不读取交互输入或请求确认。缺少操作参数时显示用法并退出，`--help` 查看参数。校验并安装证书，然后手动启动服务：
 
@@ -463,9 +449,7 @@ curl http://127.0.0.1:5000/api/health
 
 安装和更新使用同一条命令；更新后执行 `sudo systemctl restart relayweave-dashboard` 加载。证书操作不修改 JSON，也不启动、停止或重启服务。`--remove-certs` 备份并移除证书，`--cert-dir DEST` 可自定义目标目录，配置中的路径须同步调整。默认安装到独立的 `/etc/relayweave/dashboard-certs/`，目录为 `root:relayweave-dashboard`、`0750`，公钥证书为 `0644`，私钥为 `0640`。同机 Agent 仍使用自己的证书目录和权限。示例 JSON 中的 `dashboard-certs/` 相对于 `dashboard.json` 所在目录，原有绝对路径也可使用。
 
-工具默认只检查文件清单、非空和目标路径，不依赖系统 `openssl`；客户端证书内容由签发端验证。显式添加 `--verify-certs` 可使用系统 `openssl` 检查有效期、用途和私钥匹配，与 Agent 一致。覆盖或移除前备份到 `/var/backups/relayweave/dashboard-<UTC时间>-<随机后缀>/`，失败时尝试恢复。源码中用 `bash scripts/provision_relayweave.sh dashboard ...` 调用相同流程。`--dry-run` 不修改文件或服务，也不检查安装后的权限和采集连接。
-
-同时部署证书和配置可使用 `--cert-dir SOURCE --config FILE [--dry-run] [--start|--restart]`。启用 `--verify-certs` 且输入目录额外带有 `client-ca.pem` 时，验证签发链但不安装该文件。此接口把配置原样安装到 `/etc/relayweave/dashboard.json`，权限为 `root:relayweave-dashboard`、`0640`，证书安装到上述默认目录；不会重写 JSON 中的路径。仅此完整部署接口支持 `--start` 启用并启动服务、`--restart` 重启已运行的服务。
+[组合部署、备份与回滚](../docs/RelayWeave打包与安装.md#一次部署配置证书和清单)也适用于看板。目录部署使用 `--cert-dir SOURCE --config FILE`，启用 `--verify-certs` 时可额外提供 `client-ca.pem` 验证签发链，该文件不会安装。
 
 服务使用单进程 Waitress，HTTP 固定监听 `127.0.0.1`，默认端口 `5000`。无需开放公网端口。`/api/health` 返回 HTTP 200 表示 HTTP 服务可用。健康检查只读取内存中的连接状态、节点成员和报告轮次，不查询 SQLite 历史数据。只有控制连接在线，且入口节点和其他已知节点都在当前连接最近三轮内返回过有效状态报告时，JSON 的 `ok` 才为真。重连后需要重新收到报告。
 
@@ -530,7 +514,7 @@ Dashboard、Agent 和 Node 分别由自己的 systemd unit 管理，不绑定彼
 
 只读看板隐藏管理按钮，监控继续运行。管理接口返回 JSON 错误说明。HTTP 400 表示输入无效，403 表示禁止访问，409 表示版本或策略冲突，502 表示收到无效清单，503 表示控制连接不可用或 Master 保存失败。保存失败时 Master 保留原清单。
 
-打开 **Agents**，有权限时会自动加载 **Access Restrictions**。点击 **Add restriction**，选择设备 ID 或指纹，点击 **Review** 并确认。也可从在线设备右侧的 **⋯** 打开详情后操作。禁用的设备 ID 和吊销的证书指纹合计最多 960 条。达到上限后仍可解除限制。确认框显示操作范围，吊销与恢复时展示完整 SHA-256 指纹。在线吊销自动携带设备 ID，手动吊销离线证书时请按签发台账填写设备 ID。Master 将两者一起写入清单，刷新或重启后仍可查看。旧记录没有对应信息时显示 **Unknown device**。清单底部显示已同步节点数，展开 **Versions** 查看已加载的清单版本和各节点上报的版本。检测到 Master 上报了更新版本时，点击 **Refresh** 更新清单。多人同时操作时，过期提交会返回最新清单。详见[吊销与应急恢复](../docs/证书制作与部署.md#4-通过-dashboard-管理吊销)。
+打开 **Agents → Access Restrictions → Add restriction**，选择设备 ID 或指纹，点击 **Review** 并确认。在线设备也可从右侧 **⋯** 操作。离线证书请按签发台账填写设备 ID。展开 **Versions** 查看各节点清单版本，提交超时或冲突时先用 **Refresh** 核对最新结果。清单上限、规则范围及应急恢复见[吊销说明](../docs/证书制作与部署.md#4-通过-dashboard-管理吊销)。
 
 ### 4. 运维与历史迁移
 
@@ -548,7 +532,28 @@ relayweave-dashboard /etc/relayweave/dashboard.json --database /var/lib/relaywea
 
 服务接收 SIGTERM 后停止 HTTP 服务，等待已接纳的 Flask 页面/API 处理结束，再结束采集和位置查询线程并关闭 SQLite。页面/API 均一次性生成响应，不使用流式数据库响应；重启时底层 HTTP 连接可能关闭，浏览器后续请求会重新连接。数据库位于 systemd `StateDirectory`，当前结构版本的数据库会在重启后保留，卸载软件包也不主动删除该目录。修改监听端口、采样间隔或历史容量时使用 `sudo systemctl edit relayweave-dashboard` 覆盖 `ExecStart`，再重启；端口变化时同步修改发布端 Agent 的目标端口。
 
-本次从旧结构升级时，先停止旧看板，直接删除 `/var/lib/relayweave-dashboard/history.sqlite3` 及同名 `-wal` / `-shm` 文件，再部署并启动新版；使用自定义 `--database` 时按实际路径删除。程序按新结构初始化缺失的表，不包含旧库识别、兼容迁移或自动重建逻辑。之后正常保存新采样，重启保留新历史。
+历史库使用 `PRAGMA user_version=1`。版本 0 且结构与现行库一致时自动补记版本号。旧结构或未来版本会拒绝启动，不自动删库。请停机备份实际数据库和同名 `-wal`、`-shm`，用匹配的软件读取原库，或将 `--database` 指向新路径开始重新采样。新库不会导入原历史。
+
+默认开启公网 IP 地理查询，向 ipapi.co 发送公网地址，并从 opensource.unicc.org 下载国家位置数据。需要禁止此类外部请求时，给命令行加 `--disable-ip-lookup`。systemd 可用 `systemctl edit relayweave-dashboard` 添加以下覆盖并重启。关闭后位置线程不会启动，正常的 Node 监控连接仍会建立。
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/bin/relayweave-dashboard /etc/relayweave/dashboard.json --database /var/lib/relayweave-dashboard/history.sqlite3 --disable-ip-lookup
+```
+
+### 界面与排障
+
+| 英文控件或状态 | 中文含义和处理 |
+|---|---|
+| Online Agents / Certificate role | 在线设备及证书角色。与拓扑的业务角色 roles 分开，升级时同步更新 Node 和 Dashboard |
+| Expiring in 30 days / Expired | 即将到期 / 已过期。核对系统时钟、签发台账，安排续签 |
+| Read-only / Disconnected | 只读 / 连接断开。核对 Master、本机地址、dashboard_admin_id 与证书 ID；断线时检查 SAN、CA 和入口 |
+| Access Restrictions / Add restriction | 访问限制 / 新增限制。设备 ID 禁用该设备所有证书，指纹只吊销单张证书 |
+| Review / Refresh / Versions | 复核 / 刷新 / 查看节点清单版本。提交超时应先刷新，核对同步结果 |
+| Restore certificate / Unknown device | 恢复证书 / 未知设备。先用离线台账核对指纹归属 |
+
+可粘贴 64 位大小写十六进制、32 个冒号分隔字节，或带 `SHA256=`、`sha256 Fingerprint=` 前缀的上述格式。确认框显示 64 位小写指纹。控制面与持久化只接受规范值。
 
 ### 从源码运行
 
@@ -561,7 +566,7 @@ python3 -m venv /tmp/relayweave-dashboard-venv
   --database /path/to/state/history.sqlite3
 ```
 
-采集配置使用 `server`、`certificate`、`channel`，其中 `certificate` 必须指向本 Dashboard 的独立证书和私钥。未传入 `--database` 时，数据库默认位于程序目录下的 `dashboard.sqlite3`；systemd 服务通过该参数使用上述固定状态目录。`--http-port` 默认 5000，`--poll-interval` 默认 2 秒，`--max-db-bytes` 默认 50 MiB。HTTP 地址固定为 `127.0.0.1`，不再支持 `--bind` 和 `--debug`；已有自定义启动命令应删除这两个参数。
+采集配置使用 `server`、`certificate`、`channel`。可沿用 Agent 的配置格式，忽略发布和转发等专用字段。`certificate` 必须指向本 Dashboard 的独立证书和私钥。未传入 `--database` 时，数据库默认位于程序目录下的 `dashboard.sqlite3`；systemd 服务通过该参数使用上述固定状态目录。`--http-port` 默认 5000，`--poll-interval` 默认 2 秒，`--max-db-bytes` 默认 50 MiB。HTTP 地址固定为 `127.0.0.1`，不再支持 `--bind` 和 `--debug`；已有自定义启动命令应删除这两个参数。
 
 ### Python 版本与依赖
 

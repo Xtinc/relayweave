@@ -586,7 +586,7 @@ asio::awaitable<void> verify_public_queries(const std::shared_ptr<TLSChannel> &p
         {
             const auto status = co_await client_reply(monitor, CtrlCommand::ServerStatusReported);
             const auto &agents = status.params->at("agents");
-            require(!agents.empty() && agents[0].at("id") == "test-agent" &&
+            require(!agents.empty() && agents[0].at("id") == "test-agent" && agents[0].at("role") == "agent" &&
                         valid_fingerprint(agents[0].at("fingerprint").get<std::string>()) &&
                         status.params->at("revocation_version") == 1 &&
                         agents[0].at("expires_at") > agents[0].at("connected_at"), "Missing online Agent identity");

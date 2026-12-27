@@ -22,3 +22,9 @@ if(Python3_Interpreter_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         "$<TARGET_FILE:relayweave_node>" "$<TARGET_FILE:relayweave_agent>")
     set_tests_properties(device_identity PROPERTIES TIMEOUT 55 LABELS "end_to_end;integration;slow")
 endif()
+
+if(Python3_Interpreter_FOUND AND UNIX)
+    add_test(NAME config_preflight COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/preflight_test.py"
+        "$<TARGET_FILE:relayweave_node>" "$<TARGET_FILE:relayweave_agent>" "$<TARGET_FILE:relayweave_proxy>")
+    set_tests_properties(config_preflight PROPERTIES TIMEOUT 30 LABELS "deployment;unit")
+endif()

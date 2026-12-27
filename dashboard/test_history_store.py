@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from history_store import HISTORY_TABLES, HistoryStore, MAX_HISTORY_SECONDS
+from history_store import IncompatibleHistory, SCHEMA_VERSION, HISTORY_TABLES, HistoryStore, MAX_HISTORY_SECONDS
 
 
 
@@ -17,6 +17,40 @@ class HistoryStoreTest(unittest.TestCase):
         clock = patch("history_store._wall_time", return_value=6000.0)
         self.clock = clock.start()
         self.addCleanup(clock.stop)
+
+    def test_version_zero_upgrade_preserves_current_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "history.sqlite3"
+            store = HistoryStore(database)
+            store.append_queue("one", 12, 1, 2, 3)
+            self.assertEqual(store._connection.execute("PRAGMA user_version").fetchone(), (SCHEMA_VERSION,))
+            store._connection.execute("PRAGMA user_version=0")
+            store.close()
+            store = HistoryStore(database)
+            self.assertEqual(store._connection.execute("PRAGMA user_version").fetchone(), (SCHEMA_VERSION,))
+            self.assertEqual(store.queue_history("one", None)[0][0], 12)
+            store.close()
+
+    def test_incompatible_history_is_never_recreated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for version in (0, SCHEMA_VERSION, SCHEMA_VERSION + 1):
+                database = Path(directory) / f"old-{version}.sqlite3"
+                db = sqlite3.connect(database)
+                db.execute("CREATE TABLE node_queue_history(old TEXT)")
+                db.execute("INSERT INTO node_queue_history VALUES ('preserve')")
+                db.execute(f"PRAGMA user_version={version}")
+                db.commit()
+                db.close()
+                original = database.read_bytes()
+                with self.assertRaisesRegex(IncompatibleHistory, "back up"):
+                    HistoryStore(database)
+                self.assertEqual(database.read_bytes(), original)
+            database = Path(directory) / "future.sqlite3"
+            store = HistoryStore(database)
+            store._connection.execute(f"PRAGMA user_version={SCHEMA_VERSION + 1}")
+            store.close()
+            with self.assertRaises(IncompatibleHistory):
+                HistoryStore(database)
 
     def test_seven_day_retention_expires_both_tables_and_preserves_caches(self) -> None:
         self.clock.return_value = MAX_HISTORY_SECONDS + 100

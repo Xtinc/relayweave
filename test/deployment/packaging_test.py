@@ -69,11 +69,11 @@ include(cmake/Packaging.cmake)
                         ['dpkg-deb', '-f', str(package), 'Depends'], text=True).strip()
                     names = {item.strip().split()[0] for item in dependencies.split(',')}
                     if component == 'dashboard':
-                        self.assertEqual(names, {'systemd', 'unzip', 'adduser', 'python3', 'python3-flask',
+                        self.assertEqual(names, {'systemd', 'unzip', 'adduser', 'python3', 'python3-flask', 'openssl', 'python3-cryptography',
                                                  'python3-cbor2', 'python3-waitress'})
                     else:
                         self.assertEqual(names, {'systemd', 'libc6'} if component == 'proxy'
-                                         else {'systemd', 'libc6', 'unzip'})
+                                         else {'systemd', 'libc6', 'unzip', 'python3'})
                     contents = subprocess.check_output(['dpkg-deb', '--contents', str(package)], text=True)
                     self.assertNotIn('/usr/share/doc/', contents)
                     self.assertNotIn('requirements.txt', contents)
@@ -100,6 +100,7 @@ include(cmake/Packaging.cmake)
             expected = (ROOT / 'packaging' / 'dashboard' / 'relayweave-dashboard').read_bytes()
             self.assertEqual(installed_launcher.read_bytes(), expected.replace(b'\r\n', b'\n'))
             self.assertEqual(installed_launcher.stat().st_mode & 0o777, 0o755)
+            self.assertEqual((payload / 'usr/lib/relayweave/dashboard/VERSION').read_text().strip(), '1.0.4')
 
 
 class MaintainerScriptsTest(unittest.TestCase):

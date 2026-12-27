@@ -28,6 +28,10 @@ if(NOT WIN32)
         RENAME agent.json
         COMPONENT agent
     )
+    install(FILES agent.consumer.example.json agent.producer.example.json agent.dashboard.example.json
+        DESTINATION usr/share/relayweave-agent
+        COMPONENT agent
+    )
     install(FILES "${PROJECT_SOURCE_DIR}/revoked.example.json"
         DESTINATION usr/share/relayweave-agent
         COMPONENT agent
