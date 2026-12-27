@@ -866,12 +866,19 @@ function makeScale(domainMin, domainMax, rangeMin, rangeMax) {
   return (v) => rangeMin + ((v - domainMin) / span) * (rangeMax - rangeMin);
 }
 function historyGaps(history) {
-  const steps = history.slice(1).map((point, i) => point.t - history[i].t).filter((step) => step > 0).sort((a, b) => a - b);
-  const threshold = Math.max(15, (steps[Math.floor(steps.length / 2)] || 2) * 8);
-  return history.slice(1).flatMap((point, i) => point.t - history[i].t > threshold ? [{i}] : []);
+  const gaps = new Set();
+  if (history.length < 2) return gaps;
+  if ("gapBefore" in history[0]) {
+    history.forEach((p, i) => { if (p.gapBefore) gaps.add(i - 1); });
+  } else {
+    const steps = history.slice(1).map((p, i) => p.t - history[i].t);
+    const sorted = steps.filter(step => step > 0).sort((a, b) => a - b);
+    const threshold = Math.max(15, (sorted[Math.floor(sorted.length / 2)] || 2) * 8);
+    steps.forEach((step, i) => { if (step > threshold) gaps.add(i); });
+  }
+  return gaps;
 }
-function linePathGapped(pts, gaps, baseline) {
-  const gapIdx = new Set((gaps || []).map((g) => g.i));
+function linePathGapped(pts, gapIdx, baseline) {
   let line = "", area = "", segment = "";
   // Limit each tangent to the smaller adjacent slope. This keeps every
   // Bézier segment inside the sample range, including at peaks and gaps.
@@ -921,7 +928,7 @@ function niceCeil(v) {
   const mag = Math.pow(10, Math.floor(Math.log10(v)));
   return [1.5, 2, 3, 5, 10, 15].find((step) => step * mag > v) * mag;
 }
-function drawChart(svg, tipEl, history, series, fmtY, fmtAxisY, domain) {
+function drawChart(svg, tipEl, history, series, fmtY, fmtAxisY, domain, gaps = historyGaps(history)) {
   const isBandwidth = svg.id === "chart-bandwidth";
   let dataMax = 0, hasData = false;
   /* Update legend with Last + Avg / Peak */
@@ -964,7 +971,6 @@ function drawChart(svg, tipEl, history, series, fmtY, fmtAxisY, domain) {
   const yMin = 0, yMax = niceCeil(dataMax);
   const sx = makeScale(domain.start, domain.end, m.l, m.l + pw);
   const invert = makeScale(m.l, m.l + pw, domain.start, domain.end);
-  const gaps = historyGaps(history);
   const sy = makeScale(yMin, yMax, m.t + ph, m.t);
   const yticks = niceTicks(yMin, yMax, 4).filter((v, i, ticks) => !i || fmtAxisY(v) !== fmtAxisY(ticks[i - 1]));
   let parts = "";
@@ -1144,6 +1150,9 @@ function mergeSnapshot(previous, update) {
   if (!previous || update.history_mode !== "delta") return update;
   const previousNodes = new Map((previous.nodes || []).map((node) => [node.key, node]));
   const now = Number(update.now) || Date.now() / 1000;
+  // Drop expired samples before compaction can thin out individual nodes
+  // differently in a long-running live chart. A zoomed window stays fixed.
+  const trafficRange = chartViews["chart-bandwidth"] ? MAX_HISTORY_SECONDS : chartRanges["chart-bandwidth"];
   update.nodes = (update.nodes || []).map((node) => {
     const old = previousNodes.get(node.key);
     if (!old) return node;
@@ -1154,7 +1163,7 @@ function mergeSnapshot(previous, update) {
     const names = new Set([...Object.keys(oldTraffic), ...Object.keys(newTraffic)]);
     node.traffic_history = {};
     names.forEach((name) => {
-      const history = mergeHistory(oldTraffic[name], newTraffic[name], MAX_HISTORY_SECONDS, now);
+      const history = mergeHistory(oldTraffic[name], newTraffic[name], trafficRange, now);
       if (history.length || currentServices.has(name)) node.traffic_history[name] = history;
     });
     return node;
@@ -1215,7 +1224,7 @@ function createPager(navId, prefix, size, filters, renderList) {
   };
 }
 const eventPager = createPager("event-pages", "event", 12, ["event-node", "event-search"], renderEvents);
-const servicePager = createPager("service-pagination", "service-page", 10, ["svc-search"], renderServices);
+const servicePager = createPager("service-pagination", "service-page", 10, ["svc-search", "svc-activity"], renderServices);
 
 /* Alerts & Events */
 const eventLevels = {info: "Info", warn: "Warning", error: "Error"};
@@ -1326,14 +1335,19 @@ $("event-list").addEventListener("click", async (event) => {
   }
 });
 
-function renderEvents(data) {
-  const events = data.events || [];
-  const picker = $("event-node"), selected = picker.value;
-  const names = [...new Set([...data.nodes.map(nodeName), ...events.map((e) => e.node_id), selected].filter(Boolean))].sort();
+function nodeFilterValue(picker, nodes, events = []) {
+  const selected = picker.value;
+  const names = [...new Set([...nodes.map(nodeName), ...events.map(e => e.node_id), selected].filter(Boolean))].sort();
   const options = '<option value="">All nodes</option>' + names.map((name) =>
     `<option value="${escapeAttribute(name)}">${escapeText(name)}</option>`
   ).join("");
   if (updateMarkup(picker, options)) picker.value = selected;
+  return selected;
+}
+
+function renderEvents(data) {
+  const events = data.events || [];
+  const selected = nodeFilterValue($("event-node"), data.nodes, events);
   const query = $("event-search").value.trim().toLowerCase(), level = levelPills.querySelector('[aria-pressed="true"]').dataset.level;
   const matches = events.filter((e) =>
     (!selected || selected === e.node_id)
@@ -1470,9 +1484,53 @@ $("rank-by").onchange = () => { if (currentData) renderRanks(currentData.nodes);
 $("matrix-metric").onchange = () => { if (currentData) renderMatrix(currentData.flow_map); };
 
 /* Cluster aggregate bandwidth & KPI summary */
-function clusterRates(nodes, domain) {
+function clusterRounds(sources, domain, step) {
+  const reports = [];
+  for (const node of sources) {
+    // All services in a node report share one timestamp, including legacy data.
+    const byTime = new Map();
+    for (const history of Object.values(node.traffic_history || {})) {
+      for (const p of history) {
+        if (p.t < domain.start || p.t > domain.end) continue;
+        const report = byTime.get(p.t) || {t: p.t, key: node.key, rx: 0, tx: 0};
+        report.rx += p.rx_bps;
+        report.tx += p.tx_bps;
+        byTime.set(p.t, report);
+      }
+    }
+    for (const report of byTime.values()) reports.push(report);
+  }
+
+  // New samples have identical round timestamps. Older databases used arrival
+  // times. Allow skew from the first reply, never two reports from one node.
+  const tolerance = step * 0.75;
+  reports.sort((a, b) => a.t - b.t);
+  const points = [];
+  for (let i = 0; i < reports.length;) {
+    const t = reports[i].t;
+    const seen = new Set();
+    let rx = 0, tx = 0;
+    while (i < reports.length) {
+      const report = reports[i];
+      if (report.t - t > tolerance || seen.has(report.key)) break;
+      seen.add(report.key);
+      rx += report.rx;
+      tx += report.tx;
+      i++;
+    }
+    const complete = seen.size === sources.length;
+    // An entirely missed poll has no partial report to break the line.
+    const gapBefore = points.length > 0 && t - points.at(-1).t > 1.5 * step;
+    points.push({t, rx_bps: complete ? rx : null, tx_bps: complete ? tx : null, gapBefore});
+  }
+  return points;
+}
+function clusterRates(nodes, domain, interval = POLL_MS / 1000) {
   const sources = nodes.filter((n) => n.connected && (n.service_traffic.length || Object.keys(n.traffic_history || {}).length));
-  const step = Math.max(POLL_MS / 1000, (domain.end - domain.start) / 1000);
+  const span = domain.end - domain.start;
+  // Beyond the store's sample limit, services may be independently downsampled.
+  if (span <= 3600 && span <= interval * HISTORY_COMPACT_TO) return clusterRounds(sources, domain, interval);
+  const step = Math.max(interval, span / 1000);
   const bins = new Map();
   for (const node of sources) {
     for (const history of Object.values(node.traffic_history || {})) {
@@ -1501,17 +1559,17 @@ function clusterRates(nodes, domain) {
     ? {t: p.t, rx_bps: p.rx_bps, tx_bps: p.tx_bps}
     : {t: p.t, rx_bps: null, tx_bps: null});
 }
-function sparkline(id, points, field, domain) {
+function sparkline(id, points, field, domain, gaps) {
   const el = $(id), maximum = Math.max(1, ...points.map((p) => p[field] || 0));
   const scale = makeScale(domain.start, domain.end, 1, 119);
   const coords = points.map((p) => p[field] == null ? null : {x: scale(p.t), y: 22 - 19 * p[field] / maximum});
-  const path = linePathGapped(coords, historyGaps(points), 24);
+  const path = linePathGapped(coords, gaps, 24);
   const gradId = "spark-" + id;
   el.innerHTML = coords.filter(Boolean).length >= 2
     ? `<svg viewBox="0 0 120 24" preserveAspectRatio="none" aria-hidden="true"><defs><linearGradient id="${gradId}" x2="0" y2="1"><stop stop-color="currentColor" stop-opacity=".16"/><stop offset="1" stop-color="currentColor" stop-opacity="0"/></linearGradient></defs><path d="${path.area}" fill="url(#${gradId})"/><path d="${path.line}" stroke="currentColor" stroke-width="1.7" vector-effect="non-scaling-stroke" stroke-linejoin="round" fill="none"/></svg>`
     : "Online service rate";
 }
-function renderSummary(data, rates, domain) {
+function renderSummary(data, rates, domain, gaps) {
   const {flow_map: map, nodes, connected_nodes: online, total_nodes: total} = data;
   $("total-nodes").innerHTML = `${online} <small>/ ${total}</small>`;
   $("total-flows").textContent = ["ready", "partial"].includes(map.state)
@@ -1542,7 +1600,7 @@ function renderSummary(data, rates, domain) {
     const [value, unit] = fmtBps(rate).split(" ");
     el.innerHTML = online ? `${online < total ? "≥" : ""}${value} <small>${unit}</small>` : "—";
     el.title = "Sum of service rates on online nodes";
-    sparkline("note-" + direction, rates, direction + "_bps", domain);
+    sparkline("note-" + direction, rates, direction + "_bps", domain, gaps);
     $("note-" + direction).title = "Estimated aggregate over the selected bandwidth window";
   }
 }
@@ -1603,65 +1661,156 @@ function rateCell(direction, rate, max) {
 }
 let policy = null;
 let policyBusy = false;
-const policyLabels = {disable: "Disable device", enable: "Enable device", revoke: "Revoke certificate", unrevoke: "Restore certificate"};
+const policyActions = {
+  disable: {
+    label: "Disable device", result: "Device disabled", restrict: true,
+    impact: "Block all certificates for this device ID across the cluster. Active sessions may disconnect.",
+  },
+  revoke: {
+    label: "Revoke certificate", result: "Certificate revoked", restrict: true, certificate: true,
+    impact: "Block this certificate across the cluster. Sessions using it may disconnect. Other certificates are unaffected.",
+  },
+  enable: {
+    label: "Enable device", result: "Device enabled",
+    impact: "Remove the cluster-wide block on this device ID. The device must reconnect with a valid, unrevoked certificate.",
+  },
+  unrevoke: {
+    label: "Restore certificate", result: "Certificate restored", certificate: true,
+    impact: "Remove this fingerprint from the cluster’s revocation list. The certificate must still be valid and the device ID enabled.",
+  },
+};
+
+function certificateDevices() {
+  const devices = new Map();
+  for (const node of currentData.nodes) {
+    for (const agent of node.agents) devices.set(agent.fingerprint, agent.id);
+  }
+  for (const [fingerprint, id] of Object.entries(policy?.revoked_devices || {})) devices.set(fingerprint, id);
+  return devices;
+}
+
+function canManagePolicy() {
+  return currentView === "agents" && currentData?.dashboard_admin;
+}
+
+function confirmPolicy(action, value, deviceId) {
+  const dialog = $("policy-confirm");
+  const spec = policyActions[action];
+  const previous = [$("agent-dialog"), $("policy-dialog")].find(element => element.open);
+  previous?.close();
+  dialog.dataset.intent = spec.restrict ? "restrict" : "restore";
+  $("confirm-title").textContent = spec.label + "?";
+  $("confirm-device").textContent = deviceId || "Unknown device";
+  $("confirm-fingerprint").hidden = !spec.certificate;
+  $("confirm-value").textContent = spec.certificate ? value : "";
+  $("confirm-impact").textContent = spec.impact;
+  $("confirm-submit").textContent = spec.label;
+  dialog.returnValue = "";
+  return new Promise(resolve => {
+    dialog.onclose = () => {
+      dialog.onclose = null;
+      const active = canManagePolicy() && policy;
+      const accepted = Boolean(active && dialog.returnValue === "apply");
+      if (active && !accepted) previous?.showModal();
+      resolve(accepted);
+    };
+    dialog.showModal();
+  });
+}
 
 function renderPolicySync(data) {
   if (!policy) return;
-  const nodes = data?.nodes || [];
-  const master = nodes.find(n => n.node_id === data.entry_node_id && n.connected);
-  const stale = master && BigInt(master.revocation_version) > BigInt(policy.version);
-  const reports = nodes.map(n => nodeName(n) + " " + (n.connected ? "v" + n.revocation_version : "offline or unreported"));
-  $("policy-sync").textContent = "Loaded version " + policy.version
-    + (stale ? " · Master has a newer version. Refresh the list." : "")
-    + " · Last Node reports: " + (reports.join(" · ") || "pending");
+  const nodes = data.nodes;
+  const version = BigInt(policy.version);
+  const stale = nodes.some(n => n.connected && BigInt(n.revocation_version || 0) > version);
+  const synced = nodes.filter(n => n.connected && n.revocation_version === policy.version).length;
+  const summary = $("policy-sync-summary");
+  summary.dataset.state = nodes.length && synced === nodes.length ? "good" : "warning";
+  summary.textContent = stale ? "Newer restrictions available · Refresh to update"
+    : nodes.length ? `${synced} of ${nodes.length} nodes in sync` : "Waiting for node reports";
+  $("policy-versions").textContent = ["Loaded version " + policy.version, ...nodes.map(n =>
+    nodeName(n) + " " + (n.connected && n.revocation_version ? "v" + n.revocation_version : "offline or unreported")
+  )].join(" · ");
 }
 
-function renderPolicyControls(data) {
-  const admin = data?.dashboard_admin;
-  const refresh = $("policy-refresh");
-  const status = $("policy-status");
+function renderRestrictions() {
+  const devices = certificateDevices();
+  const rows = (items, action) => items.map(value => {
+    const spec = policyActions[action];
+    const device = spec.certificate ? devices.get(value) : value;
+    const badge = spec.certificate ? statePill("critical", "Revoked") : statePill("warning", "Disabled");
+    const fingerprint = spec.certificate ? `<span class="policy-fingerprint mono">${escapeText(value)}</span>` : "";
+    return `<tr><td>${badge}</td><td><strong>${escapeText(device || "Unknown device")}</strong>${fingerprint}</td>
+      <td><button class="quiet-btn" data-action="${action}" data-value="${escapeAttribute(value)}">${spec.label}</button></td></tr>`;
+  }).join("");
+  $("policy-body").innerHTML = (rows(policy.disabled_ids, "enable") + rows(policy.revoked_fingerprints, "unrevoke"))
+    || '<tr><td colspan="3" class="empty">No restrictions</td></tr>';
+}
+
+function clearPolicy() {
+  policy = null;
+  $("policy-confirm").close();
+  $("policy-dialog").close();
+  $("policy-status").textContent = "";
+  $("policy-body").replaceChildren();
+}
+
+function renderPolicyControls() {
+  const admin = canManagePolicy();
+  const panel = $("revocations");
+  $("access-info").hidden = admin;
   if (!admin) {
-    policy = null;
-    status.dataset.error = "false";
-    status.textContent = data?.entry_connected ? "Read-only Dashboard. Monitoring is active."
-      : "Waiting for the control connection.";
-  } else if (refresh.hidden) {
-    status.textContent = "Load the Master list to manage device access.";
+    if (!panel.hidden) {
+      panel.hidden = true;
+      clearPolicy();
+      for (const button of $("agent-dialog").querySelectorAll("[data-action]")) button.hidden = true;
+    }
+    $("access-label").textContent = currentData.entry_connected ? "Read-only" : "Disconnected";
+    return;
   }
-  refresh.hidden = !admin;
-  refresh.textContent = policyBusy ? "Working…" : policy ? "Refresh" : "Manage";
-  $("policy-panel").hidden = !admin || !policy;
-  $("agent-access").hidden = !admin;
-  for (const control of document.querySelectorAll("#revocations button, #policy-form input, #policy-form select, #agent-body button")) {
-    control.disabled = policyBusy || !admin;
+  if (panel.hidden) {
+    panel.hidden = false;
+    $("access-note").hidden = true;
+    $("access-info").setAttribute("aria-expanded", "false");
+  }
+  $("policy-refresh").textContent = policyBusy && !policy ? "Loading…" : "Refresh";
+  $("policy-add").hidden = $("policy-panel").hidden = !policy;
+  for (const control of document.querySelectorAll("#revocations button, #policy-form input, #policy-form select, #agent-dialog [data-action]")) {
+    control.disabled = policyBusy;
   }
 }
 
-async function managePolicy(action, value) {
-  if (policyBusy || !currentData?.dashboard_admin) return;
+async function managePolicy(action, value, selectedDevice) {
+  if (policyBusy || !canManagePolicy()) return;
   policyBusy = true;
-  renderPolicyControls(currentData);
+  renderPolicyControls();
   const status = $("policy-status");
+  status.textContent = "";
   status.dataset.error = "false";
   try {
-    if (action && !policy) {
-      await loadPolicy();
-      if (!currentData?.dashboard_admin) return;
+    if (!action || !policy) {
+      const loaded = await loadPolicy();
+      if (!action || !loaded) return;
     }
-    if (action && !window.confirm(policyLabels[action] + "?\n" + value + "\n\nThis affects the whole cluster and may disconnect active sessions.")) return;
-    await loadPolicy(action ? {action, value, version: policy.version} : null);
-    if (action) {
-      $("policy-value").value = "";
-      $("revocations").scrollIntoView({block: "nearest"});
-    }
+    const spec = policyActions[action];
+    const device = spec.certificate ? selectedDevice || certificateDevices().get(value) : value;
+    const edit = {action, value, version: policy.version};
+    if (action === "revoke" && device) edit.device_id = device;
+    if (!await confirmPolicy(action, value, device)) return;
+    if (!await loadPolicy(edit)) return;
+    const target = device || value.slice(0, 8) + "…" + value.slice(-8);
+    status.textContent = spec.result + " · " + target;
+    $("policy-value").value = $("policy-device").value = "";
   } catch (error) {
+    if (!canManagePolicy()) return;
+    $("agent-dialog").close();
     status.dataset.error = "true";
     status.textContent = error.message;
-    $("revocations").scrollIntoView({block: "nearest"});
   } finally {
     policyBusy = false;
-    renderPolicyControls(currentData);
+    renderPolicyControls();
   }
+  $("revocations").scrollIntoView({block: "nearest"});
 }
 
 async function loadPolicy(edit) {
@@ -1675,75 +1824,170 @@ async function loadPolicy(edit) {
   }
   if (!response.headers.get("Content-Type")?.includes("application/json")) throw new Error("Request rejected.");
   const result = await response.json();
+  if (!canManagePolicy()) return false;
   if (result.policy) {
     policy = result.policy;
-    const rows = (items, label, action) => items.map(value =>
-      `<tr><td>${label}</td><td>${escapeText(value)}</td><td><button data-action="${action}" data-value="${escapeAttribute(value)}">${policyLabels[action]}</button></td></tr>`).join("");
-    $("policy-body").innerHTML = (rows(policy.disabled_ids, "Disabled", "enable")
-      + rows(policy.revoked_fingerprints, "Revoked", "unrevoke")) || '<tr><td colspan="3" class="empty">No restrictions</td></tr>';
+    renderRestrictions();
     renderPolicySync(currentData);
   }
   if (!response.ok) throw new Error(result.error || "Request failed.");
-  $("policy-status").textContent = edit
-    ? policyLabels[edit.action] + " · " + edit.value + " · Saved on Master. Check Node versions below."
-    : "Device rules apply to all certificates with that ID.";
+  return true;
 }
 
+$("access-info").onclick = () => {
+  const note = $("access-note");
+  note.hidden = !note.hidden;
+  $("access-info").setAttribute("aria-expanded", String(!note.hidden));
+};
 $("policy-refresh").onclick = () => managePolicy();
+$("policy-add").onclick = () => $("policy-dialog").showModal();
+$("policy-cancel").onclick = () => $("policy-dialog").close();
 $("policy-action").onchange = () => {
-  $("policy-value").placeholder = $("policy-action").value === "disable" ? "Device ID" : "64-character SHA-256 fingerprint";
+  const revoke = $("policy-action").value === "revoke";
+  $("policy-value").value = $("policy-device").value = "";
+  $("policy-value").placeholder = revoke ? "64-character SHA-256 fingerprint" : "Device ID";
+  $("policy-value").pattern = revoke ? "[a-fA-F0-9]{64}" : $("policy-device").pattern;
+  $("policy-device").hidden = !revoke;
+  $("policy-device").required = revoke;
+  $("policy-help").textContent = revoke
+    ? "Check the device ID against the certificate record. Only this fingerprint will be blocked."
+    : "Device restrictions apply to all certificates with the same ID.";
+};
+$("policy-action").onchange();
+$("policy-value").oninput = () => {
+  if ($("policy-action").value !== "revoke") return;
+  const fingerprint = $("policy-value").value.trim().toLowerCase();
+  $("policy-device").value = fingerprint.length === 64 ? certificateDevices().get(fingerprint) || "" : "";
 };
 $("policy-form").onsubmit = event => {
   event.preventDefault();
   const action = $("policy-action").value;
   const value = $("policy-value").value.trim();
-  managePolicy(action, action === "revoke" ? value.toLowerCase() : value);
+  if (action === "revoke") {
+    return managePolicy(action, value.toLowerCase(), $("policy-device").value.trim());
+  }
+  return managePolicy(action, value);
 };
-$("policy-body").onclick = $("agent-body").onclick = event => {
+$("policy-body").onclick = $("agent-dialog").onclick = event => {
   const button = event.target.closest("button[data-action]");
-  if (button) return managePolicy(button.dataset.action, button.dataset.value);
+  if (button) return managePolicy(button.dataset.action, button.dataset.value, button.dataset.device);
+};
+
+let agentFilter = "all";
+let visibleAgents = [];
+const agentPager = createPager("agent-pages", "agent-page", 12, ["agent-search", "agent-node"], renderAgents);
+$("agent-filters").onclick = event => {
+  const target = event.target.closest("button[data-filter]");
+  if (!target) return;
+  agentFilter = target.dataset.filter;
+  for (const button of $("agent-filters").querySelectorAll("button")) {
+    button.setAttribute("aria-pressed", String(button === target));
+  }
+  agentPager.reset();
+};
+
+$("device-close").onclick = () => $("agent-dialog").close();
+$("agent-body").onclick = event => {
+  const button = event.target.closest("button[data-index]");
+  if (!button) return;
+  const agent = visibleAgents[button.dataset.index];
+  const dialog = $("agent-dialog");
+  const fields = [
+    ["Device ID", agent.id], ["Node", agent.node], ["Peer", agent.peer],
+    ["Connected since", new Date(agent.connected_at * 1000).toLocaleString()],
+    ["Certificate expires", new Date(agent.expires_at * 1000).toLocaleString()],
+    ["SHA-256", agent.fingerprint],
+  ];
+  $("device-details").innerHTML = fields.map(([label, value]) =>
+    `<dt>${label}</dt><dd>${escapeText(value)}</dd>`).join("");
+  for (const action of dialog.querySelectorAll("[data-action]")) {
+    action.hidden = !currentData.dashboard_admin;
+    action.dataset.device = agent.id;
+    action.dataset.value = action.dataset.action === "disable" ? agent.id : agent.fingerprint;
+  }
+  dialog.showModal();
 };
 
 function renderAgents(data) {
-  renderPolicySync(data);
-  const sessions = data.nodes.flatMap(node => node.agents.map(agent => ({...agent, node: nodeName(node)})));
-  sessions.sort((a, b) => a.expires_at - b.expires_at || a.id.localeCompare(b.id));
-  let due = 0;
-  $("agent-body").innerHTML = sessions.map(agent => {
+  const node = nodeFilterValue($("agent-node"), data.nodes);
+  const query = $("agent-search").value.trim().toLowerCase();
+  const matches = [];
+  let count = 0, due = 0, expired = 0;
+  for (const entry of data.nodes) {
+    const name = nodeName(entry);
+    if (node && node !== name) continue;
+    for (const agent of entry.agents) {
+      if (query && ![agent.id, name, agent.peer].some(v => v.toLowerCase().includes(query))) continue;
+      count++;
+      const group = agent.remaining_days <= 0 ? "expired" : agent.remaining_days <= 30 ? "due" : "valid";
+      if (group === "due") due++;
+      if (group === "expired") expired++;
+      if (agentFilter === "all" || agentFilter === group) matches.push({...agent, node: name});
+    }
+  }
+  $("agent-count").textContent = count;
+  $("agent-due").textContent = due;
+  $("agent-expired").textContent = expired;
+  matches.sort((a, b) => a.expires_at - b.expires_at || a.id.localeCompare(b.id));
+  visibleAgents = agentPager.slice(matches).visible;
+
+  const body = $("agent-body");
+  const focused = body.contains(document.activeElement) ? document.activeElement.dataset.key : null;
+  const rows = visibleAgents.map((agent, index) => {
     const days = agent.remaining_days;
     const tone = days <= 7 ? "critical" : days <= 30 ? "warning" : "good";
-    if (tone !== "good") ++due;
     const remaining = days <= 0 ? "Expired" : days === 1 ? "≤ 1 day" : days + " days";
-    return `<tr><td>${escapeText(agent.id)}</td><td>${escapeText(agent.node)}</td>
-      <td>${escapeText(agent.peer)}</td><td>${fmtUptime(data.now - agent.connected_at)}</td>
-      <td>${escapeText(new Date(agent.expires_at * 1000).toLocaleString())}</td>
-      <td>${statePill(tone, remaining)}</td>
-      ${data.dashboard_admin ? `<td><button data-action="disable" data-value="${escapeAttribute(agent.id)}">Disable ID</button>
-        <button data-action="revoke" data-value="${escapeAttribute(agent.fingerprint)}" title="${escapeAttribute(agent.fingerprint)}">Revoke cert</button></td>` : ""}</tr>`;
-  }).join("") || `<tr><td colspan="${data.dashboard_admin ? 7 : 6}" class="empty">No online agents reported</td></tr>`;
-  renderPolicyControls(data);
-  $("agent-count").textContent = `${sessions.length} connections · ${due} expiring within 30 days`;
+    const date = new Date(agent.expires_at * 1000);
+    const key = JSON.stringify([agent.node, agent.peer, agent.fingerprint, agent.connected_at]);
+    return `<tr>
+      <td data-label="Device ID"><strong>${escapeText(agent.id)}</strong></td>
+      <td data-label="Node"><span class="node-cell-name">${escapeText(agent.node)}</span></td>
+      <td data-label="Peer" class="mono">${escapeText(agent.peer)}</td>
+      <td data-label="Connected">${fmtUptime(data.now - agent.connected_at)}</td>
+      <td data-label="Certificate expires">${date.getFullYear()}-${fmtAxisDate(agent.expires_at)} <span class="hint">${fmtAxisTime(agent.expires_at)}</span></td>
+      <td data-label="Remaining">${statePill(tone, remaining)}</td>
+      <td><button class="quiet-btn" data-index="${index}" data-key="${escapeAttribute(key)}" aria-haspopup="dialog"
+        aria-label="Details for ${escapeAttribute(agent.id)} on ${escapeAttribute(agent.node)}"><svg class="icon" aria-hidden="true"><use href="#icon-more"/></svg></button></td>
+    </tr>`;
+  }).join("") || `<tr><td colspan="7" class="empty">${query || node || agentFilter !== "all" ? "No matching agents" : "No online agents reported"}</td></tr>`;
+  if (updateMarkup(body, rows) && focused) {
+    [...body.querySelectorAll("button")].find(b => b.dataset.key === focused)?.focus({preventScroll: true});
+  }
+  if (!data.dashboard_admin) renderPolicyControls();
+  else if ($("revocations").hidden) managePolicy();
+  else renderPolicySync(data);
 }
 
 function renderServices(data) {
   const nodes = data.nodes;
   const query = $("svc-search").value.trim().toLowerCase();
-  const all = nodes.flatMap((node) => (node.service_traffic || []).map((service) => ({node: nodeName(node), connected: node.connected, ...service})));
-  let maxRx = 1, maxTx = 1;
-  for (const item of all) {
-    maxRx = Math.max(maxRx, item.rx_bytes_per_second);
-    maxTx = Math.max(maxTx, item.tx_bytes_per_second);
+  const activity = $("svc-activity").value;
+  const services = [];
+  let maxRx = 1, maxTx = 1, total = 0;
+  for (const node of nodes) {
+    const name = nodeName(node);
+    for (const item of node.service_traffic) {
+      total++;
+      maxRx = Math.max(maxRx, item.rx_bytes_per_second);
+      maxTx = Math.max(maxTx, item.tx_bytes_per_second);
+      if (activity || query) {
+        const clients = Object.keys(item.accessors);
+        const state = !node.connected ? "offline" : clients.length ? "active" : "idle";
+        if (activity && state !== activity) continue;
+        if (query && ![name, item.service, item.protocol, ...clients].some(v => v.toLowerCase().includes(query))) continue;
+      }
+      services.push({...item, node: name, connected: node.connected});
+    }
   }
   const {field, dir} = serviceSort();
   const sign = dir === "asc" ? 1 : -1;
-  const services = all
-    .filter((t) => !query || [t.node, t.service, t.protocol, ...Object.keys(t.accessors)].some((v) => v.toLowerCase().includes(query)))
-    .sort((a, b) => {
-      const diff = field === "node" ? a.node.localeCompare(b.node) : a[field] - b[field];
-      return diff * sign || a.node.localeCompare(b.node) || a.service.localeCompare(b.service) || a.protocol.localeCompare(b.protocol);
-    });
+  services.sort((a, b) => {
+    if (field !== "node" && a[field] !== b[field]) return (a[field] - b[field]) * sign;
+    return a.node.localeCompare(b.node) * (field === "node" ? sign : 1)
+      || a.service.localeCompare(b.service) || a.protocol.localeCompare(b.protocol);
+  });
   const {start, visible} = servicePager.slice(services);
-  $("svc-hint").textContent = query ? `${services.length} of ${all.length}` : all.length + " total";
+  $("svc-hint").textContent = query || activity ? `${services.length} of ${total}` : total + " total";
   $("svc-hint").title = "Across " + (data.total_nodes || nodes.length) + " Nodes";
   const body = $("svc-body");
   const expanded = new Set([...body.querySelectorAll("details[open]")].map((item) => item.dataset.service));
@@ -1759,9 +2003,9 @@ function renderServices(data) {
       <td data-label="RX total" class="num cum-cell"><span class="total-value">${fmtBytes(service.rx_bytes)}</span></td>
       <td data-label="TX total" class="num cum-cell"><span class="total-value">${fmtBytes(service.tx_bytes)}</span></td>
     </tr>`;
-  }).join("") : `<tr><td colspan="8" class="empty">${query ? "No matching services" : "No services"}</td></tr>`;
-  if (updateMarkup(body, rows)) {
-    if (focus) [...body.querySelectorAll("details")].find((item) => item.dataset.service === focus)?.querySelector("summary").focus({preventScroll: true});
+  }).join("") : `<tr><td colspan="8" class="empty">${query || activity ? "No matching services" : "No services"}</td></tr>`;
+  if (updateMarkup(body, rows) && focus) {
+    [...body.querySelectorAll("details")].find(item => item.dataset.service === focus)?.querySelector("summary").focus({preventScroll: true});
   }
 }
 
@@ -1771,6 +2015,10 @@ let requestError = "";
 function showView() {
   const links = [...$("tabs").querySelectorAll("a")];
   const active = links.find((link) => link.hash === location.hash) || links[0];
+  if (currentView === "agents") {
+    $("agent-dialog").close();
+    clearPolicy();
+  }
   currentView = active.hash.slice(1);
   document.body.dataset.view = currentView;
   $("matrix-tooltip").hidden = true;
@@ -1779,7 +2027,7 @@ function showView() {
     else link.removeAttribute("aria-current");
   }
   document.querySelectorAll("[data-views]").forEach((section) => {
-    section.hidden = !section.dataset.views.split(" ").includes(currentView);
+    section.hidden = !section.dataset.views.split(" ").includes(currentView) || section.id === "revocations";
   });
   window.scrollTo(0, 0);
   if (currentData) {
@@ -1820,7 +2068,7 @@ function render(data) {
   const nodes = data.nodes || [];
   renderStatus(data);
   $("peer").textContent = data.entry_node_id ? "Entry: " + data.entry_node_id : (data.entry_peer || "—");
-  if (currentView === "services" || currentView === "overview") renderAgents(data);
+  if (currentView === "agents") renderAgents(data);
   if (currentView === "services") renderServices(data);
   if (["analytics", "services"].includes(currentView)) renderRanks(nodes);
 
@@ -1861,8 +2109,9 @@ function renderCharts(data) {
   if (nodes.some((n) => n.connected)) bandwidthServices.unshift({key: "cluster", label: "Cluster estimate"});
   populateServiceSelect(bandwidthServices);
   const aggregate = bandwidthSelection === "cluster";
-  const rates = currentView === "overview" || aggregate ? clusterRates(nodes, bandwidthDomain) : [];
-  if (currentView === "overview") renderSummary(data, rates, bandwidthDomain);
+  const rates = currentView === "overview" || aggregate ? clusterRates(nodes, bandwidthDomain, data.poll_interval) : [];
+  const gaps = historyGaps(rates);
+  if (currentView === "overview") renderSummary(data, rates, bandwidthDomain, gaps);
   const service = bandwidthServices.find((item) => item.key === bandwidthSelection);
   const bwWindow = aggregate ? rates : windowHistory(service?.history || [], bandwidthDomain);
   drawChart(
@@ -1871,7 +2120,7 @@ function renderCharts(data) {
       {name: "RX (service → client)", colorVar: "--series-5", key: "rx_bps"},
       {name: "TX (client → service)", colorVar: "--series-6", key: "tx_bps"},
     ],
-    fmtBps, fmtBpsCompact, bandwidthDomain
+    fmtBps, fmtBpsCompact, bandwidthDomain, aggregate ? gaps : undefined
   );
 }
 

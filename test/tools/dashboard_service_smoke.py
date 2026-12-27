@@ -48,9 +48,12 @@ def main() -> None:
         initial = json.loads((DATA / 'revoked.json').read_text())
         initial['revoked_fingerprints'] = [f'{i:064x}' for i in range(959)]
 
+        # Force a fragmented management response, while keeping Agent admission single-frame.
+        labels = {digest: 'device-' + digest[-8:] for digest in initial['revoked_fingerprints']}
+
         def cache(name):
             path = work / (name + '-revoked.json')
-            path.write_text(json.dumps(initial))
+            path.write_text(json.dumps(dict(initial, revoked_devices=labels) if name == "master" else initial))
             return str(path)
 
         reserved = []
@@ -166,8 +169,9 @@ def main() -> None:
                     raise AssertionError('process did not stop within 10 seconds')
                 assert process.returncode == 0, f'process stopped with {process.returncode}'
 
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
         def get(port: int, route: str) -> bytes:
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with opener.open(f'http://127.0.0.1:{port}{route}', timeout=2) as response:
                 assert response.status == 200
                 return response.read()
@@ -224,7 +228,7 @@ def main() -> None:
                     '--poll-interval', '0.2', '--database', str(work / (name + '.sqlite3'))]
 
         try:
-            start([str(build / 'node' / 'relayweave-node'), str(work / 'node.json')], 'node')
+            master = start([str(build / 'node' / 'relayweave-node'), str(work / 'node.json')], 'node')
             slave = None
             if args.two_nodes:
                 slave = start([str(build / 'node' / 'relayweave-node'), str(work / 'slave.json')], 'slave')
@@ -247,7 +251,7 @@ def main() -> None:
                 for _ in range(2):
                     before = consumer_output().count(prefix)
                     page = get(port, '/')
-                    assert b'Registered services' in page and b'Node health' in page
+                    assert b'Registered Services' in page and b'Node health' in page
                     assert b'Cluster topology' not in page
                     assert consumer_output().count(prefix) == before, 'cached destination was recalculated'
                 names = {s['service'] for n in snapshot['nodes'] for s in n['service_traffic']}
@@ -269,11 +273,11 @@ def main() -> None:
             policy = json.loads(get(management_port, '/api/revocations'))['policy']
             assert policy['version'] == '1'
             assert policy['revoked_fingerprints'] == initial['revoked_fingerprints']
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            assert policy['revoked_devices'] == labels
 
-            def disable(version, device):
+            def edit(version, action, value, **fields):
                 request = urllib.request.Request(origin + '/api/revocations',
-                    data=json.dumps(dict(version=version, action='disable', value=device)).encode(),
+                    data=json.dumps(dict(version=version, action=action, value=value, **fields)).encode(),
                     headers={'Origin': origin, 'Content-Type': 'application/json'})
                 with opener.open(request, timeout=5) as response:
                     return json.load(response)['policy']
@@ -283,7 +287,7 @@ def main() -> None:
             master_policy.rename(backup)
             master_policy.mkdir()
             try:
-                disable('1', 'offline')
+                edit('1', 'disable', 'offline')
                 raise AssertionError('Master acknowledged an unsaved policy')
             except urllib.error.HTTPError as exc:
                 reply = json.load(exc)
@@ -291,12 +295,12 @@ def main() -> None:
             finally:
                 master_policy.rmdir()
                 backup.rename(master_policy)
-            result = disable('1', 'offline')
+            result = edit('1', 'disable', 'offline')
             assert result['version'] == '2' and result['disabled_ids'] == ['offline']
             assert result['revoked_fingerprints'] == initial['revoked_fingerprints']
             for version, error in [('1', 'Stale version'), ('2', '960 entries')]:
                 try:
-                    disable(version, 'another')
+                    edit(version, 'disable', 'another')
                     raise AssertionError('Master accepted a stale or oversized policy')
                 except urllib.error.HTTPError as exc:
                     reply = json.load(exc)
@@ -314,7 +318,13 @@ def main() -> None:
                 raise AssertionError('Missing Node or Agent policy update')
             saved = dict(result, version=int(result['version']))
             for path in work.glob('*-revoked.json'):
-                assert json.loads(path.read_text()) == saved, path
+                expected = saved if path == master_policy else dict(initial, version=2, disabled_ids=['offline'])
+                assert json.loads(path.read_text()) == expected, path
+            digest = 'f' * 64
+            edit('2', 'enable', 'offline')
+            named = edit('3', 'revoke', digest, device_id='offline-phone')
+            assert named['revoked_devices'] == {**labels, digest: 'offline-phone'}
+            assert json.loads(master_policy.read_text()) == dict(named, version=4)
             measured = re.compile(
                 r'Route service=\S+ destination=(\S+) cost=(\d+(?:\.\d+)?(?:e[+-]?\d+)?) agent(?: -> \S+)* -> \1$',
                 re.MULTILINE)
@@ -344,16 +354,22 @@ def main() -> None:
             old_timestamps = {p['t'] for p in snapshot['nodes'][0]['history']}
             stop(dashboard)
             processes.remove(dashboard)
+            if not args.two_nodes:
+                stop(master)
+                processes.remove(master)
+                start(master.args, 'master-restarted')
             start(dashboard_command('dashboard', http), 'dashboard-restarted')
             restarted = ready(forward_tls)
             assert old_timestamps & {p['t'] for p in restarted['nodes'][0]['history']}, 'history lost on restart'
+            assert json.loads(get(management_port, '/api/revocations'))['policy'] == named
+            restored = edit('4', 'unrevoke', digest)
+            assert restored['revoked_devices'] == labels and digest not in restored['revoked_fingerprints']
+            assert json.loads(master_policy.read_text()) == dict(restored, version=5)
             # Graceful exit flushes C++ stdout even without ICMP permissions.
             # Verify actual connection events independently of measured route costs.
             stop(consumer)
             processes.remove(consumer)
-            consumer_log = next(log for log in logs if log.name.endswith('/consumer.log'))
-            consumer_log.seek(0)
-            output = consumer_log.read()
+            output = consumer_output()
             lines = output.splitlines()
             calculations = [line for line in lines if 'Route service=' in line]
             assert calculations, 'missing route calculation result'

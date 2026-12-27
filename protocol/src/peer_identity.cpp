@@ -133,9 +133,22 @@ Revocations::Revocations(const std::filesystem::path &path)
     if (path.empty())
         return;
     if (!std::filesystem::exists(path))
+    {
         version_ = 0; // A new Consumer cache must accept the first snapshot, including version 1.
-    else
-        parse(config::load_json(path));
+        return;
+    }
+
+    auto root = config::load_json(path);
+    // Labels are Master-local metadata. Replicated snapshots retain the original schema.
+    if (auto devices = root.find("revoked_devices"); devices != root.end())
+    {
+        devices->get_to(revoked_devices_);
+        root.erase(devices);
+    }
+    parse(root);
+    for (const auto &[digest, id] : revoked_devices_)
+        if (!fingerprints_.contains(digest) || !valid_device_id(id))
+            throw std::invalid_argument("Invalid device mapping for revoked certificate");
 }
 
 void Revocations::parse(const njson &root)
@@ -164,6 +177,14 @@ njson Revocations::snapshot() const
     return njson{{"version", version_}, {"disabled_ids", ids_}, {"revoked_fingerprints", fingerprints_}};
 }
 
+njson Revocations::management_snapshot() const
+{
+    auto policy = snapshot();
+    if (!revoked_devices_.empty())
+        policy["revoked_devices"] = revoked_devices_;
+    return policy;
+}
+
 bool Revocations::apply(const njson &policy, const std::filesystem::path &path)
 {
     Revocations next(std::filesystem::path{});
@@ -183,7 +204,7 @@ bool Revocations::apply(const njson &policy, const std::filesystem::path &path)
 
 njson Revocations::update(const njson &request, const std::filesystem::path &path, const PeerIdentity &admin)
 {
-    config::reject_unknown_fields(request, {"request_id", "version", "action", "value"}, "revocation.update");
+    config::reject_unknown_fields(request, {"request_id", "version", "action", "value", "device_id"}, "revocation.update");
     if (config::require_unsigned(request, "version", true) != version_)
         throw std::invalid_argument("Stale version. Refresh and retry.");
     const auto action = config::required_string(request, "action", "revocation.update");
@@ -210,8 +231,18 @@ njson Revocations::update(const njson &request, const std::filesystem::path &pat
     else if (!items.erase(value))
         throw std::invalid_argument("Not listed");
 
+    if (const auto device = request.find("device_id"); device != request.end())
+    {
+        const auto &id = device->get_ref<const std::string &>();
+        if (action != "revoke" || !valid_device_id(id))
+            throw std::invalid_argument("Expected a valid device ID for certificate revocation");
+        next.revoked_devices_.emplace(value, id);
+    }
+    else if (action == "unrevoke")
+        next.revoked_devices_.erase(value);
+
     ++next.version_;
-    auto policy = next.snapshot();
+    auto policy = next.management_snapshot();
     save_policy(policy, path);
     *this = std::move(next);
     PROXY_INFO_PRINT("Revocation admin=%s action=%s value=%s version=%llu", admin.id.c_str(), action.c_str(),

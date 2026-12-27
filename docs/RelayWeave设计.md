@@ -1376,7 +1376,7 @@ Forwarder 的业务 TLS 1.3 和 DTLS 1.2 共用本机控制证书及私钥，独
 
 发布端按 TLS / DTLS 服务的 `allowed_peer_ids` 核对证书设备 ID。省略时仅允许完整 `agent`，空数组拒绝所有设备，指定后仅允许列出的 `consumer` 或 `agent` 设备。Node 不持有服务白名单，未获授权的设备可能查到服务并建立临时中继，发布端会在连接实际目标前拒绝请求。
 
-吊销清单中设备 ID 和证书指纹合计最多 960 条。每条最多占 66 个 CBOR 字节，`server.identified` 中 `node_id` 和 `network_ports` 组成的对象编码后最多 2 KiB。加上命令和版本等字段，初始化、广播和管理回复都可放入一个 64 KiB 控制帧。其他控制消息沿用原有分片机制。
+吊销清单中设备 ID 和证书指纹合计最多 960 条。每条最多占 66 个 CBOR 字节，`server.identified` 中 `node_id` 和 `network_ports` 组成的对象编码后最多 2 KiB。加上命令和版本等字段，初始化和广播都可放入一个 64 KiB 控制帧。Master 本机清单和管理回复可额外包含 `revoked_devices`（指纹到设备 ID 的映射），仅供看板展示。该字段不进入下游同步，管理回复超出单帧时沿用控制消息分片机制。
 
 设备控制连接完成双向 TLS 握手后，首条应用命令必须是 `server.identify {}`。Node 在 TLS 握手完成后立即检查当前吊销清单和 Master 同步状态，收到 `server.identify` 后再次检查，覆盖等待期间的策略变化。未初始化的连接不能注册、查询或打开服务。心跳由传输层独立处理。
 
@@ -2006,7 +2006,7 @@ Node 地址元数据统一为 `network_ports: [{label, address}, ...]`，遵守 
 | `0x07000006` | `ServiceList` | `"service.list"` | 服务列表查询 |
 | `0x07000007` | `ServiceListed` | `"service.listed"` | 服务列表回复 |
 | `0x08000001` | `RevocationQuery` | `"revocation.query"` | Dashboard 向 Master 查询清单，携带非零 `request_id` |
-| `0x08000002` | `RevocationUpdate` | `"revocation.update"` | 携带 `request_id`、当前 `version`、`action`（disable、enable、revoke、unrevoke）和 `value`（ID 或指纹） |
+| `0x08000002` | `RevocationUpdate` | `"revocation.update"` | 携带 `request_id`、当前 `version`、`action`（disable、enable、revoke、unrevoke）和 `value`（ID 或指纹）。仅 revoke 可附带 `device_id` |
 | `0x08000003` | `RevocationSnapshot` | `"revocation.snapshot"` | 向下游推送完整 `policy` |
 | `0x08000004` | `RevocationResult` | `"revocation.result"` | 回复 `request_id`、当前 `policy` 和可选 `error`。无管理权限的看板只收到请求号和错误，监控连接保留。 |
 

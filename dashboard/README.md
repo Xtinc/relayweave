@@ -26,9 +26,11 @@ request ID. Disconnects fail pending requests without replaying writes.
 
 Browser responses negotiate gzip through the standard `Accept-Encoding`
 header.  The first `/api/snapshot` request returns the selected history
-window and a `history_cursor`; later requests send that cursor as
-`history_after` and receive only newer chart samples.  Changing either chart
-range or mouse selection resets the cursor and performs a new full-window request.
+window and a `history_cursor`. Later requests send that cursor as `history_after`.
+The cursor keeps the last three open collection rounds in scope so late replies
+can complete a round. The browser merges repeated samples by timestamp.
+Changing either chart range or mouse selection resets the cursor and requests
+the full window.
 Both charts offer **1m / 1h / 1d / 7d**. Drag across a chart to zoom into an
 interval or hold Ctrl, Command or Shift while scrolling to zoom around the pointer.
 Double-click or choose **Reset zoom** to restore the selected preset. Time axes remain continuous; missing samples leave blank gaps.
@@ -43,7 +45,7 @@ ordered by series and timestamp, with no secondary sample indexes. Chart queries
 and expiration both seek each series' primary-key timestamp range. Size-based
 trimming removes the oldest samples per series, retaining each series' latest
 point until it expires. Location cache tables also use `WITHOUT ROWID`.
-Raw sampling frequency, timestamp precision and chart aggregation are unchanged.
+Raw sampling frequency and timestamp precision are unchanged.
 When upgrading from the old schema, stop the old dashboard and remove its
 database and WAL/SHM files before deploying the new dashboard. Startup opens the
 database and creates any missing tables using this schema; it contains no old
@@ -80,8 +82,12 @@ schema detection or migration. New history survives normal restarts.
     actions the UI offers. The Node enforces authorization for each request.
     The Dashboard role receives no revocation broadcasts.
     Consumer, Producer and Agent roles receive the initial policy and all updates automatically.
-  - `revocation.query {request_id}` and `revocation.update {request_id, version, action, value}`
+  - `revocation.query {request_id}` and `revocation.update {request_id, version, action, value, device_id?}`
     return `revocation.result {request_id, policy?, error?, error_code?}` over the monitoring connection.
+    Only `revoke` accepts `device_id`. The Master saves the ID with the fingerprint
+    in the optional `policy.revoked_devices` map and removes it on `unrevoke`.
+    Management replies may span multiple frames. Node and Agent snapshots omit
+    the map and still enforce revocation by fingerprint alone.
     A permission denial omits the policy and leaves monitoring active. The HTTP API
     uses decimal strings for versions so browsers preserve 64-bit values.
   - `server.cluster {request_id, journal_after?}` → one complete `server.status.reported` message per node with
@@ -129,7 +135,11 @@ The matrix supports RTT, jitter, loss, PMTU and quality score. Deeper blue means
 a higher value of the selected metric within the current snapshot. The legend
 shows the measured range. Amber, red and gray dots mark warning, critical and
 unknown link health independently of that metric. Select a cell to open both link directions.
-Services lists all registrations and Events provides the searchable journal.
+Services shows the five busiest groups above the registrations. Filter registrations
+by client activity or offline status. Events provides the searchable journal.
+Agents (`/#agents`) lists online connections in pages of 12. Search by device,
+node or peer, filter by expiry, and open a row’s details to inspect the fingerprint.
+Authorized Dashboards also provide device and certificate controls on this page.
 The Node picker belongs to the queue chart; the header identifies the collection
 entry. The map shows established TCP/TLS/UDP/DTLS businesses, independently of the
 Node selected for queue history. Agent route calculations,
@@ -323,6 +333,7 @@ API response still includes the full SVG with the widths and shares in steps 5 a
 - Use the resulting paths for the colored lanes and selection overlays.
   Position direction arrows on the corresponding shifted straights.
 
+Run `node test/tools/dashboard_bandwidth_test.cjs` to check round alignment, gaps and live updates.
 Run `node test/tools/dashboard_policy_test.cjs` to check read-only controls, pending requests and error messages.
 Run `node test/tools/dashboard_lanes_test.cjs` at the repository root to check
 lane geometry without installing browser dependencies.
@@ -519,7 +530,7 @@ Dashboard、Agent 和 Node 分别由自己的 systemd unit 管理，不绑定彼
 
 只读看板隐藏管理按钮，监控继续运行。管理接口返回 JSON 错误说明。HTTP 400 表示输入无效，403 表示禁止访问，409 表示版本或策略冲突，502 表示收到无效清单，503 表示控制连接不可用或 Master 保存失败。保存失败时 Master 保留原清单。
 
-在 **Certificate revocations** 中点击 **Manage**，选择设备 ID 或指纹并确认。也可使用在线设备旁的按钮。禁用的设备 ID 和吊销的证书指纹合计最多 960 条。达到上限后仍可解除限制。**Loaded version** 表示页面已加载的清单版本。检测到 Master 上报了更新版本时，点击 **Refresh** 更新清单。多人同时操作时，过期提交会返回最新清单。详见[吊销与应急恢复](../docs/证书制作与部署.md#4-通过-dashboard-管理吊销)。
+打开 **Agents**，有权限时会自动加载 **Access Restrictions**。点击 **Add restriction**，选择设备 ID 或指纹，点击 **Review** 并确认。也可从在线设备右侧的 **⋯** 打开详情后操作。禁用的设备 ID 和吊销的证书指纹合计最多 960 条。达到上限后仍可解除限制。确认框显示操作范围，吊销与恢复时展示完整 SHA-256 指纹。在线吊销自动携带设备 ID，手动吊销离线证书时请按签发台账填写设备 ID。Master 将两者一起写入清单，刷新或重启后仍可查看。旧记录没有对应信息时显示 **Unknown device**。清单底部显示已同步节点数，展开 **Versions** 查看已加载的清单版本和各节点上报的版本。检测到 Master 上报了更新版本时，点击 **Refresh** 更新清单。多人同时操作时，过期提交会返回最新清单。详见[吊销与应急恢复](../docs/证书制作与部署.md#4-通过-dashboard-管理吊销)。
 
 ### 4. 运维与历史迁移
 
@@ -592,10 +603,14 @@ Switching a chart's node or service reuses the current history unless it resets
 a zoomed window. Link counts distinguish unknown probes from unusable links.
 
 The bandwidth selector defaults to an estimate for currently online Nodes.
-The estimate averages each service's available samples in aligned time buckets
-and sums the averages, leaving gaps for missing contributing Nodes. The RX/TX
-sparklines follow this aggregate for the selected window. The numeric totals
-always use the latest reports. Select any individual service for its stored history.
+With the default 2-second collection interval, 1m and 1h sum service rates
+once per collection round. All Nodes share the request timestamp. Report age
+still uses the actual arrival time. For earlier history, replies within 75% of
+one interval from the first reply are grouped at most once per Node.
+Incomplete rounds leave gaps, as do intervals longer than 1.5 times the
+poll interval. Longer or downsampled windows sum per-service bucket averages.
+The RX/TX sparklines follow this aggregate for the selected window.
+The numeric totals always use the latest reports. Select any individual service for its stored history.
 Queue delay and bandwidth charts appear below the map. They
 share a row on wide screens and stack on narrow screens. The legends show
 the latest sample and peak in each window, plus the sample average for bandwidth.

@@ -176,6 +176,28 @@ void test_revocation_snapshots()
             "Removing a device did not free a slot for a fingerprint");
 }
 
+void test_revoked_device_metadata()
+{
+    Revocations policy(std::filesystem::path{});
+    const PeerIdentity admin{PeerRole::Dashboard, "monitor", std::string(64, 'a')};
+    const std::string digest(64, 'b');
+    njson edit{{"version", 1u}, {"action", "revoke"}, {"value", digest}, {"device_id", "bad id"}};
+    require_throws([&] { policy.update(edit, {}, admin); }, "Invalid device label accepted");
+    edit["device_id"] = "phone";
+    const auto saved = policy.update(edit, {}, admin);
+    require(saved.at("revoked_devices").at(digest) == "phone", "Missing certificate label");
+    require(!policy.snapshot().contains("revoked_devices"), "Management labels leaked to Agent snapshot");
+    PeerIdentity peer{PeerRole::Agent, "phone", digest, std::chrono::system_clock::time_point::max()};
+    require(policy.denied(peer), "Named certificate not revoked");
+    peer.fingerprint = std::string(64, 'c');
+    require(!policy.denied(peer), "Device label incorrectly used as a device ban");
+    edit["version"] = 2u;
+    edit["action"] = "unrevoke";
+    require_throws([&] { policy.update(edit, {}, admin); }, "Unexpected device label accepted");
+    edit.erase("device_id");
+    require(!policy.update(edit, {}, admin).contains("revoked_devices"), "Restored certificate kept its label");
+}
+
 void test_common_json_validation()
 {
     require(config::optional_string(njson::object(), "reason", "fallback") == "fallback",
@@ -650,6 +672,7 @@ int main()
     {
         test_control_commands();
         test_revocation_snapshots();
+        test_revoked_device_metadata();
         test_common_json_validation();
         test_round_trip(RelayAttach::Producer);
         test_round_trip(RelayAttach::Consumer);

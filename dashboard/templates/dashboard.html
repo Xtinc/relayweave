@@ -52,6 +52,8 @@
   <symbol id="icon-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9 3v18m6-18v18M3 9h18M3 15h18"/></symbol>
   <symbol id="icon-copy" viewBox="0 0 20 20"><rect x="7" y="7" width="9" height="9" rx="1.8"/><path d="M13 7V5.4A1.4 1.4 0 0 0 11.6 4H5.4A1.4 1.4 0 0 0 4 5.4v6.2A1.4 1.4 0 0 0 5.4 13H7"/></symbol>
   <symbol id="icon-check" viewBox="0 0 20 20"><path d="M4.5 10.5l3.5 3.5 7.5-8"/></symbol>
+  <symbol id="icon-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></symbol>
+  <symbol id="icon-more" viewBox="0 0 24 24"><path stroke-width="3" d="M5 12h.01M12 12h.01M19 12h.01"/></symbol>
 </defs></svg>
 <div id="root">
   <header class="topbar"><div class="topbar-inner">
@@ -69,6 +71,7 @@
       <a href="#analytics">Analytics</a>
       <a href="#events">Events <span id="alert-badge" hidden></span></a>
       <a href="#services">Services</a>
+      <a href="#agents">Agents</a>
     </nav>
     <span class="conn-badge" id="conn-badge" data-state="connecting"><span class="dot"></span><span class="peer" id="peer">Connecting</span></span>
     <div class="actions">
@@ -201,50 +204,110 @@
       </section>
       <section class="card ranks" data-views="analytics services">
         <div class="card-head">
-          <h2><svg class="icon" aria-hidden="true"><use href="#icon-chart"/></svg>Top traffic</h2>
+          <h2><svg class="icon" aria-hidden="true"><use href="#icon-chart"/></svg>Top Traffic</h2>
+          <div class="rank-key"><span>RX</span><span>TX</span></div>
           <select id="rank-by" class="svc-select" aria-label="Group traffic by">
             <option value="service">Services</option><option value="node">Nodes</option><option value="protocol">Protocols</option>
           </select>
         </div>
         <div id="ranking"></div>
-        <div class="rank-key"><span>RX</span><span>TX</span>Combined rate · online nodes</div>
       </section>
     </div>
 
-    <section class="card table-card" data-views="overview services" aria-labelledby="agents-heading">
+    <section class="card table-card agents" data-views="agents" hidden aria-labelledby="agents-heading">
       <div class="card-head">
-        <h2 id="agents-heading"><svg class="icon" aria-hidden="true"><use href="#icon-servers"/></svg>Online agents</h2>
-        <span class="hint" id="agent-count"></span>
+        <h2 id="agents-heading"><svg class="icon" aria-hidden="true"><use href="#icon-servers"/></svg>Online Agents</h2>
+        <button id="access-info" class="quiet-btn" aria-expanded="false" aria-controls="access-note" hidden>
+          <svg class="icon" aria-hidden="true"><use href="#icon-lock"/></svg><span id="access-label">Read-only</span>
+        </button>
+        <label class="search"><svg class="icon" aria-hidden="true"><use href="#icon-search"/></svg><input id="agent-search" type="search" placeholder="Search ID, node or IP" aria-label="Search device, node or IP"></label>
+        <select class="svc-select" id="agent-node" aria-label="Filter agents by node"><option value="">All nodes</option></select>
       </div>
-      <div class="table-wrap agent-list"><table class="svc">
+      <p id="access-note" class="hint" hidden>To manage access, connect the Dashboard locally to the Master and match its certificate ID to control.dashboard_admin_id.</p>
+      <div class="agent-filters" id="agent-filters" role="group" aria-label="Certificate expiry">
+        <button data-filter="all" aria-pressed="true">Online <span id="agent-count">0</span></button>
+        <button data-filter="due" aria-pressed="false">Expiring in 30 days <span id="agent-due">0</span></button>
+        <button data-filter="expired" aria-pressed="false">Expired <span id="agent-expired">0</span></button>
+      </div>
+      <div class="table-wrap"><table class="svc agent-table">
         <thead><tr><th>Device ID</th><th>Node</th><th>Peer</th><th>Connected</th>
-          <th>Certificate expires</th><th>Remaining</th><th id="agent-access" hidden>Access</th></tr></thead>
+          <th>Certificate expires</th><th>Remaining</th><th><span class="sr-only">Details</span></th></tr></thead>
         <tbody id="agent-body"></tbody>
       </table></div>
+      <nav class="service-pagination" id="agent-pages" aria-label="Agent pages" hidden>
+        <span id="agent-page-range" aria-live="polite"></span>
+        <button id="agent-page-prev" aria-label="Previous agents page"><svg class="icon" aria-hidden="true"><use href="#icon-left"/></svg></button>
+        <span id="agent-page-number"></span>
+        <button id="agent-page-next" aria-label="Next agents page"><svg class="icon" aria-hidden="true"><use href="#icon-right"/></svg></button>
+      </nav>
     </section>
 
-    <section class="card table-card" data-views="overview services" id="revocations">
+    <section class="card table-card" data-views="agents" hidden aria-labelledby="policy-heading" id="revocations">
       <div class="card-head">
-        <h2>Certificate revocations</h2>
-        <button type="button" id="policy-refresh" hidden>Manage</button>
+        <h2 id="policy-heading"><svg class="icon" aria-hidden="true"><use href="#icon-lock"/></svg>Access Restrictions</h2>
+        <button id="policy-refresh" class="quiet-btn">Refresh</button>
+        <button id="policy-add" class="primary-btn" hidden><svg class="icon" aria-hidden="true"><use href="#icon-plus"/></svg>Add restriction</button>
       </div>
-      <div id="policy-status" role="status">Waiting for the control connection.</div>
+      <div id="policy-status" role="status"></div>
       <div id="policy-panel" hidden>
-        <p id="policy-sync" class="hint"></p>
-        <form id="policy-form">
-          <select id="policy-action" aria-label="Action">
-            <option value="disable">Disable device</option>
-            <option value="revoke">Revoke certificate</option>
-          </select>
-          <input id="policy-value" maxlength="64" required placeholder="Device ID" aria-label="Device ID or SHA-256 fingerprint">
-          <button type="submit">Apply</button>
-        </form>
-        <div class="table-wrap agent-list"><table class="svc">
-          <thead><tr><th>Restriction</th><th>Device ID or SHA-256 fingerprint</th><th>Action</th></tr></thead>
+        <div class="table-wrap"><table class="svc">
+          <thead><tr><th>Restriction</th><th>Device / Certificate</th><th>Action</th></tr></thead>
           <tbody id="policy-body"></tbody>
         </table></div>
+        <details id="policy-sync" class="hint">
+          <summary><span id="policy-sync-summary"></span><span>Versions</span></summary>
+          <p id="policy-versions"></p>
+        </details>
       </div>
     </section>
+    <dialog id="agent-dialog" aria-labelledby="device-title">
+      <h2 id="device-title">Agent Details</h2>
+      <dl id="device-details"></dl>
+      <div class="dialog-actions">
+        <button class="quiet-btn" data-action="disable" hidden>Disable device</button>
+        <button class="quiet-btn" data-action="revoke" hidden>Revoke certificate</button>
+        <button class="quiet-btn" id="device-close" autofocus>Close</button>
+      </div>
+    </dialog>
+    <dialog id="policy-dialog" aria-labelledby="restriction-title">
+      <h2 id="restriction-title">Add Restriction</h2>
+      <form id="policy-form">
+        <select class="svc-select" id="policy-action" aria-label="Action">
+          <option value="disable">Disable device</option>
+          <option value="revoke">Revoke certificate</option>
+        </select>
+        <input id="policy-value" maxlength="64" required aria-label="Device ID or SHA-256 fingerprint" autofocus>
+        <input id="policy-device" maxlength="64" hidden placeholder="Device ID" aria-label="Certificate device ID" pattern="[A-Za-z0-9][A-Za-z0-9._\-]{0,63}">
+        <span class="hint" id="policy-help"></span>
+        <div class="dialog-actions">
+          <button type="button" class="quiet-btn" id="policy-cancel">Cancel</button>
+          <button class="primary-btn" type="submit">Review</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="policy-confirm" aria-labelledby="confirm-title" aria-describedby="confirm-target confirm-impact">
+      <h2>
+        <span class="confirm-icon" aria-hidden="true">
+          <svg class="icon restrict-icon"><use href="#icon-lock"/></svg>
+          <svg class="icon restore-icon"><use href="#icon-check"/></svg>
+        </span>
+        <span id="confirm-title"></span>
+      </h2>
+      <div id="confirm-target">
+        <div class="hint">Device ID</div>
+        <strong id="confirm-device"></strong>
+        <div id="confirm-fingerprint">
+          <div class="hint">SHA-256 fingerprint</div>
+          <div class="mono" id="confirm-value"></div>
+        </div>
+      </div>
+      <p id="confirm-impact"></p>
+      <form method="dialog" class="dialog-actions">
+        <button class="quiet-btn" value="cancel" autofocus>Cancel</button>
+        <button class="primary-btn" id="confirm-submit" value="apply"></button>
+      </form>
+    </dialog>
 
     <section class="card alerts" data-views="events" hidden>
       <div class="card-head"><h2><svg class="icon" aria-hidden="true"><use href="#icon-alert"/></svg>Active alerts</h2><span id="alert-count" class="hint"></span></div>
@@ -280,9 +343,12 @@
 
     <section class="card table-card" data-views="services" aria-labelledby="services-heading" hidden>
       <div class="card-head">
-        <h2 id="services-heading"><svg class="icon" aria-hidden="true"><use href="#icon-layers"/></svg>Registered services</h2>
+        <h2 id="services-heading"><svg class="icon" aria-hidden="true"><use href="#icon-layers"/></svg>Registered Services</h2>
         <span class="hint" id="svc-hint">—</span>
         <label class="search"><svg class="icon" aria-hidden="true"><use href="#icon-search"/></svg><input id="svc-search" type="search" placeholder="Search services or nodes" aria-label="Search by service, node, protocol or accessor"></label>
+        <select class="svc-select" id="svc-activity" aria-label="Filter by client activity">
+          <option value="">All services</option><option value="active">With clients</option><option value="idle">Idle</option><option value="offline">Offline</option>
+        </select>
         <select class="svc-select" id="svc-order" aria-label="Sort services">
           <option value="">Node A–Z</option>
           <option value="node:desc">Node Z–A</option>

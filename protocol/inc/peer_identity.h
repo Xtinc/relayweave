@@ -4,6 +4,7 @@
 #include "message.h"
 #include <openssl/types.h>
 #include <chrono>
+#include <map>
 #include <set>
 
 enum class PeerRole { Consumer, Producer, Agent, Dashboard };
@@ -62,10 +63,13 @@ class Revocations
      * @param path Required policy file in deployed configurations, empty for an in-memory setup.
      */
     explicit Revocations(const std::filesystem::path &path);
+    /** Compact enforcement policy for Node and Agent connections. */
     njson snapshot() const;
+    /** Master file and Dashboard response, including optional certificate labels. */
+    njson management_snapshot() const;
     /** Validate and persist a complete snapshot before replacing the active policy. */
     bool apply(const njson &policy, const std::filesystem::path &path);
-    /** Apply a version-checked edit and return the saved snapshot for broadcast and reply. */
+    /** Apply a version-checked edit and return the saved management snapshot. */
     njson update(const njson &request, const std::filesystem::path &path, const PeerIdentity &admin);
     /**
      * @brief Evaluate both device-wide and certificate-specific revocation.
@@ -84,6 +88,7 @@ class Revocations
     std::uint64_t version_ = 1;
     std::set<std::string> ids_;
     std::set<std::string> fingerprints_;
+    std::map<std::string, std::string> revoked_devices_;
 };
 
 #endif

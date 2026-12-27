@@ -36,6 +36,10 @@ from proxy_protocol import (
 )
 
 
+class DeviceMismatch(ValueError):
+    """A submitted certificate label conflicts with the Node's authenticated report."""
+
+
 def _default_network_address(params: dict) -> str:
     """Check the display metadata shape and select default; Node owns address validation."""
     ports = params.get("network_ports")
@@ -175,6 +179,14 @@ class Snapshot:
     flow_map: dict = field(default_factory=lambda: FlowCollection().snapshot(False))
     journal: tuple[dict, ...] = ()
     journal_version: str = ""
+    oldest_open_round: float | None = None
+
+
+@dataclass(frozen=True)
+class _CollectionRound:
+    number: int
+    requested_at: float  # Monotonic clock for topology age.
+    sample_time: float   # Wall clock shared by all traffic reports in this round.
 
 
 class ProxyControlClient:
@@ -216,7 +228,7 @@ class ProxyControlClient:
         self._next_request_id = 1
         self._revocation_requests: dict[int, Future] = {}
         self._round_number = 0
-        self._rounds: dict[int, tuple[int, float]] = {}
+        self._rounds: dict[int, _CollectionRound] = {}
         self._discarded_topology: set[int] = set()
         self._flows = FlowCollection()
         self._receiver = MessageReceiver()
@@ -278,7 +290,10 @@ class ProxyControlClient:
                     or ("no service report" if report is None else "no report for three collection rounds")
                 )
                 nodes[node_id] = node
-            snap = replace(self._snapshot, nodes=nodes, flow_map=self._flows.snapshot(self._snapshot.connected))
+            snap = replace(
+                self._snapshot, nodes=nodes, flow_map=self._flows.snapshot(self._snapshot.connected),
+                oldest_open_round=min((r.sample_time for r in self._rounds.values()), default=None),
+            )
         for node in snap.nodes.values():
             node.queue_history = [
                 QueueSample(*row)
@@ -388,8 +403,16 @@ class ProxyControlClient:
                 raise EOFError("Dashboard is disconnected")
             if not self._snapshot.dashboard_admin:
                 raise PermissionError("Read-only Dashboard")
+            params = dict(edit or {})
+            if params.get("action") == "revoke":
+                # Resolve older fingerprint-only requests against fresh Node reports.
+                device = next((agent["id"] for node in self._nodes.values() if self._node_connected(node)
+                               for agent in node.agents if agent["fingerprint"] == params["value"]), None)
+                if device is not None and params.setdefault("device_id", device) != device:
+                    raise DeviceMismatch("Device ID does not match the online certificate.")
             request_id = self._allocate_request_id()
-            frame = pack_frame(CtrlMessage(command, {**(edit or {}), "request_id": request_id}))
+            params["request_id"] = request_id
+            frame = pack_frame(CtrlMessage(command, params))
             self._outgoing[request_id] = (deadline, frame)
             self._revocation_requests[request_id] = reply
             self._wake()
@@ -411,12 +434,24 @@ class ProxyControlClient:
         policy = result.get("policy")
         if not isinstance(policy, dict) or not self._unsigned(policy, "version", 2**64 - 1):
             raise ValueError("Invalid revocation policy version")
-        for key, valid in (("disabled_ids", valid_device_id), ("revoked_fingerprints", valid_fingerprint)):
+
+        def validated_set(key, valid):
             entries = policy.get(key)
-            if not isinstance(entries, list) or not all(map(valid, entries)) or len(set(entries)) != len(entries):
+            if not isinstance(entries, list) or not all(map(valid, entries)):
                 raise ValueError(f"Invalid {key}")
-        if len(policy["disabled_ids"]) + len(policy["revoked_fingerprints"]) > 960:
+            unique = set(entries)
+            if len(unique) != len(entries):
+                raise ValueError(f"Duplicate {key}")
+            return unique
+
+        disabled = validated_set("disabled_ids", valid_device_id)
+        revoked = validated_set("revoked_fingerprints", valid_fingerprint)
+        if len(disabled) + len(revoked) > 960:
             raise ValueError("Oversized revocation policy")
+        devices = policy.get("revoked_devices", {})
+        if (not isinstance(devices, dict) or not devices.keys() <= revoked
+                or not all(map(valid_device_id, devices.values()))):
+            raise ValueError("Invalid revoked certificate device IDs")
 
     @staticmethod
     def _recv_exact(sock: ssl.SSLSocket, length: int, deadline: float) -> bytes:
@@ -595,9 +630,9 @@ class ProxyControlClient:
             self._round_number += 1
             round_number = self._round_number
             self._flows.begin(request_id, round_number)
-            self._rounds[request_id] = (round_number, time.monotonic())
+            self._rounds[request_id] = _CollectionRound(round_number, time.monotonic(), time.time())
             self._rounds = {
-                rid: value for rid, value in self._rounds.items() if round_number - value[0] < 3
+                rid: value for rid, value in self._rounds.items() if round_number - value.number < 3
             }
             retained_requests = self._rounds.keys()
             self._discarded_topology.intersection_update(retained_requests)
@@ -745,7 +780,7 @@ class ProxyControlClient:
             if round_info is None or (self._member_ids is not None and node_id not in self._member_ids):
                 return
             self._flows.record(request_id, node_id, relays)
-            round_number = round_info[0]
+            round_number = round_info.number
             current = self._nodes.get(node_id)
             if current is not None and current.last_round >= round_number:
                 return
@@ -753,7 +788,7 @@ class ProxyControlClient:
         timestamp = time.time()
         self._history_store.append_traffic(
             node_id,
-            timestamp,
+            round_info.sample_time,
             [
                 (name, traffic.rx_bytes_per_second, traffic.tx_bytes_per_second)
                 for name, traffic in by_service.items()
@@ -795,7 +830,7 @@ class ProxyControlClient:
         if round_info is None or request_id in self._discarded_topology:
             return
         try:
-            self._record_topology_snapshot(params, request_id, round_info[1])
+            self._record_topology_snapshot(params, request_id, round_info.requested_at)
         except ValueError:
             self._discarded_topology.add(request_id)  # Terminate this topology request.
             raise

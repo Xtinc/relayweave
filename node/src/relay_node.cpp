@@ -68,10 +68,10 @@ njson RelayNode::manage_revocations(const PeerIdentity &peer, bool admin, CtrlCo
     {
         result["error"] = std::string_view(e.what()).size() <= 256 ? e.what() : "Invalid revocation request";
     }
-    if (const auto policy = result.find("policy"); policy != result.end())
-        publish_revocations(*policy);
+    if (result.contains("policy"))
+        publish_revocations(revocations_.snapshot());
     else
-        result["policy"] = revocations_.snapshot();
+        result["policy"] = revocations_.management_snapshot();
     return result;
 }
 

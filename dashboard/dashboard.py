@@ -33,7 +33,7 @@ sys.path.insert(0, str(DASHBOARD_DIR))
 from history_store import HistoryStore, MAX_HISTORY_SECONDS  # noqa: E402
 from flow_map import RELAY_PROTOCOLS, FlowMapRenderer  # noqa: E402
 from ip_location import IpLocationCache  # noqa: E402
-from proxy_client import ProxyControlClient  # noqa: E402
+from proxy_client import DeviceMismatch, ProxyControlClient, Snapshot  # noqa: E402
 from proxy_protocol import valid_device_id, valid_fingerprint  # noqa: E402
 from service_runtime import RequestDrain  # noqa: E402
 
@@ -108,13 +108,15 @@ def api_revocations():
         if not request.content_length or request.content_length > 1024:
             return jsonify(error="Expected a JSON request of at most 1024 bytes."), 400
         edit = request.get_json(silent=True)
-        if not isinstance(edit, dict) or set(edit) != {"action", "value", "version"}:
+        if not isinstance(edit, dict) or set(edit) - {"device_id"} != {"action", "value", "version"}:
             return jsonify(error="Expected action, value and version."), 400
         action, value, version = edit["action"], edit["value"], edit["version"]
         if action not in ("disable", "enable", "revoke", "unrevoke"):
             return jsonify(error="Unknown device or certificate action."), 400
         if not isinstance(version, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", version) or int(version) >= 2**64:
             return jsonify(error="Invalid policy version. Refresh the list."), 400
+        if "device_id" in edit and (action != "revoke" or not valid_device_id(edit["device_id"])):
+            return jsonify(error="Only certificate revocation accepts a device ID. Check the ID and try again."), 400
         if action in ("disable", "enable"):
             if not valid_device_id(value):
                 return jsonify(error="Enter a 1–64 character device ID starting with a letter or digit. Allowed punctuation is . _ -"), 400
@@ -126,6 +128,8 @@ def api_revocations():
         result = _client.revocations(edit)
     except PermissionError:
         return jsonify(error="Management requires the configured Dashboard on the local Master."), 403
+    except DeviceMismatch as error:
+        return jsonify(error=str(error)), 400
     except ValueError:
         return jsonify(error="Master returned an invalid revocation response."), 502
     except (OSError, EOFError, FutureTimeout):
@@ -154,7 +158,7 @@ def api_snapshot():
     if history_after is not None:
         # HistoryStore uses an inclusive lower bound. Move to the next
         # representable float so an incremental request is strictly newer
-        # than the last sample already held by the browser.
+        # than the cursor returned to the browser.
         incremental_since = math.nextafter(history_after, math.inf)
         queue_since = max(queue_since, incremental_since)
         traffic_since = max(traffic_since, incremental_since)
@@ -173,6 +177,7 @@ def api_snapshot():
     response = jsonify(
         {
             "now": now,
+            "poll_interval": _client.poll_interval,
             "history_mode": "delta" if history_after is not None else "full",
             "history_cursor": _history_cursor(snap, history_after),
             "connected_nodes": sum(node.connected for node in snap.nodes.values()),
@@ -367,15 +372,17 @@ def _history_after() -> float | None:
     return timestamp
 
 
-def _history_cursor(snap, previous: float | None) -> float | None:
-    """Return the newest sample visible in this coherent metadata snapshot."""
+def _history_cursor(snap: Snapshot, previous: float | None) -> float | None:
+    """Keep the oldest open round inclusive so late replies still reach the browser."""
+    if snap.oldest_open_round is not None:
+        return math.nextafter(snap.oldest_open_round, 0.0)
     timestamps = [] if previous is None else [previous]
     if snap.topology is not None:
         timestamps.append(snap.topology.received_at)
     for node in snap.nodes.values():
         if node.service_traffic_updated:
             timestamps.append(node.service_traffic_updated)
-    return max(timestamps) if timestamps else None
+    return max(timestamps, default=None)
 
 
 def _load_agent_config(path: Path) -> dict:

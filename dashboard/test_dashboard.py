@@ -30,7 +30,7 @@ from dashboard import (
 )
 from history_store import HistoryStore
 from flow_map import FlowCollection
-from proxy_client import ProxyControlClient, _default_network_address
+from proxy_client import DeviceMismatch, NodeSnapshot, ProxyControlClient, Snapshot, _default_network_address
 from proxy_protocol import CtrlMessage, HEADER_LENGTH, from_cbor, pack_frame
 
 
@@ -226,10 +226,8 @@ class DashboardConfigTest(unittest.TestCase):
 
     def test_zoom_snapshot_queries_selected_interval(self) -> None:
         calls = []
-        snap = SimpleNamespace(nodes={}, connected=True, connecting=False, entry_node_id="entry", dashboard_admin=False,
-                               peer="entry:443", last_error="", topology=None,
-                               journal=(), journal_version="", flow_map=FlowCollection().snapshot(True))
-        client = SimpleNamespace(snapshot=lambda *args, **kwargs: calls.append((args, kwargs)) or snap)
+        snap = Snapshot(connected=True, flow_map=FlowCollection().snapshot(True))
+        client = SimpleNamespace(poll_interval=2, snapshot=lambda *args, **kwargs: calls.append((args, kwargs)) or snap)
         with patch.object(dashboard_module, "_client", client), patch("dashboard.time.time", return_value=1000):
             response = dashboard_module.app.test_client().get(
                 "/api/snapshot?queue_range=60&queue_until=900&bandwidth_range=3600")
@@ -240,7 +238,7 @@ class DashboardConfigTest(unittest.TestCase):
         node = SimpleNamespace(
             service_traffic_updated=102.0,
         )
-        snap = SimpleNamespace(
+        snap = Snapshot(
             nodes={"node-a": node}, topology=SimpleNamespace(received_at=101.0)
         )
         self.assertEqual(_history_cursor(snap, 100.0), 102.0)
@@ -251,17 +249,8 @@ class DashboardConfigTest(unittest.TestCase):
 
     def test_incremental_snapshot_queries_strictly_after_cursor(self) -> None:
         calls = []
-        snap = SimpleNamespace(
-            nodes={},
-            connected=True,
-            connecting=False,
-            entry_node_id="entry", dashboard_admin=False,
-            peer="127.0.0.1:18443",
-            last_error="",
-            topology=None,
-            journal=(), journal_version="", flow_map=FlowCollection().snapshot(True),
-        )
-        client = SimpleNamespace(snapshot=lambda load, traffic: calls.append((load, traffic)) or snap)
+        snap = Snapshot(connected=True, flow_map=FlowCollection().snapshot(True))
+        client = SimpleNamespace(poll_interval=3, snapshot=lambda load, traffic: calls.append((load, traffic)) or snap)
         with patch.object(dashboard_module, "_client", client), patch("dashboard.time.time", return_value=200.0):
             response = dashboard_module.app.test_client().get(
                 "/api/snapshot?queue_range=300&bandwidth_range=300&history_after=100"
@@ -270,6 +259,7 @@ class DashboardConfigTest(unittest.TestCase):
         self.assertGreater(calls[0][0], 100.0)
         self.assertGreater(calls[0][1], 100.0)
         self.assertEqual(response.json["history_mode"], "delta")
+        self.assertEqual(response.json["poll_interval"], 3)
         self.assertEqual(response.json["history_cursor"], 100.0)
         self.assertEqual(response.headers["Cache-Control"], "no-store")
 
@@ -314,7 +304,8 @@ class DashboardConfigTest(unittest.TestCase):
             self.assertEqual(http.post(url, json=edit, headers={"Origin": "http://foreign"}).status_code, 403)
             self.assertEqual(http.get(url, base_url="http://foreign").status_code, 403)
             for invalid in [dict(action="delete"), dict(value=""), dict(value=[]), dict(value="a" * 65), dict(action="revoke"),
-                            dict(action="revoke", value="A" * 64), dict(version=True)]:
+                            dict(action="revoke", value="A" * 64), dict(version=True), dict(device_id="phone"),
+                            dict(action="revoke", value="a" * 64, device_id="invalid id")]:
                 response = http.post(url, json={**edit, **invalid}, headers=origin)
                 self.assertEqual(response.status_code, 400)
                 self.assertTrue(response.json["error"])
@@ -327,6 +318,15 @@ class DashboardConfigTest(unittest.TestCase):
             revoke = dict(edit, action="revoke", value="a" * 64)
             self.assertEqual(http.post(url, json=revoke, headers=origin).status_code, 200)
             collector.revocations.assert_called_with(dict(revoke, version=2**60))
+            named = dict(revoke, device_id="phone")
+            collector.revocations.return_value = dict(policy=dict(policy, revoked_fingerprints=["a" * 64],
+                                                                revoked_devices={"a" * 64: "phone"}))
+            response = http.post(url, json=named, headers=origin)
+            self.assertEqual(response.json["policy"]["revoked_devices"], {"a" * 64: "phone"})
+            collector.revocations.assert_called_with(dict(named, version=2**60))
+            collector.revocations.side_effect = DeviceMismatch("Wrong device")
+            self.assertEqual(http.post(url, json=named, headers=origin).status_code, 400)
+            collector.revocations.side_effect = None
             collector.revocations.return_value = dict(policy=policy, error="Stale version")
             self.assertEqual(http.post(url, json=edit, headers=origin).status_code, 409)
             collector.revocations.return_value = dict(policy=policy, error_code="storage", error="Could not persist")
@@ -603,6 +603,26 @@ class ClusterPollingTest(unittest.TestCase):
         peer.sendall(pack_frame(CtrlMessage("ping")))
         self.assertEqual(self.read_frame(peer).command, "pong")
         self.assertFalse(client.snapshot(None, None).dashboard_admin)
+
+    def test_revoke_resolves_online_certificate_and_rejects_mismatched_id(self):
+        client = self.client
+        client._mark_session_connected("master", True)
+        fingerprint = "f" * 64
+        client._nodes["master"] = NodeSnapshot("master", last_round=client._round_number, agents=({"id": "phone", "fingerprint": fingerprint},))
+        edit = dict(action="revoke", version=1, value=fingerprint)
+        with self.assertRaises(DeviceMismatch):
+            client.revocations(dict(edit, device_id="other"))
+        with patch("proxy_client.pack_frame", side_effect=RuntimeError("stop before queue")) as pack:
+            with self.assertRaisesRegex(RuntimeError, "stop before queue"):
+                client.revocations(edit)
+            self.assertEqual(pack.call_args.args[0].params["device_id"], "phone")
+
+    def test_revoked_device_mapping_requires_valid_ids_and_listed_fingerprints(self):
+        policy = dict(version=1, disabled_ids=[], revoked_fingerprints=["a" * 64])
+        self.client._validate_result(dict(policy=dict(policy, revoked_devices={"a" * 64: "phone"})))
+        for invalid in [None, [], {"b" * 64: "phone"}, {"a" * 64: "bad id"}, {"a" * 64: 1}]:
+            with self.assertRaises(ValueError):
+                self.client._validate_result(dict(policy=dict(policy, revoked_devices=invalid)))
 
     def test_invalid_policy_does_not_break_management_session(self):
         client = self.client
@@ -990,11 +1010,22 @@ class ClusterPollingTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid node"):
             client._record_topology(message.params)
 
+    def test_history_cursor_advances_after_the_last_allowed_late_reply(self):
+        client, sock = self.client, _Socket()
+        client._set(connected=True)
+        cursor = None
+        for now, oldest in [(100, 100), (102, 100), (104, 100), (106, 102)]:
+            with patch("proxy_client.time.time", return_value=now):
+                client._poll_once(sock)
+            cursor = _history_cursor(client.snapshot(None, None), cursor)
+            self.assertEqual(math.nextafter(cursor, math.inf), oldest)
+
     def test_topology_member_history_is_available_before_service_report(self) -> None:
         client = self.client
         sock = _Socket()
         client._set(connected=True)
-        client._poll_once(sock)
+        with patch("proxy_client.time.time", return_value=89.0):
+            client._poll_once(sock)
         request_id = _request_id(sock.outgoing)
         with patch("proxy_client.time.time", return_value=90.0):
             client._handle_message(sock, _status(request_id, "node-a"))
@@ -1019,7 +1050,10 @@ class ClusterPollingTest(unittest.TestCase):
         self.assertFalse(pending["connected"])
         self.assertEqual(pending["history"], [{"t": 100.0, "cqd": 1, "tcp_qd": 2, "udp_qd": 3}])
         self.assertEqual((data["connected_nodes"], data["total_nodes"]), (1, 2))
-        self.assertEqual(data["history_cursor"], 100.0)
+        cursor = data["history_cursor"]
+        self.assertEqual(math.nextafter(cursor, math.inf), 89.0)
+        self.assertEqual(nodes["node-a"]["traffic_history"]["ssh"][0]["t"], 89.0)
+        self.assertEqual(nodes["node-a"]["service_traffic_updated"], 90.0)
 
         with patch("proxy_client.time.time", return_value=110.0):
             client._handle_message(sock, _status(request_id, "node-b"))
@@ -1027,6 +1061,10 @@ class ClusterPollingTest(unittest.TestCase):
             patch.object(dashboard_module, "_client", client),
             patch("dashboard.time.time", return_value=111.0),
         ):
+            replay = http.get(f"/api/snapshot?history_after={cursor}").json
+            late = next(node for node in replay["nodes"] if node["node_id"] == "node-b")
+            self.assertEqual(late["traffic_history"]["ssh"][0]["t"], 89.0)
+            self.assertEqual(late["service_traffic_updated"], 110.0)
             data = http.get("/api/snapshot?history_after=100").json
         node = next(node for node in data["nodes"] if node["node_id"] == "node-b")
         self.assertEqual(node["uptime_s"], 1.234)
