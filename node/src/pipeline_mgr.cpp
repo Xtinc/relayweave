@@ -77,9 +77,9 @@ struct StreamPipeline::PendingConnection
     AsyncEvent announced;
 };
 
-StreamPipeline::StreamPipeline(asio::any_io_executor executor, NodeJournal &journal, RelayIdAllocator &id_allocator,
+StreamPipeline::StreamPipeline(asio::any_io_executor executor, RelayIdAllocator &id_allocator,
                                const StreamNodeConfig &config)
-    : executor_(std::move(executor)), journal_(journal), id_allocator_(id_allocator), config_(config), acceptor_(executor_)
+    : executor_(std::move(executor)), id_allocator_(id_allocator), config_(config), acceptor_(executor_)
 {
 }
 
@@ -109,8 +109,7 @@ asio::awaitable<void> StreamPipeline::accept_loop()
 {
     for (;;)
     {
-        tcp::endpoint source;
-        auto [error, socket] = co_await acceptor_.async_accept(source, use_nothrow_awaitable);
+        auto [error, socket] = co_await acceptor_.async_accept(use_nothrow_awaitable);
         if (stopped_ || error == asio::error::operation_aborted)
         {
             co_return;
@@ -119,10 +118,6 @@ asio::awaitable<void> StreamPipeline::accept_loop()
         {
             PROXY_ERROR_PRINT("Transfer accept failed TCP reason=%s category=%s", error.message().c_str(),
                               error.category().name());
-            continue;
-        }
-        if (blacklist_.blocked(source.address().to_v4()))
-        {
             continue;
         }
 
@@ -144,16 +139,15 @@ asio::awaitable<void> StreamPipeline::accept_loop()
         auto connection =
             std::make_shared<PendingConnection>(std::move(socket), std::chrono::steady_clock::now() + config_.setup_timeout);
         unbound_.emplace(id, connection);
-        asio::co_spawn(executor_, run_transfer_session(id, std::move(connection), source.address().to_v4()),
-                       asio::detached);
+        asio::co_spawn(executor_, run_transfer_session(id, std::move(connection)), asio::detached);
     }
 }
 
-asio::awaitable<void> StreamPipeline::run_transfer_session(ConnectionId id, std::shared_ptr<PendingConnection> pending,
-                                                           asio::ip::address_v4 source)
+asio::awaitable<void> StreamPipeline::run_transfer_session(ConnectionId id, std::shared_ptr<PendingConnection> pending)
 {
     ScopeGuard cleanup([&]() noexcept {
-        unbound_.erase(id);
+        if (!unbound_.erase(id))
+            return;
         asio::error_code ignored;
         pending->socket.close(ignored);
         pending->announced.notify_all();
@@ -173,16 +167,6 @@ asio::awaitable<void> StreamPipeline::run_transfer_session(ConnectionId id, std:
             PROXY_DEBUG_PRINT("Data greeting failed reason=%s", error.what());
         }
     }
-    if (!stopped_ && unbound_.contains(id))
-    {
-        record_failure(source);
-    }
-}
-
-void StreamPipeline::record_failure(asio::ip::address_v4 source)
-{
-    const auto result = blacklist_.record_failure(source, "data connection not authorized");
-    journal_.post_blacklist(blacklist_.listener(), source, result);
 }
 
 asio::awaitable<void> StreamPipeline::bind(RelayAttach request)

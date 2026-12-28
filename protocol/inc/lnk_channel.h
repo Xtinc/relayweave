@@ -228,7 +228,7 @@ class LnkChannel
     asio::any_io_executor executor_;
     std::string node_id_;
     tcp::acceptor acceptor_;
-    PeerBlacklist blacklist_{"nodelink-tcp"};
+    PeerBlacklist blacklist_{"nodelink-tcp", PeerBlacklist::Renewal::ExtendOnReject};
     NodeJournal &journal_;
     udp::socket udp_socket_;
     std::string tcp_address_;

@@ -9,7 +9,7 @@ RelayNode::RelayNode(asio::io_context &control_io, asio::io_context &transfer_tc
       revocations_(config_.revoked_file), ssl_context_(ssl_context),
       control_acceptor_(control_executor_), relays_done_(control_executor_), journal_(control_executor_),
       registry_(config_.control, journal_),
-      tcp_pipeline_(transfer_tcp_io.get_executor(), journal_, relay_id_allocator_, config_.tcp),
+      tcp_pipeline_(transfer_tcp_io.get_executor(), relay_id_allocator_, config_.tcp),
       datagram_mgr_(transfer_udp_io.get_executor(), relay_id_allocator_, config_.datagram),
       cluster_mgr_(*this, control_executor_, cluster_context_, config_),
       metrics_(control_executor_, tcp_pipeline_.executor(), datagram_mgr_.executor(), registry_, config_.bandwidth_mbps),
@@ -226,6 +226,13 @@ static bool authorized(const PeerIdentity &peer, CtrlCommand command, const njso
     }
 }
 
+void RelayNode::record_handshake_failure(PeerBlacklist &list, asio::ip::address_v4 source,
+                                         const asio::system_error &error)
+{
+    if (state_.load() == State::Running && TLSChannel::peer_violation(error.code()))
+        journal_.record_blacklist(list.listener(), source, list.record_failure(source, error.what()));
+}
+
 asio::awaitable<void> RelayNode::run_control_session(SessionId id, ControlSessionPtr session,
                                                      asio::ip::address_v4 source)
 {
@@ -287,6 +294,8 @@ asio::awaitable<void> RelayNode::run_control_session(SessionId id, ControlSessio
     }
     catch (const asio::system_error &exception)
     {
+        if (!handshake_complete)
+            record_handshake_failure(control_blacklist_, source, exception);
         if (exception.code() != asio::experimental::error::channel_cancelled &&
             exception.code() != asio::experimental::error::channel_closed)
         {
@@ -302,11 +311,6 @@ asio::awaitable<void> RelayNode::run_control_session(SessionId id, ControlSessio
         failure = "unknown exception";
     }
 
-    if (!handshake_complete && !session->peer_expired() && state_.load() == State::Running)
-    {
-        const auto result = control_blacklist_.record_failure(source, "control authentication incomplete");
-        journal_.record_blacklist(control_blacklist_.listener(), source, result);
-    }
     if (admitted && peer->role != PeerRole::Dashboard)
         detach({"", id, {}});
     registry_.remove(id);

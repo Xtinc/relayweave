@@ -141,12 +141,14 @@ Each RelayNode owns a [NodeJournal](../protocol/inc/node_journal.h) on its contr
 executor. Its fixed 256-entry memory ring is independent of the normal log level.
 It records startup, cluster connection and membership changes, service registration,
 rejection and removal, control failures, relay admission and execution errors.
-All four TCP listeners report new bans as `blacklist.ban` (warning), with the
+Agent control, cluster control and NodeLink TCP report new bans as `blacklist.ban` (warning), with the
 listener name, source IP, failure count and initial number of one-minute rounds.
-Repeated blocked connections extend the ban without creating more events.
+Control listeners count explicit TLS certificate or protocol errors. Disconnects
+and handshake timeouts do not count, and retries do not extend control bans.
+Only NodeLink TCP extends bans on rejected connections. Agent TCP data has no IP blacklist.
 When a listener cannot track a new IP because its blacklist is full, it reports
 `blacklist.full` (error) once per round with the listener name and capacity.
-Agent data and NodeLink TCP post blacklist events directly to the journal's
+NodeLink TCP posts blacklist events directly to the journal's
 control executor. These events do not consume Link or Flow notification slots.
 Each registration batch with failures produces one `service.rejected` event for the
 first rejection encountered. The Agent receives every failure in `service.result`.

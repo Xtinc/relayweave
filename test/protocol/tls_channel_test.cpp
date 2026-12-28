@@ -213,12 +213,53 @@ void test_success_and_start_contract(const DataFiles &files)
     server->disconnect();
 }
 
-void test_missing_client_certificate(const DataFiles &files)
+void expect_handshake_failure(std::future<void> &result, bool violation)
+{
+    try
+    {
+        result.get();
+    }
+    catch (const asio::system_error &error)
+    {
+        require(TLSChannel::peer_violation(error.code()) == violation, "Wrong handshake failure classification");
+        return;
+    }
+    throw std::runtime_error("Unexpected server handshake success");
+}
+
+void test_handshake_failures(const DataFiles &files)
+{
+    asio::ssl::context context(asio::ssl::context::tls_server);
+    configure_server(context, files);
+    asio::io_context io;
+    IoRunner runner(io);
+    auto config = test_tls::fast;
+    config.handshake_timeout = 200ms;
+    for (const std::string_view scenario : {"eof", "reset", "timeout", "http"})
+    {
+        auto sockets = make_socket_pair(io);
+        auto server = std::make_shared<TLSChannel>(std::move(sockets.server), context, TLSChannelRole::S, config);
+        auto result = asio::co_spawn(io, server->start({}), asio::use_future);
+        if (scenario == "http")
+            asio::write(sockets.client, asio::buffer("GET / HTTP/1.0\r\n\r\n"));
+        else if (scenario != "timeout")
+        {
+            if (scenario == "reset")
+                sockets.client.set_option(asio::socket_base::linger(true, 0));
+            sockets.client.close();
+        }
+        expect_handshake_failure(result, scenario == "http");
+    }
+}
+
+void test_client_certificate_failure(DataFiles files, bool present)
 {
     asio::ssl::context server_context(asio::ssl::context::tls_server);
     asio::ssl::context client_context(asio::ssl::context::tls_client);
+    if (present)
+        files.client_ca = files.server_ca; // Reject the client certificate signed by a different CA.
     configure_server(server_context, files);
-    configure_client(client_context, files, false);
+    configure_client(client_context, files, present);
 
     asio::io_context io;
     auto sockets = make_socket_pair(io);
@@ -230,10 +271,8 @@ void test_missing_client_certificate(const DataFiles &files)
     auto server_start = asio::co_spawn(io, server->start({}), asio::use_future);
     IoRunner runner(io);
 
-    const bool client_failed = failed(client_start);
-    const bool server_failed = failed(server_start);
-    require(server_failed, "The server accepted a client that did not present a certificate");
-    require(client_failed || server_failed, "The certificate-less mTLS handshake unexpectedly succeeded");
+    failed(client_start);
+    expect_handshake_failure(server_start, true);
     client->disconnect();
     server->disconnect();
 }
@@ -347,8 +386,10 @@ int main()
         const auto files = load_data_files();
         test_success_and_start_contract(files);
         std::cout << "[PASS] successful mTLS and start contract\n";
-        test_missing_client_certificate(files);
-        std::cout << "[PASS] missing client certificate rejected\n";
+        test_handshake_failures(files);
+        test_client_certificate_failure(files, false);
+        test_client_certificate_failure(files, true);
+        std::cout << "[PASS] server handshake failure classification and certificate rejection\n";
         test_host_name_mismatch(files);
         std::cout << "[PASS] server host-name mismatch rejected\n";
         test_disconnect_during_handshake(files);

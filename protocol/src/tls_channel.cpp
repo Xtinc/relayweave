@@ -1,6 +1,8 @@
 #include "tls_channel.h"
 #include "xfr_channel.h"
 #include "asio/experimental/parallel_group.hpp"
+#include <openssl/err.h>
+#include <openssl/sslerr.h>
 
 static void configure_tls_socket(TLSStream &stream)
 {
@@ -464,7 +466,32 @@ asio::ssl::context make_business_context(asio::ssl::context &identity, const std
     return context;
 }
 
-PeerBlacklist::PeerBlacklist(std::string_view listener) : listener_(listener)
+bool TLSChannel::peer_violation(const asio::error_code &error) noexcept
+{
+    if (error.category() != asio::error::get_ssl_category() || ERR_GET_LIB(error.value()) != ERR_LIB_SSL)
+        return false;
+
+    switch (ERR_GET_REASON(error.value()))
+    {
+    case SSL_R_CERTIFICATE_VERIFY_FAILED:
+    case SSL_R_PEER_DID_NOT_RETURN_A_CERTIFICATE:
+    case SSL_R_BAD_SIGNATURE:
+    case SSL_R_HTTP_REQUEST:
+    case SSL_R_HTTPS_PROXY_REQUEST:
+    case SSL_R_WRONG_VERSION_NUMBER:
+    case SSL_R_UNKNOWN_PROTOCOL:
+    case SSL_R_BAD_RECORD_TYPE:
+    case SSL_R_BAD_PACKET_LENGTH:
+    case SSL_R_BAD_HANDSHAKE_LENGTH:
+    case SSL_R_BAD_EXTENSION:
+    case SSL_R_UNEXPECTED_MESSAGE:
+        return true;
+    default:
+        return false;
+    }
+}
+
+PeerBlacklist::PeerBlacklist(std::string_view listener, Renewal renewal) : listener_(listener), renewal_(renewal)
 {
 }
 
@@ -503,7 +530,7 @@ bool PeerBlacklist::blocked(asio::ip::address_v4 address)
     {
         return false;
     }
-    if (found->second.rounds < maximum_rounds)
+    if (renewal_ == Renewal::ExtendOnReject && found->second.rounds < maximum_rounds)
     {
         ++found->second.rounds;
     }

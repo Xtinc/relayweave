@@ -53,13 +53,15 @@ class PeerBlacklist
     static constexpr std::uint16_t initial_rounds = 30;
     static constexpr std::uint16_t maximum_rounds = 720;
     static constexpr std::size_t capacity = 16384;
+    enum class Renewal { Fixed, ExtendOnReject };
     enum class Result { None, Banned, Full };
 
     /**
      * @brief Initialize the listener's common aging clock without starting a timer.
      * @param listener Listener name copied for ban and capacity diagnostics.
+     * @param renewal Only NodeLink TCP extends an active ban on each rejected connection.
      */
-    explicit PeerBlacklist(std::string_view listener);
+    explicit PeerBlacklist(std::string_view listener, Renewal renewal = Renewal::Fixed);
 
     std::string_view listener() const noexcept
     {
@@ -67,7 +69,7 @@ class PeerBlacklist
     }
 
     /**
-     * @brief Age all entries, then reject and extend an active ban by one round, capped at 720.
+     * @brief Age entries and reject active bans according to the listener renewal policy.
      * @param address IPv4 source of a newly accepted TCP socket, independent of its source port.
      * @return True when the socket must be rejected; false for loopback, an allowed or expired source.
      * @pre Call exactly once per accepted socket, on this listener's executor.
@@ -75,7 +77,7 @@ class PeerBlacklist
     bool blocked(asio::ip::address_v4 address);
 
     /**
-     * @brief Record one connection ending before authentication or authorization, banning on the fifth this round.
+     * @brief Record one qualifying failure, banning on the fifth this round.
      * @param address IPv4 source captured before transferring ownership of the accepted socket.
      * @param reason Diagnostic reason used only when a new ban is installed.
      * @return Banned on a new ban, Full on the first capacity failure per round, otherwise None.
@@ -94,6 +96,7 @@ class PeerBlacklist
     void age(Clock::time_point now);
 
     std::string listener_;
+    Renewal renewal_;
     Clock::time_point round_at_ = Clock::now();
     std::map<std::uint32_t, Entry> entries_;
     bool capacity_reported_ = false;
@@ -215,10 +218,12 @@ class TLSChannel : public std::enable_shared_from_this<TLSChannel>
         finalize_close();
     }
     /**
-     * @brief Distinguish expired devices from incomplete handshakes behind a shared address.
-     * @return True when certificate verification failed due to expiry.
+     * @brief Classify a server handshake failure for control listener admission.
+     * @param error Error returned by the failed TLS handshake.
+     * @return True only for explicit certificate or protocol violations. Transport errors,
+     * including EOF reported by OpenSSL, never count against the source address.
      */
-    bool peer_expired() { return SSL_get_verify_result(stream_.native_handle()) == X509_V_ERR_CERT_HAS_EXPIRED; }
+    static bool peer_violation(const asio::error_code &error) noexcept;
 
   private:
     asio::awaitable<void> run();

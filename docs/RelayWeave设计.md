@@ -1786,34 +1786,19 @@ Node 与 Agent 共用可选的 `channel` 配置。握手、断开和心跳间隔
 
 #### 9.1.1 Node IPv4 临时黑名单
 
-Agent 控制、Agent TCP 数据、集群控制和 NodeLink TCP 四个监听入口在创建时使用 IPv4 地址，各自直接持有
-`protocol/PeerBlacklist`。入口之间及 Node 之间不共享封禁；键为实际 socket 来源的 IPv4 地址，忽略源端口。
-每个实例仅在所属的单线程执行域访问，无锁、无独立协程；UDP 维持现有校验与丢弃策略。
-黑名单默认启用，参数固定，不增加 JSON 配置；只保存在内存中，重启清空。
-`127.0.0.0/8` 回环网段统一豁免：不记录失败、不占用黑名单容量、不封禁或续封；连接仍须通过原有认证和授权。
+Agent 控制、集群控制和 NodeLink TCP 分别持有 `PeerBlacklist`。各 Node 和各入口独立按 socket 来源 IPv4 计数，忽略源端口。回环网段 `127.0.0.0/8` 免计数和封禁，仍须完成原有认证或授权。黑名单只保存在内存中，不增加 JSON 配置。
 
-每轮一分钟，以实例共同的 `steady_clock` 基准划分。在同一轮内累计五次未完成认证或授权的连接后，封禁剩余轮数设为
-30；每个来自已封禁地址的 TCP 新连接被拒绝时增加一轮，剩余轮数最高为 720。每次访问先检查是否跨轮，
-跨轮时统一扫描：清除未封禁 IP 的失败计数，从已封禁 IP 的剩余轮数中扣除经过的轮数，归零则删除。
-每个 IP 只保存计数器，不保存单独的时间戳、失败时间线或定时器；空闲期间无维护任务，下次访问统一补齐。
-跨分钟边界的失败不合并；首次封禁实际约 29–30 分钟，720 轮表示约 12 小时的剩余时长上限，持续访问可持续续封。
-成功接入不清除本轮失败；封禁前已接受的连接后续失败不续封，也不重复触发封禁日志。
+| 入口 | 计入失败的条件 | 封禁期间的新连接 |
+|---|---|---|
+| Agent 控制、集群控制 | mTLS 握手时客户端证书缺失、校验失败，或明确的协议错误，如明文 HTTP、非法 TLS 记录和握手消息 | 拒绝，封禁到期时间不变 |
+| NodeLink TCP | 连接在完成 attach 凭据校验前退出 | 拒绝并增加一轮，剩余轮数上限 720 |
+| Agent TCP 数据 | 不维护黑名单 | 仍按容量和绑定期限接入 |
 
-判据统一为连接退出时是否已经完成认证或授权，不再区分协议错误、证书错误、EOF/RST 或超时。
-Agent 和集群控制入口以 TLS 握手完成为认证成功；NodeLink TCP 以 attach 凭据校验通过为授权成功。
-Agent 数据入口保留原来的 `wait_read`，等待对端活动或授权取消；退出时仍在未绑定表内就累计一次。
-正常授权取消等待、移交 socket 并删除未绑定记录，因此不会被计数，无需读或 peek 业务字节。
-每个连接最多记一次，服务停机清理、容量拒绝以及认证或授权成功后的业务异常不累计。
+两个控制入口仅在 Node 运行期间统计 `TLSChannel::peer_violation` 明确列出的握手错误。客户端证书过期导致的校验失败也计入。EOF（含 TLS 意外截断）、RST、握手超时、取消、未知错误和握手成功后的业务异常都不计数。Agent TCP 数据连接由 `tcp.max_setup_connections` 和 `tcp.setup_timeout_ms` 限制，绑定前断开、超时或提前发送数据只回收该连接。绑定仍须通过已认证控制通道提交 `RelayAttach`，校验 Agent 会话、角色、UUID、票据和连接编号。
 
-accept 直接返回来源端点，无需再查询 socket 地址；成功后只查询一次黑名单，命中即关闭 socket，不进行 TLS
-握手、不生成数据连接编号或创建会话；
-不主动关闭已有连接。TCP 连接建立仍由内核处理。每个入口最多保留 16384 个地址，表满时保留已有封禁，暂停新增
-地址记录，并且每轮最多打印一次容量错误。新封禁打印一条 INF，含入口、IP、失败次数、轮数和最后违规原因，
-续封及拒绝不逐次打印。
+每个入口在所属单线程执行域内使用共同的 `steady_clock` 分钟边界。同一轮内累计 5 次失败即封禁 30 轮，初始有效时间约 29～30 分钟。跨轮时按经过的轮数扣减剩余封禁，清除未封禁地址的失败计数。成功接入不清除本轮失败。停机清理、容量拒绝和已完成授权的连接不计数。封禁只影响新连接，accept 后命中即关闭，不影响已有连接。
 
-四个入口将新封禁和每轮首次容量不足分别记为 `blacklist.ban` 和 `blacklist.full`。两个控制入口直接写入日志。
-Agent 数据和 NodeLink TCP 入口通过 `NodeJournal::post_blacklist` 将事件投递给 `control_io`，不占用 Link/Flow
-通知队列。投递任务复制事件参数并借用节点日志。节点持有者按 8.1.1 节的顺序等待数据线程和控制线程退出，保证日志在任务执行期间始终有效。
+每个黑名单最多保留 16384 个地址，表满时保留已有记录。新封禁记录 `blacklist.ban`，每轮首次容量不足记录 `blacklist.full`，拒绝和续封不逐次记录。控制入口直接写入节点日志，NodeLink TCP 通过 `NodeJournal::post_blacklist` 投递到 `control_io`，不占用 Link/Flow 通知队列。
 
 ### 9.2 RelayAgent 完整配置字典与示例
 
@@ -2330,7 +2315,7 @@ Node 回显 `request_id` 并返回 `errors` 数组。全部成功时数组为空
 | **`protocol/inc/flow_protocol.h`**<br>`protocol/src/flow_protocol.cpp` | `FlowProtocol`<br>`FlowState`<br>`FlowStream`<br>`FlowDatagram` | `cluster_data_io` | 逻辑流状态机、端点接口抽象、逐跳信用发布与背压、帧分发管理。 |
 | **`protocol/inc/lnk_channel.h`**<br>`protocol/src/lnk_channel.cpp` | `LnkChannel`<br>`NodeLink`<br>`PooledBuffer`<br>`LnkFrame` | `cluster_data_io` | 物理相邻节点 Socket（TCP/UDP）长连接维护、PMR 缓冲池管理、帧定界。 |
 | **`protocol/inc/fair_queue.h`** | `FairQueue<Tag, T>` | `cluster_data_io` | 物理 TCP NodeLink 上的流标签交错插入近似公平调度器。 |
-| **`protocol/inc/tls_channel.h`**<br>`protocol/src/tls_channel.cpp` | `TLSChannel`<br>`PeerBlacklist` | 连接或监听入口所属执行域 | mTLS 控制通道、帧读取、业务 X.509 认证配置，以及各 TCP 入口独立的 IPv4 违规计数与临时封禁。 |
+| **`protocol/inc/tls_channel.h`**<br>`protocol/src/tls_channel.cpp` | `TLSChannel`<br>`PeerBlacklist` | 连接或监听入口所属执行域 | mTLS 控制通道、帧读取、业务 X.509 认证配置，以及控制入口和 NodeLink TCP 各自的 IPv4 违规计数与临时封禁。 |
 | **`protocol/inc/dualindex_map.h`** | `DualIndexMap` | 调用方串行访问 | 唯一主键查询、按副键限制容量和整组删除、按主键有序遍历。 |
 | **`protocol/inc/icmp.h`**<br>`protocol/src/icmp.cpp` | `ICMP` | `control_io` | 共享 Echo 收发、周期采样、MTU 搜索和按地址缓存。 |
 | **`protocol/inc/xfr_channel.h`**<br>`protocol/src/xfr_channel.cpp` | `connect_relay`、`connect_relay_endpoint` | 连接所属执行器 | 主动 TCP 建连、MSS 上限和双向流转发。 |

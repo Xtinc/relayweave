@@ -83,6 +83,8 @@ class RelayNode
     void sync_revocations(const njson &policy);
     void publish_revocations(const njson &policy);
     asio::awaitable<void> control_accept_loop();
+    /** @brief Count explicit handshake violations on control_io only while the Node is running. */
+    void record_handshake_failure(PeerBlacklist &list, asio::ip::address_v4 source, const asio::system_error &error);
     asio::awaitable<void> run_control_session(SessionId id, ControlSessionPtr session, asio::ip::address_v4 source);
     void handle_cluster_message(CtrlCommand command, CtrlMessage message);
     /** @brief Stop admission and invalidate business state before notifying the external owner. */

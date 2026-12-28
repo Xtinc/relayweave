@@ -46,7 +46,7 @@ int main()
         require(restarted.report(cursors, "a").at("entries").size() == 1, "Restart lost events");
         // The journal remains alive after the listener's name goes out of scope.
         {
-            std::string listener = "agent-data";
+            std::string listener = "nodelink-tcp";
             const auto source = asio::ip::make_address_v4("192.0.2.1");
             restarted.post_blacklist(listener, source, PeerBlacklist::Result::None);
             restarted.post_blacklist(listener, source, PeerBlacklist::Result::Full);
@@ -60,7 +60,7 @@ int main()
         NodeJournal::validate_report(next);
         const auto &posted = next.at("entries").at(0);
         require(next.at("next_seq") == 3 && posted.at("code") == "blacklist.full" &&
-                    posted.at("detail") == "listener=agent-data limit=16384",
+                    posted.at("detail") == "listener=nodelink-tcp limit=16384",
                 "Posted event did not share the control journal or retain its listener name");
 
         auto bad = all;

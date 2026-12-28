@@ -45,9 +45,8 @@ void verify_late_cancellation()
 {
     asio::io_context control(1), data(1);
     RelayIdAllocator ids;
-    NodeJournal journal(control.get_executor());
     const StreamNodeConfig config{"127.0.0.1", 0, 1, 1, 2s, {}};
-    StreamPipeline streams(data.get_executor(), journal, ids, config);
+    StreamPipeline streams(data.get_executor(), ids, config);
     streams.stop();
     auto session = [&]() -> asio::awaitable<void> {
         RelayTransport::Setup options{std::chrono::steady_clock::now() + 2s, {}, "consumer"};
@@ -72,14 +71,13 @@ struct Fixture
     asio::executor_work_guard<asio::io_context::executor_type> work{transfer.get_executor()};
     RelayIdAllocator ids;
     std::shared_ptr<ServiceTraffic> traffic = std::make_shared<ServiceTraffic>();
-    NodeJournal journal{control.get_executor()};
     const StreamNodeConfig tcp_config{
         "127.0.0.1", tcp::acceptor(control, {asio::ip::address_v4::loopback(), 0}).local_endpoint().port(),
         16, 16, 2s, {}};
     const DatagramNodeConfig udp_config{
         "127.0.0.1", udp::socket(control, {asio::ip::address_v4::loopback(), 0}).local_endpoint().port(),
         16, 2s, {}};
-    StreamPipeline streams{transfer.get_executor(), journal, ids, tcp_config};
+    StreamPipeline streams{transfer.get_executor(), ids, tcp_config};
     DatagramMgr datagrams{transfer.get_executor(), ids, udp_config};
     std::thread worker;
 

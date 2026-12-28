@@ -1,4 +1,5 @@
 #include "node_fixture.h"
+#include "platform.h"
 #include <future>
 #include <iostream>
 
@@ -172,7 +173,17 @@ static void failed_start_drains_published_tasks()
 {
     // Fail the master bind after the data listeners and metrics tasks have started.
     asio::io_context io;
-    asio::ip::tcp::acceptor occupied(io, {asio::ip::address_v4::loopback(), 0});
+    asio::ip::tcp::acceptor occupied(io);
+    occupied.open(asio::ip::tcp::v4());
+#if RELAYWEAVE_PLATFORM_WINDOWS
+    // The cluster listener enables SO_REUSEADDR, so reserve the test port exclusively.
+    const BOOL exclusive = TRUE;
+    require_shutdown(::setsockopt(occupied.native_handle(), SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                                  reinterpret_cast<const char *>(&exclusive), sizeof(exclusive)) == 0,
+                     "Could not reserve the cluster control port");
+#endif
+    occupied.bind({asio::ip::address_v4::loopback(), 0});
+    occupied.listen();
     ShutdownNode f(occupied.local_endpoint().port());
     bool failed = false;
     try
@@ -182,6 +193,9 @@ static void failed_start_drains_published_tasks()
     catch (const asio::system_error &error)
     {
         failed = error.code() == asio::error::address_in_use;
+#if RELAYWEAVE_PLATFORM_WINDOWS
+        failed = failed || error.code() == asio::error::access_denied;
+#endif
     }
     using State = decltype(test_access::RelayNode_state_(f.node).load());
     require_shutdown(failed && test_access::RelayNode_state_(f.node).load() == State::Stopping,

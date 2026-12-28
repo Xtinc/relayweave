@@ -1,17 +1,17 @@
 #include "tls_channel.h"
-#include "platform.h"
 #include "node_fixture.h"
 #include <array>
 #include <future>
 #include <iostream>
+#include <openssl/err.h>
+#include <openssl/sslerr.h>
 
 TEST_MEMBER(RelayNode, control_acceptor_)
 TEST_MEMBER(RelayNode, control_blacklist_)
+TEST_MEMBER(RelayNode, record_handshake_failure)
 TEST_MEMBER(RelayNode, journal_)
 TEST_MEMBER(RelayNode, tcp_pipeline_)
 TEST_MEMBER(StreamPipeline, acceptor_)
-TEST_MEMBER(StreamPipeline, blacklist_)
-TEST_MEMBER(StreamPipeline, record_failure)
 TEST_MEMBER(StreamPipeline, bind)
 TEST_MEMBER(ClusterMgr, acceptor_)
 TEST_MEMBER(ClusterMgr, blacklist_)
@@ -25,16 +25,12 @@ namespace
 {
 using namespace std::chrono_literals;
 using tcp = asio::ip::tcp;
-const auto loopback = asio::ip::address_v4::loopback();
-#if RELAYWEAVE_PLATFORM_WINDOWS
-// Windows can bind a 127/8 alias yet fail to connect from it to 127.0.0.1.
-// peer_blacklist covers the entire exempt range independently of socket routing.
-const auto pending_source = loopback;
-const auto early_source = loopback;
-#else
-const auto pending_source = asio::ip::make_address_v4("127.0.0.2");
-const auto early_source = asio::ip::make_address_v4("127.0.0.3");
-#endif
+const auto source = asio::ip::make_address_v4("192.0.2.1");
+
+asio::system_error tls_error(int reason)
+{
+    return asio::system_error(static_cast<int>(ERR_PACK(ERR_LIB_SSL, 0, reason)), asio::error::get_ssl_category());
+}
 
 void require(bool condition, const char *reason)
 {
@@ -43,19 +39,6 @@ void require(bool condition, const char *reason)
         throw std::runtime_error(reason);
     }
 }
-
-asio::awaitable<void> pause(std::chrono::milliseconds duration)
-{
-    asio::steady_timer timer(co_await asio::this_coro::executor);
-    timer.expires_after(duration);
-    co_await timer.async_wait(asio::use_awaitable);
-}
-
-struct State
-{
-    int failures = 0;
-    int rounds = 0;
-};
 
 /** @brief Own a real four-executor Node and drain it before joining worker threads. */
 struct Fixture
@@ -133,10 +116,6 @@ struct Fixture
 
     asio::any_io_executor executor(int index)
     {
-        if (index == 1)
-        {
-            return transfer.get_executor();
-        }
         if (index == 3)
         {
             return data.get_executor();
@@ -150,10 +129,6 @@ struct Fixture
         {
             return test_access::RelayNode_control_blacklist_(node);
         }
-        if (index == 1)
-        {
-            return test_access::StreamPipeline_blacklist_(pipeline());
-        }
         if (index == 2)
         {
             return test_access::ClusterMgr_blacklist_(test_node::cluster(node));
@@ -161,40 +136,9 @@ struct Fixture
         return test_access::LnkChannel_blacklist_(links());
     }
 
-    asio::awaitable<State> state(int index, asio::ip::address_v4 source = loopback)
-    {
-        auto read = [this, index, source]() -> asio::awaitable<State> {
-            const auto &entries = test_access::PeerBlacklist_entries_(blacklist(index));
-            const auto found = entries.find(source.to_uint());
-            if (found == entries.end())
-            {
-                co_return State{};
-            }
-            co_return State{found->second.failures, found->second.rounds};
-        };
-        co_return co_await asio::co_spawn(executor(index), read(), asio::use_awaitable);
-    }
-
-    asio::awaitable<void> expect(int index, int failures, int rounds, asio::ip::address_v4 source = loopback)
-    {
-        const auto deadline = std::chrono::steady_clock::now() + 1s;
-        for (;;)
-        {
-            const auto value = co_await state(index, source);
-            if (value.failures == failures && value.rounds == rounds)
-            {
-                co_return;
-            }
-            require(std::chrono::steady_clock::now() < deadline, "Listener penalty did not match expected state");
-            co_await pause(1ms);
-        }
-    }
-
-    asio::awaitable<tcp::socket> connect(int index, asio::ip::address_v4 source = loopback)
+    asio::awaitable<tcp::socket> connect(int index)
     {
         tcp::socket socket(co_await asio::this_coro::executor);
-        socket.open(tcp::v4());
-        socket.bind({source, 0});
         co_await socket.async_connect(endpoints[index], asio::cancel_after(1s, asio::use_awaitable));
         co_return std::move(socket);
     }
@@ -225,28 +169,34 @@ void blacklist_without_flow_notifications()
 
 void blacklist_journal(Fixture &fixture)
 {
-    const std::array<std::string, 4> listeners{"agent-control", "agent-data", "cluster-control", "nodelink-tcp"};
-    for (int index = 0; index < 4; ++index)
+    const std::array<std::string, 3> listeners{"agent-control", "cluster-control", "nodelink-tcp"};
+    for (int index : {0, 2, 3})
     {
         asio::post(fixture.executor(index), asio::use_future([&fixture, index] {
             auto &list = fixture.blacklist(index);
-            const auto source = asio::ip::make_address_v4("192.0.2.1");
+            if (index != 3)
+            {
+                for (const auto &error : {asio::system_error(asio::error::connection_reset),
+                                          asio::system_error(asio::error::operation_aborted),
+                                          tls_error(SSL_R_UNEXPECTED_EOF_WHILE_READING)})
+                    test_access::RelayNode_record_handshake_failure(fixture.node, list, source, error);
+                require(test_access::PeerBlacklist_entries_(list).empty(), "Transport failure consumed a penalty");
+            }
             const auto fail = [&](asio::ip::address_v4 ip) {
-                if (index == 1)
-                    test_access::StreamPipeline_record_failure(fixture.pipeline(), ip);
-                else if (index == 3)
+                if (index == 3)
                     test_access::LnkChannel_record_failure(fixture.links(), ip, "local diagnostic");
                 else
-                {
-                    const auto result = list.record_failure(ip, "local diagnostic");
-                    test_access::RelayNode_journal_(fixture.node).record_blacklist(list.listener(), ip, result);
-                }
+                    test_access::RelayNode_record_handshake_failure(fixture.node, list, ip,
+                                                                  tls_error(SSL_R_CERTIFICATE_VERIFY_FAILED));
             };
             for (int attempt = 0; attempt < PeerBlacklist::failure_limit; ++attempt)
                 fail(source);
             require(list.blocked(source), "Expected a ban after reaching the failure limit");
             fail(source);
-            if (index == 1)
+            const auto rounds = test_access::PeerBlacklist_entries_(list).at(source.to_uint()).rounds;
+            const auto expected = index == 3 ? PeerBlacklist::initial_rounds + 1 : PeerBlacklist::initial_rounds;
+            require(rounds == expected, "Wrong listener renewal policy");
+            if (index == 3)
             {
                 for (std::uint32_t ip = 1; ip <= PeerBlacklist::capacity + 1; ++ip)
                     fail(asio::ip::address_v4(ip));
@@ -271,7 +221,7 @@ void blacklist_journal(Fixture &fixture)
         }
         if (entry.at("code") == "blacklist.full")
         {
-            require(entry.at("level") == "error" && entry.at("detail") == "listener=agent-data limit=16384",
+            require(entry.at("level") == "error" && entry.at("detail") == "listener=nodelink-tcp limit=16384",
                     "Wrong blacklist capacity event");
             ++full;
         }
@@ -300,12 +250,11 @@ template <class Stream> asio::awaitable<std::size_t> drain(Stream &stream)
 
 asio::awaitable<void> unfinished_connections(Fixture &fixture)
 {
-    const auto source = early_source;
     for (int index = 0; index < 4; ++index)
     {
         for (const bool reset : {false, true})
         {
-            auto socket = co_await fixture.connect(index, source);
+            auto socket = co_await fixture.connect(index);
             if (index == 1)
             {
                 RelayAttach::ConnectionId id{};
@@ -316,24 +265,17 @@ asio::awaitable<void> unfinished_connections(Fixture &fixture)
                 socket.set_option(asio::socket_base::linger(true, 0));
             }
             socket.close();
-            co_await fixture.expect(index, 0, 0, source);
         }
     }
     for (int index = 0; index < 3; ++index)
     {
-        auto socket = co_await fixture.connect(index, source);
+        auto socket = co_await fixture.connect(index);
         co_await drain(socket);
-        co_await fixture.expect(index, 0, 0, source);
     }
-    auto unknown = co_await fixture.connect(3, source);
+    auto unknown = co_await fixture.connect(3);
     const auto frame = WireMessage::pack(CtrlMessage(CtrlCommand::LinkAttach, njson{{"id", 987654321U}}));
     co_await asio::async_write(unknown, asio::buffer(frame), asio::use_awaitable);
     co_await drain(unknown);
-    co_await fixture.expect(3, 0, 0, source);
-    for (int index = 0; index < 4; ++index)
-    {
-        co_await fixture.expect(index, 0, 0);
-    }
 }
 
 asio::awaitable<void> authorized_data(Fixture &fixture)
@@ -355,7 +297,6 @@ asio::awaitable<void> authorized_data(Fixture &fixture)
         co_return;
     };
     co_await asio::co_spawn(fixture.transfer, release(), asio::use_awaitable);
-    co_await fixture.expect(1, 0, 0);
 }
 
 asio::awaitable<void> stale_link(Fixture &fixture)
@@ -370,15 +311,13 @@ asio::awaitable<void> stale_link(Fixture &fixture)
         co_return;
     };
     co_await asio::co_spawn(fixture.data, prepare(), asio::use_awaitable);
-    const auto source = early_source;
-    auto socket = co_await fixture.connect(3, source);
+    auto socket = co_await fixture.connect(3);
     const auto frame = WireMessage::pack(CtrlMessage(
         CtrlCommand::LinkAttach,
         njson{{"id", 41U}, {"epoch", 6U}, {"node", "peer"}, {"token", "test-token"},
               {"data_version", LnkFrameHeader::version}}));
     co_await asio::async_write(socket, asio::buffer(frame), asio::use_awaitable);
     co_await drain(socket);
-    co_await fixture.expect(3, 0, 0, source);
 }
 
 asio::awaitable<void> violate(Fixture &fixture, int index, int attempt)
@@ -437,18 +376,23 @@ asio::awaitable<void> bad_certificate(Fixture &fixture, int index)
     }
 }
 
+asio::awaitable<TLSStream> connect_control(Fixture &fixture)
+{
+    TLSStream stream(co_await fixture.connect(0), fixture.client_context);
+    configure_tls_client(stream, "127.0.0.1");
+    co_await stream.async_handshake(asio::ssl::stream_base::client, asio::cancel_after(1s, asio::use_awaitable));
+    const auto identify = WireMessage::pack(CtrlMessage(CtrlCommand::ServerIdentify, njson::object()));
+    co_await asio::async_write(stream, asio::buffer(identify), asio::use_awaitable);
+    require((co_await read_ctrl_frame(stream, std::chrono::steady_clock::now() + 1s)).type() == CtrlCommand::ServerIdentified,
+            "Control identification failed");
+    co_return std::move(stream);
+}
+
 asio::awaitable<void> scenario(Fixture &fixture, std::vector<tcp::socket> &pending)
 {
     co_await unfinished_connections(fixture);
-    co_await authorized_data(fixture);
     co_await stale_link(fixture);
-    TLSStream existing(co_await fixture.connect(0), fixture.client_context);
-    configure_tls_client(existing, "127.0.0.1");
-    co_await existing.async_handshake(asio::ssl::stream_base::client, asio::cancel_after(1s, asio::use_awaitable));
-    const auto identify = WireMessage::pack(CtrlMessage(CtrlCommand::ServerIdentify, njson::object()));
-    co_await asio::async_write(existing, asio::buffer(identify), asio::use_awaitable);
-    require((co_await read_ctrl_frame(existing, std::chrono::steady_clock::now() + 1s)).type() == CtrlCommand::ServerIdentified,
-            "Missing initial control response");
+    auto existing = co_await connect_control(fixture);
     for (int index = 0; index < 4; ++index)
     {
         for (int attempt = 1; attempt <= 5; ++attempt)
@@ -461,7 +405,6 @@ asio::awaitable<void> scenario(Fixture &fixture, std::vector<tcp::socket> &pendi
             {
                 co_await violate(fixture, index, attempt);
             }
-            co_await fixture.expect(index, 0, 0);
         }
         auto admitted = co_await fixture.connect(index);
         if (index == 3)
@@ -471,32 +414,23 @@ asio::awaitable<void> scenario(Fixture &fixture, std::vector<tcp::socket> &pendi
         }
         require(co_await drain(admitted) == (index == 1 ? sizeof(RelayAttach::ConnectionId) : 0),
                 "Loopback connection did not follow normal authentication or authorization");
-        co_await fixture.expect(index, 0, 0);
-        for (int other = index + 1; other < 4; ++other)
-        {
-            co_await fixture.expect(other, 0, 0);
-        }
     }
+    // Binding must still succeed after repeated abandoned data connections.
+    co_await authorized_data(fixture);
     const auto ping = WireMessage::pack(CtrlMessage(CtrlCommand::Ping));
     co_await asio::async_write(existing, asio::buffer(ping), asio::cancel_after(1s, asio::use_awaitable));
     require((co_await read_ctrl_frame(existing, std::chrono::steady_clock::now() + 1s)).type() == CtrlCommand::Pong,
             "Loopback failures interrupted an authenticated connection");
     existing.lowest_layer().close();
 
-    TLSStream fresh(co_await fixture.connect(0), fixture.client_context);
-    configure_tls_client(fresh, "127.0.0.1");
-    co_await fresh.async_handshake(asio::ssl::stream_base::client, asio::cancel_after(1s, asio::use_awaitable));
-    co_await asio::async_write(fresh, asio::buffer(ping), asio::cancel_after(1s, asio::use_awaitable));
-    require((co_await read_ctrl_frame(fresh, std::chrono::steady_clock::now() + 1s)).type() == CtrlCommand::Pong,
-            "Loopback failures prevented a new authenticated connection");
+    auto fresh = co_await connect_control(fixture);
     fresh.lowest_layer().close();
 
-    pending.push_back(co_await fixture.connect(3, pending_source));
-    pending.push_back(co_await fixture.connect(0, pending_source));
-    pending.push_back(co_await fixture.connect(1, pending_source));
+    pending.push_back(co_await fixture.connect(3));
+    pending.push_back(co_await fixture.connect(0));
+    pending.push_back(co_await fixture.connect(1));
     RelayAttach::ConnectionId id{};
     co_await asio::async_read(pending.back(), asio::buffer(id), asio::cancel_after(1s, asio::use_awaitable));
-    require((co_await fixture.state(1, pending_source)).rounds == 0, "Loopback source was penalized");
 }
 } // namespace
 
@@ -513,14 +447,16 @@ int main()
         client.run();
         result.get();
         require(fixture.node.stop(), "Node did not drain authenticated or pending connections");
-        for (const int index : {0, 1, 2, 3})
+        for (const int index : {0, 2, 3})
         {
-            auto check = [&fixture, index]() -> asio::awaitable<void> {
-                const auto &entries = test_access::PeerBlacklist_entries_(fixture.blacklist(index));
-                require(entries.empty(), "Listener recorded a loopback failure or shutdown penalty");
-                co_return;
-            };
-            asio::co_spawn(fixture.executor(index), check(), asio::use_future).get();
+            asio::post(fixture.executor(index), asio::use_future([&fixture, index] {
+                auto &list = fixture.blacklist(index);
+                if (index != 3)
+                    test_access::RelayNode_record_handshake_failure(fixture.node, list, source,
+                                                                  tls_error(SSL_R_HTTP_REQUEST));
+                require(test_access::PeerBlacklist_entries_(list).empty(),
+                        "Listener recorded a loopback failure or shutdown penalty");
+            })).get();
         }
         std::cout << "node_blacklist_test passed\n";
         return 0;

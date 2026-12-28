@@ -262,9 +262,11 @@ class ClusterMgr::ClusterSession : public ClusterParticipant
         }
         catch (const asio::system_error &exception)
         {
-            if (exception.code() != asio::experimental::error::channel_cancelled &&
-                exception.code() != asio::experimental::error::channel_closed && manager_.running_)
+            if (manager_.running_ && exception.code() != asio::experimental::error::channel_cancelled &&
+                exception.code() != asio::experimental::error::channel_closed)
             {
+                if (!authenticated)
+                    manager_.server_.record_handshake_failure(manager_.blacklist_, source, exception);
                 PROXY_ERROR_PRINT("Cluster session failed node=%s reason=%s", node_id_.c_str(), exception.what());
             }
         }
@@ -272,12 +274,6 @@ class ClusterMgr::ClusterSession : public ClusterParticipant
         {
             if (manager_.running_)
                 PROXY_ERROR_PRINT("Cluster session failed node=%s reason=%s", node_id_.c_str(), exception.what());
-        }
-        if (!authenticated && manager_.running_)
-        {
-            auto &blacklist = manager_.blacklist_;
-            const auto result = blacklist.record_failure(source, "cluster authentication incomplete");
-            manager_.server_.journal_.record_blacklist(blacklist.listener(), source, result);
         }
         channel_->disconnect();
         if (!node_id_.empty())

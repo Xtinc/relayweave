@@ -51,12 +51,13 @@ void rounds_and_expiry()
     advance(119s);
     ban(list, address);
     advance(30min + 59s);
-    require(list.blocked(address), "Ban expired too soon");
-    advance(32min);
-    require(!list.blocked(address), "Rejected access did not extend the ban by exactly one round");
+    for (int i = 0; i < 3; ++i)
+        require(list.blocked(address), "Control ban ended early");
+    advance(31min);
+    require(!list.blocked(address), "Repeated control connections extended a fixed ban");
     ban(list, address);
     require(list.record_failure(address, "late failure") == Result::None, "Late failure reported another ban");
-    advance(62min);
+    advance(61min);
     require(!list.blocked(address), "Late failure renewed a ban");
     ban(list, address);
     advance(48h);
@@ -86,7 +87,7 @@ void loopback_exemption()
 
 void renewal_and_cap()
 {
-    PeerBlacklist list("test");
+    PeerBlacklist list("nodelink-tcp", PeerBlacklist::Renewal::ExtendOnReject);
     const auto start = test_access::PeerBlacklist_round_at_(list);
     ban(list, address);
     for (int i = 0; i < 1000; ++i)

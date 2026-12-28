@@ -2,7 +2,6 @@
 #define RELAYWEAVE_STREAM_PIPELINE_H
 
 #include "node_common.h"
-#include "node_journal.h"
 #include "tls_channel.h"
 #include "xfr_channel.h"
 #include <map>
@@ -27,11 +26,10 @@ class StreamPipeline : public RelayTransport
     /**
      * @brief Configure listener, setup admission, relay capacity, deadline, and traffic limits.
      * @param executor Single-threaded transfer_tcp_io executor owning listener, pair state, and stream I/O.
-     * @param journal Borrowed Node journal for posting blacklist notices to control_io.
      * @param id_allocator Borrowed Node-wide allocator for TCP, TLS, and UDP relay resources.
      * @param config Node-owned stream settings borrowed until all data tasks drain.
      */
-    StreamPipeline(asio::any_io_executor executor, NodeJournal &journal, RelayIdAllocator &id_allocator,
+    StreamPipeline(asio::any_io_executor executor, RelayIdAllocator &id_allocator,
                    const StreamNodeConfig &config);
 
     asio::any_io_executor executor() const override
@@ -69,20 +67,16 @@ class StreamPipeline : public RelayTransport
     /** @brief Await greeting completion and claim the socket; authorizations are already deduplicated. */
     asio::awaitable<void> bind(RelayAttach request);
     asio::awaitable<void> accept_loop();
-    void record_failure(asio::ip::address_v4 source);
     struct PendingConnection;
-    asio::awaitable<void> run_transfer_session(ConnectionId id, std::shared_ptr<PendingConnection> pending,
-                                               asio::ip::address_v4 source);
+    asio::awaitable<void> run_transfer_session(ConnectionId id, std::shared_ptr<PendingConnection> pending);
     // run_pair retains the endpoint and drains both directions before releasing it.
     asio::awaitable<void> read_remote_pair(RemotePair &endpoint, StreamActivity &activity);
     asio::awaitable<void> write_remote_pair(RemotePair &endpoint, StreamActivity &activity);
 
     asio::any_io_executor executor_;
-    NodeJournal &journal_;
     RelayIdAllocator &id_allocator_;
     const StreamNodeConfig &config_;
     tcp::acceptor acceptor_;
-    PeerBlacklist blacklist_{"agent-data"};
     std::unordered_map<std::uint64_t, std::shared_ptr<LocalPair>> local_pairs_;
     std::unordered_map<std::uint64_t, std::shared_ptr<RemotePair>> remote_pairs_;
     /** @brief Unclaimed sockets on the data executor; its size controls setup admission. */
