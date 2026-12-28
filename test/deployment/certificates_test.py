@@ -405,8 +405,9 @@ sys.exit(subprocess.run([tools[name], *args]).returncode)
                 self.assert_success(self.provision(role, '--install-certs',
                     str(self.deploy / package), '--cert-dir', str(self.target), alias=True))
                 self.assertEqual(set(self.snapshot()), {'node': NODE_FILES, 'agent': AGENT_FILES, 'dashboard': DASHBOARD_FILES}[role])
-                self.assert_success(self.provision(role, '--remove-certs',
-                    '--cert-dir', str(self.target), alias=True))
+                removed = self.provision(role, '--remove-certs', '--cert-dir', str(self.target), alias=True)
+                self.assert_success(removed)
+                self.assertNotIn('systemctl restart', removed.stdout)
                 self.assertEqual(self.snapshot(), {})
 
     def test_missing_operations_and_arguments_show_usage_without_side_effects(self):
@@ -421,6 +422,12 @@ sys.exit(subprocess.run([tools[name], *args]).returncode)
                 result = self.provision(role, '--help', alias=alias)
                 self.assert_success(result)
                 self.assertIn('Usage:', result.stderr)
+                for option in ('--install-certs', '--remove-certs', '--cert-dir'):
+                    self.assertEqual(option in result.stderr, role != 'proxy')
+                if role == 'proxy':
+                    for args in (('--install-certs', str(self.deploy / PACKAGES['agent'])), ('--remove-certs',)):
+                        result = self.provision(role, *args, '--dry-run', alias=alias)
+                        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
         for options, expected in (((), 2), (('--dry-run',), 2), (('--help',), 0)):
             result = run('bash', str(PROVISION), *options, stdin=subprocess.DEVNULL,
                          env=self.environment)
@@ -439,7 +446,7 @@ sys.exit(subprocess.run([tools[name], *args]).returncode)
         script = self.work / 'provision'
         script.write_text(PROVISION.read_text().replace('/etc/relayweave', str(self.work / 'etc')))
         config = self.work / 'source.json'
-        config.write_bytes((ROOT / 'node/node.example.json').read_bytes())
+        config.write_bytes((ROOT / 'examples/node.example.json').read_bytes())
         node = self.tools / 'relayweave-node'
         node.unlink()
         node.write_text("""#!/bin/bash
@@ -510,7 +517,7 @@ PYTHON
         config.write_text(json.dumps(settings))
         self.assert_success(deploy('--revoked-file', str(trusted)))
         self.assertEqual(custom.read_bytes(), trusted.read_bytes())
-        live.write_bytes((ROOT / 'node/node.example.json').read_bytes())
+        live.write_bytes((ROOT / 'examples/node.example.json').read_bytes())
         other.write_text('{"certificate":{"revoked_file":"revoked.json"}}')
         result = run('bash', str(script), 'node', '--install-certs', str(self.deploy / PACKAGES['node']),
                      '--dry-run', env=self.environment)
@@ -525,7 +532,7 @@ PYTHON
         script = self.work / 'provision'
         script.write_text(PROVISION.read_text().replace('/etc/relayweave', str(target)))
         config = target / 'node.json'
-        config.write_bytes((ROOT / 'node/node.example.json').read_bytes())
+        config.write_bytes((ROOT / 'examples/node.example.json').read_bytes())
         other = target / 'agent.json'
         command = ['bash', str(script), 'node', '--install-certs', str(self.deploy / PACKAGES['node'])]
         for content in (b'{', b'\xff'):
@@ -663,27 +670,42 @@ PYTHON
         self.assertIn('must run as root', result.stderr)
         self.assertFalse(self.target.exists())
 
-    def test_legacy_agent_node_and_proxy_dry_run_interfaces(self):
-        config = self.work / 'config.json'
-        for role, cert_dir in (('agent', self.agent), ('dashboard', self.agent),
-                               ('node', self.node), ('proxy', None)):
+    def test_certificate_directory_requires_explicit_certificate_action(self):
+        for role in ('node', 'agent', 'dashboard'):
+            config = ROOT / 'examples' / f'{role}.example.json'
+            for alias in (False, True):
+                with self.subTest(role=role, alias=alias):
+                    result = self.provision(role, '--config', str(config), '--cert-dir',
+                                            str(self.work), '--dry-run', alias=alias)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn('--cert-dir requires --install-certs ZIP or --remove-certs', result.stderr)
+        self.assertFalse(self.commands())
+
+    def test_config_only_does_not_deploy_certificates(self):
+        target = self.work / 'etc'
+        script = self.work / 'provision'
+        script.write_text(PROVISION.read_text().replace('/etc/relayweave', str(target)))
+        systemctl = self.tools / 'systemctl'
+        systemctl.unlink()
+        systemctl.write_text('#!/bin/bash\n[[ $1 == show ]] || exit 1\necho cap_net_raw\n')
+        systemctl.chmod(0o755)
+        for role in ('agent', 'dashboard', 'node', 'proxy'):
             with self.subTest(role=role):
-                config.write_bytes((ROOT / role / f'{role}.example.json').read_bytes())
-                options = ['--config', str(config), '--dry-run', '--restart']
-                if cert_dir:
-                    options += ['--cert-dir', str(cert_dir)]
-                script = self.work / 'legacy'
-                script.write_text(PROVISION.read_text().replace('/etc/relayweave', str(self.work / 'etc')))
-                result = run('bash', str(script), role, *options, env=self.environment)
+                config = ROOT / 'examples' / f'{role}.example.json'
+                options = ['bash', str(script), role, '--config', str(config)]
+                result = run(*options, '--dry-run', '--restart', env=self.environment)
                 self.assert_success(result)
                 self.assertIn('Component preflight: passed', result.stdout)
                 self.assertIn('restart only if active', result.stdout)
-                if cert_dir:
-                    self.assertIn(f'Certificate source: {cert_dir}', result.stdout)
-                result = run('bash', str(script), role, *options, env=dict(self.environment, FAIL_CHECK='1'))
-                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn('Certificate target:', result.stdout)
+                result = run(*options, env=dict(self.environment, FAIL_CHECK='1'))
                 self.assertIn('Staged preflight failed', result.stderr)
-                self.assertFalse((self.work / 'etc').exists())
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((target / f'{role}.json').exists())
+                self.assert_success(run(*options, env=self.environment))
+                self.assertEqual((target / f'{role}.json').read_bytes(), config.read_bytes())
+        self.assertEqual({p.name for p in target.iterdir()},
+                         {'node.json', 'agent.json', 'dashboard.json', 'proxy.json'})
 
     def test_certificate_operations_without_system_openssl(self):
         # Fail every OpenSSL invocation, even on hosts where it is installed.

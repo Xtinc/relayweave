@@ -41,7 +41,7 @@ def exercise(work, role, command):
         help_result = subprocess.run([*command, option], capture_output=True, check=True)
         assert b"--check-config" in help_result.stdout + help_result.stderr
     check({}, 78)
-    examples = {path.name: json.loads(path.read_text()) for path in (ROOT / role).glob("*.example.json")}
+    examples = {path.name: json.loads(path.read_text()) for path in (ROOT / "examples").glob(f"{role}*.example.json")}
     for name, value in examples.items():
         if role != "proxy":
             identity = {"node": "server", "dashboard": "dashboard"}.get(role)

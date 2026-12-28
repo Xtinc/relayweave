@@ -229,9 +229,9 @@ Node 的 UDP 建立超时使用 `udp.setup_timeout_ms`，默认 10000 毫秒；�
 
 在 Master 上部署管理看板时，给 Master 证书的 IP SAN 加入 `127.0.0.1`，用 `--verify-host 127.0.0.1` 核验。按[看板说明](../dashboard/README.md#2-服务端-agent-发布看板)只发布专用 TLS 服务，显式配置 `allowed_peer_ids`。看板主机不部署通用 Proxy。
 
-配置文件分别由 `agent/agent.example.json`、`node/node.example.json` 和 `proxy/proxy.example.json` 安装而来，并通过 Debian `conffiles` 机制管理。升级时 dpkg 保留管理员修改；如果新包也修改了模板，dpkg 按标准 conffile 规则决定是否询问替换。
+配置文件分别由 `examples/agent.example.json`、`examples/node.example.json` 和 `examples/proxy.example.json` 安装而来，并通过 Debian `conffiles` 机制管理。升级时 dpkg 保留管理员修改；如果新包也修改了模板，dpkg 按标准 conffile 规则决定是否询问替换。
 
-Node 和 Agent 包只创建证书目录，不包含证书或私钥；Proxy 不需要证书目录。不同主机需要部署的具体文件见 [证书制作与部署](证书制作与部署.md)。手工复制或由部署工具安装的证书不属于包文件，卸载或 purge 脚本不会主动删除它们。
+Node、Agent 和 Dashboard 的 Deb 包只创建证书目录，不包含运行证书或私钥。三个角色的 `relayweave-provision-<role>` 命令使用同一份脚本，统一用 `--install-certs ZIP` 安装或更新证书，用 `--remove-certs` 备份并移除证书。Proxy 无需证书。安装、升级、卸载或清除 Deb 包都不会替换或删除运行证书。
 
 ## 5. 首次安装
 
@@ -289,29 +289,30 @@ sudo relayweave-provision-agent --install-certs ./agent-exit-a.zip --config ./ag
 
 第一条演示**全新集群**的空清单，确认场景和路径后移除 `--dry-run`。第二条导入同一集群的可信快照。两种参数互斥，需在配置中显式指定独立的 `certificate.revoked_file`，内容为 JSON，文件名不限。可使用绝对路径或相对配置目录的路径。请提前建好自定义目录。目标存在即拒绝。更新已有实例时省略两者，沿用现有清单。单独使用清单参数时会预检已安装的配置和证书，只创建新清单。ZIP 搭配启停参数且省略 `--config` 时，按现有配置预检，不替换配置。切勿在丢失策略的线上集群重新初始化。纯 Consumer 无需清单参数。
 
-带配置的部署统一调用对应程序的 `--check-config`，包括 Proxy、ZIP 和解压目录方式。预检失败不写入目标文件，也不操作服务。部署前建议先加 `--dry-run`，核对来源、目标、共享 CA、清单处理方式、预检结果和服务动作。预检权限取决于执行用户，安装后仍需核实服务账户可读写相应文件。
+带配置的部署统一调用对应程序的 `--check-config`。预检失败不写入目标文件，也不操作服务。部署前建议先加 `--dry-run`，核对来源、目标、共享 CA、清单处理方式、预检结果和服务动作。预检权限取决于执行用户，安装后仍需核实服务账户可读写相应文件。
 
 | 参数组合 | 证书路径含义 | 组件预检 |
 |---|---|---|
 | `--install-certs ZIP [--cert-dir DEST]` | ZIP 解压到目标目录 | 仅换证时跳过，另加 `--config` 或启停选项时执行 |
-| `--config FILE --cert-dir SOURCE` | 从已解压的来源目录暂存证书，安装到角色默认目录 | 执行 |
 | `--config FILE` | 使用配置所指的已安装证书，Proxy 无需证书 | 执行 |
 | `--remove-certs [--cert-dir DEST]` | 备份并移除目标目录内本角色的证书 | 跳过 |
+
+`--cert-dir` 只指定安装或移除的目标目录。旧版从解压目录复制证书的用法已移除。需要同时部署证书和配置时，请使用签发端提供的原始 ZIP，执行 `--install-certs ZIP --config FILE`。
 
 Node 和 Agent 的默认证书目录为 `/etc/relayweave/certs/`，Dashboard 为 `/etc/relayweave/dashboard-certs/`。带证书部署时，JSON 中的证书路径必须指向安装目标。脚本在临时副本中改写路径供预检，提交时保留原始 JSON。
 
 组合预检负责证书用途、密钥匹配及本地可用的签发链。`--verify-certs` 补充证书摘要和已有 Node 身份比对，`--verify-host` 另核验指定端点。Node 和 Agent 共用证书目录时要求两套 CA 文件与另一方一致。宣告地址只作 SAN 候选提示，显式指定需要核验的地址。文件提交失败会尝试回滚，检查备份目录并核对权限。systemd 操作在提交后进行，失败保留新文件，先看 status 和 journal，再决定修复重启或停机从打印的备份目录恢复。若首次安装没有备份，请核对新增文件，不要重置清单。
 
-各角色的附加示例在 `/usr/share/relayweave-<role>/`。其中 `node.minimal.example.json` 仅供本机实验。已有清单的主机可以从解压目录部署。
+各角色的附加示例在 `/usr/share/relayweave-<role>/`。其中 `node.minimal.example.json` 仅供本机实验。已有清单的主机可按以下示例部署证书和配置。
 
 ```console
 sudo relayweave-provision-node \
-  --cert-dir /secure/relayweave/node-certificates \
+  --install-certs /secure/relayweave/node-master-1.zip \
   --config /secure/relayweave/config/master-1.json \
   --verify-host proxy.example.com --start
 
 sudo relayweave-provision-agent \
-  --cert-dir /secure/relayweave/client-certificates \
+  --install-certs /secure/relayweave/agent-exit-a.zip \
   --config /secure/relayweave/config/agent.json --start
 
 sudo relayweave-provision-proxy --config /secure/relayweave/config/proxy.json --start
@@ -421,7 +422,7 @@ systemctl --no-pager --full status relayweave-node.service relayweave-agent.serv
 配置或证书与软件同时更新时，推荐先用部署工具验证并写入新文件但不操作服务，再安装新 Deb，最后在合适的时机手动重启服务以加载全部新内容：
 
 ```console
-sudo relayweave-provision-node --cert-dir /secure/relayweave/nodes/master-1 \
+sudo relayweave-provision-node --install-certs /secure/relayweave/node-master-1.zip \
   --config /secure/relayweave/config/master-1.json --verify-host proxy.example.com
 sudo apt install ./relayweave-node_1.1.0-1_arm64.deb
 sudo systemctl restart relayweave-node
@@ -444,6 +445,16 @@ Proxy 不需要特权端口或证书文件，使用 `DynamicUser=true`，并额�
 
 ## 8. 卸载与清理
 
+`apt remove` 和 `apt purge` 都会停止并禁用服务，保留运行证书和备份。如需同时移除证书，请在卸载软件包前按实际角色执行以下命令。安装时指定过 `--cert-dir DEST` 的，移除时也要指定同一目录。
+
+```console
+sudo systemctl stop relayweave-agent
+sudo relayweave-provision-agent --remove-certs
+
+sudo systemctl stop relayweave-node
+sudo relayweave-provision-node --remove-certs
+```
+
 删除程序但保留 conffile：
 
 ```console
@@ -455,8 +466,6 @@ sudo apt remove relayweave-agent relayweave-node relayweave-proxy
 ```console
 sudo apt purge relayweave-agent relayweave-node relayweave-proxy
 ```
-
-`remove` 和 `purge` 都会停止并 disable 对应服务。手工放入 `/etc/relayweave/certs/` 的证书和私钥不会被维护脚本删除；确认不再需要后应由管理员单独归档或安全删除。
 
 单独卸载 Dashboard 时，先停止服务并移除运行证书。
 

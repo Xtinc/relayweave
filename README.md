@@ -13,59 +13,188 @@ RelayWeave 把内网服务发布给持证设备。两端 Agent 主动连接 Node
 
 ## 快速开始
 
-在一台空闲的 Linux 测试机上，用一个 Master 和两个独立身份跑通 `demo-web/tls`。浏览器访问 Consumer 的 `127.0.0.1:18080`，Producer 将请求交给本机 `127.0.0.1:8000`。无需 Dashboard 或 Proxy。
+准备一台服务器和一台客户机。服务器运行 Master、Producer 和测试网页，客户机运行 Consumer。完成后，在**客户机**访问 `http://127.0.0.1:18080/`，就能看到服务器上的网页。
 
-在仓库根目录用 Bash 执行。先[构建或安装](docs/RelayWeave打包与安装.md) Node 和 Agent，准备 Python 3、OpenSSL、GnuPG、GNU tar、zip、unzip 和 curl。若使用本地构建，先执行 `export PATH="$PWD/build/node:$PWD/build/agent:$PATH"`。请确保端口 8000、18080 和 18443–18448 空闲。
-
-**仅用于新建测试集群。** 以下命令生成一次性 CA 口令，无法用于后续增发。三个实例各用独立目录和密钥，空清单只用于这次实验。生产部署请按[离线签发说明](docs/证书制作与部署.md)保管 CA 和当前吊销清单。
-
-```bash
-(
-set -eu
-lab=$(mktemp -d)
-echo "实验目录 $lab"
-cat > "$lab/plan.json" <<EOF
-{"output":"$lab/pki","nodes":[{"id":"master-1","sans":["127.0.0.1"]}],
- "devices":[{"id":"demo-producer","role":"producer"},{"id":"demo-consumer","role":"consumer"}]}
-EOF
-PROXY_SERVER_CA_PASSWORD="$(openssl rand -hex 24)" PROXY_CLIENT_CA_PASSWORD="$(openssl rand -hex 24)" \
-  bash scripts/generate_certificates.sh --manifest "$lab/plan.json"
-mkdir "$lab"/{node,producer,consumer,www}
-cp node/node.minimal.example.json "$lab/node/node.json"
-unzip -q "$lab/pki/deploy/node-master-1.zip" -d "$lab/node/certs"
-cp revoked.example.json "$lab/node/revoked.json"
-cp revoked.example.json "$lab/producer/agent-revoked.json"
-relayweave-node --check-config "$lab/node/node.json"
-for role in producer consumer; do
-  cp "agent/agent.$role.example.json" "$lab/$role/agent.json"
-  unzip -q "$lab/pki/deploy/agent-demo-$role.zip" -d "$lab/$role/certs"
-  relayweave-agent --check-config "$lab/$role/agent.json"
-done
-
-echo 'hello relayweave' > "$lab/www/index.html"
-pids=()
-trap 'kill "${pids[@]}" 2>/dev/null || true; wait' EXIT
-python3 -m http.server 8000 --bind 127.0.0.1 --directory "$lab/www" >"$lab/web.log" 2>&1 &
-pids+=("$!")
-relayweave-node "$lab/node/node.json" >"$lab/node.log" 2>&1 &
-pids+=("$!")
-for role in producer consumer; do
-  relayweave-agent "$lab/$role/agent.json" >"$lab/$role.log" 2>&1 &
-  pids+=("$!")
-done
-for attempt in {1..30}; do
-  grep -q 'Service located service=demo-web/tls' "$lab/consumer.log" && break
-  sleep 1
-done
-curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:18080/
-)
+```text
+客户机                                  服务器
+浏览器 → Consumer ─── demo-web/tls ───→ Master → Producer → 网页
+        127.0.0.1:18080                192.168.1.10       127.0.0.1:8000
 ```
 
-收到 `hello relayweave` 即已完成端到端转发。命令结束时停止本次启动的进程。若未成功，请查看实验目录下的 `node.log`、`producer.log`、`consumer.log` 和 `web.log`，对照[故障定位表](#故障定位)。实验目录含私钥，排查完成后请删除该目录。
+两台机器均为全新安装的 Debian / Ubuntu，使用 systemd，具备 sudo 权限和可用的 APT 软件源。安装包和证书由其他机器提供，两端都不需要源码。
+
+本例假设客户机能直接访问服务器网卡上的 IPv4 地址 **`192.168.1.10`**。请将本文中的这个地址替换为服务器实际 IP，签发证书时也使用该 IP。服务器防火墙只需允许客户机访问 TCP **18443**（控制连接）和 **18444**（TLS 数据）。无需对外开放网页端口、集群端口或 UDP 端口。
+
+### 1. 两台机器分别接收文件
+
+在两台机器上分别查看架构并创建接收目录。
+
+```bash
+dpkg --print-architecture
+mkdir -m 700 "$HOME/relayweave-demo"
+```
+
+请提供方按下表将文件传到各自的 `~/relayweave-demo/`。所有 [Deb 包](docs/RelayWeave打包与安装.md)使用同一版本，分别匹配各机的发行版和 CPU 架构。每种包只保留一个版本。
+
+| 接收方 | 安装包 | 证书包 |
+|---|---|---|
+| 服务器 | `relayweave-node_*.deb`、`relayweave-agent_*.deb` | `node-master-1.zip`、`agent-demo-producer.zip` |
+| 客户机 | `relayweave-agent_*.deb` | `agent-demo-consumer.zip` |
+
+[签发方](docs/证书制作与部署.md#2-离线签发)为这个新集群签发三份证书。节点 ID 为 `master-1`，证书的 IP SAN 必须包含服务器实际 IP。设备 `demo-producer` 和 `demo-consumer` 的角色分别为 `producer` 和 `consumer`。ZIP 含运行私钥，只向对应机器安全分发。CA 私钥和口令留在签发机。
+
+### 2. 服务器安装 Node 和 Agent
+
+以下步骤在**服务器**执行。首次安装不会自动启动服务。确认两个程序的版本一致。
+
+```bash
+cd "$HOME/relayweave-demo"
+sudo apt update
+sudo apt install ./relayweave-node_*.deb ./relayweave-agent_*.deb openssl python3 curl nano
+relayweave-node --version
+relayweave-agent --version
+```
+
+### 3. 服务器配置并启动 Master
+
+复制包内的最小模板，用编辑器修改副本。
+
+```bash
+cp /usr/share/relayweave-node/node.minimal.example.json node.json
+nano node.json
+```
+
+将以下三个字段改成服务器实际 IP。保留 `cluster.address` 和 `udp.address` 的 `127.0.0.1`。在 nano 中按 Ctrl+O、回车保存，按 Ctrl+X 退出。
+
+| 字段 | 示例值 | 用途 |
+|---|---|---|
+| `control.address` | `"192.168.1.10"` | 接收两个 Agent 的控制连接 |
+| `tcp.address` | `"192.168.1.10"` | 接收 TLS 业务连接 |
+| `network_ports[0].address` | `"192.168.1.10"` | 向两个 Agent 宣告数据入口，保留 `label` 为 `default` |
+
+先检查集群参数，再安装节点证书并核验实际 IP。第一条命令成功时无输出。
+
+```bash
+relayweave-node --check-cluster-config ./node.json
+sudo relayweave-provision-node --install-certs ./node-master-1.zip --verify-host 192.168.1.10
+```
+
+部署配置并创建 Master 的吊销清单。**仅全新集群首次部署可用 `--init-revoked`。已有集群必须使用当前可信清单。**
+
+```bash
+sudo relayweave-provision-node --config ./node.json --init-revoked
+sudo relayweave-node --check-config /etc/relayweave/node.json
+```
+
+确认输出包含 `Node role=master node_id=master-1`，且 `control` 和 `tcp` 分别指向服务器 IP 的 18443 和 18444 端口。启动后确认状态为 `active (running)`。
+
+```bash
+sudo systemctl start relayweave-node
+sudo systemctl status relayweave-node --no-pager
+```
+
+### 4. 服务器用 Producer 发布网页
+
+在**服务器另开一个终端**，用普通用户启动测试网页，保持前台运行。只发布新建的 `www` 目录，避免暴露证书包。
+
+```bash
+mkdir "$HOME/relayweave-demo/www"
+echo 'hello relayweave' > "$HOME/relayweave-demo/www/index.html"
+python3 -m http.server 8000 --bind 127.0.0.1 --directory "$HOME/relayweave-demo/www"
+```
+
+回到服务器原终端，直连网页应返回 `hello relayweave`。
+
+```bash
+curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:8000/
+```
+
+复制发布端模板。**只改 `server.host`**，填入服务器 IP `"192.168.1.10"`。保留 `services[0].target_host` 为 `"127.0.0.1"`，因为网页和 Producer 在同一台服务器上。模板已授权 `demo-consumer` 访问 `demo-web/tls`。
+
+```bash
+cp /usr/share/relayweave-agent/agent.producer.example.json agent.json
+nano agent.json
+```
+
+安装发布端证书，部署配置，并从 Master 的清单初始化发布端独立的 `agent-revoked.json`。
+
+```bash
+sudo relayweave-provision-agent --install-certs ./agent-demo-producer.zip --verify-certs
+sudo relayweave-provision-agent --config ./agent.json --revoked-file /etc/relayweave/revoked.json
+sudo relayweave-agent --check-config /etc/relayweave/agent.json
+```
+
+确认输出包含 `Agent role=producer device=demo-producer` 和 `services=1`，再启动发布端。
+
+```bash
+sudo systemctl start relayweave-agent
+sudo journalctl -u relayweave-agent -n 50 -f
+```
+
+看到 `Service registered service=demo-web/tls` 后按 Ctrl+C 退出日志查看。保持服务器上的服务和网页运行，转到客户机。
+
+### 5. 客户机安装并启动 Consumer
+
+以下命令在**客户机**执行。只安装 Agent，确认版本与服务器一致。
+
+```bash
+cd "$HOME/relayweave-demo"
+sudo apt update
+sudo apt install ./relayweave-agent_*.deb openssl curl nano
+relayweave-agent --version
+```
+
+复制消费端模板。**只改 `server.host`**，填入服务器 IP `"192.168.1.10"`。保留 `forwards[0].listen_address` 为 `"127.0.0.1"`，使入口只供客户机本地应用访问。保留 `peer_id` 为 `"demo-producer"`。
+
+```bash
+cp /usr/share/relayweave-agent/agent.consumer.example.json agent.json
+nano agent.json
+```
+
+安装消费端证书并部署配置。纯 Consumer 首次连接后会自动缓存吊销清单。
+
+```bash
+sudo relayweave-provision-agent --install-certs ./agent-demo-consumer.zip --verify-certs
+sudo relayweave-provision-agent --config ./agent.json
+sudo relayweave-agent --check-config /etc/relayweave/agent.json
+```
+
+确认输出包含 `Agent role=consumer device=demo-consumer` 和 `demo-web/tls listen=127.0.0.1:18080`，再启动消费端。
+
+```bash
+sudo systemctl start relayweave-agent
+sudo journalctl -u relayweave-agent -n 50 -f
+```
+
+看到 `Service located service=demo-web/tls` 后按 Ctrl+C 退出日志查看。
+
+### 6. 在客户机验证转发
+
+在**客户机**浏览器打开 [http://127.0.0.1:18080/](http://127.0.0.1:18080/)，或执行以下命令。
+
+```bash
+curl --noproxy '*' -fsS --max-time 5 http://127.0.0.1:18080/
+```
+
+收到 `hello relayweave` 即验证成功。若客户机连不上 Master，先检查 `server.host`、节点证书的 IP SAN 和 TCP 18443。若已发现服务但访问失败，检查 `network_ports` 宣告地址、TCP 18444 和服务器上的网页，详见[故障定位](#故障定位)。
+
+本例使用 `systemctl start`，未启用开机自启。实验结束后，先在**客户机**停止 Consumer。
+
+```bash
+sudo systemctl stop relayweave-agent
+```
+
+再在**服务器**停止 Producer 和 Master，并在网页终端按 Ctrl+C。
+
+```bash
+sudo systemctl stop relayweave-agent relayweave-node
+```
 
 ## 配置参考
 
 [公共段](#公共段) · [证书与吊销](#谁信任谁) · [Node](#node) · [Agent](#agent) · [Proxy](#proxy) · [Dashboard](#dashboard) · [配置检查](#编辑与跨实例检查) · [健康判据](#分阶段判断健康状态)
+
+[examples/](examples/) 集中存放各组件的配置模板和新集群的空吊销清单。每个进程只需选择一份适用的配置模板，复制到自己的运行目录后修改。
 
 每个进程读取一个 JSON 对象。同一对象内不允许重复键。表中用点号表示嵌套字段，`[]` 表示数组元素。**必填**指所在对象出现时必须填写，**可选**后的值是省略时的程序默认值。示例文件会覆盖部分默认值。除 Dashboard 明列的兼容项外，解析器拒绝未知字段。
 
@@ -117,11 +246,11 @@ Node 不接受 `server_name`。Dashboard 若在 `certificate_chain` 同目录找
 | 无发布服务的 Agent（含纯 Consumer） | 可选，默认在配置文件全名后追加 `.revoked.json` | 例如 `agent.json.revoked.json`。自动缓存存在时读取，缺失时从版本 0 开始，首次同步后创建。显式指定时文件必须已存在 |
 | Dashboard | 可选，默认省略，任意值均忽略 | 通过控制连接查询清单，无本地吊销缓存 |
 
-各进程独用可更新的清单文件，目录应可写。`--check-config` 不创建自动缓存。新集群可从 [revoked.example.json](revoked.example.json) 初始化，已有集群应分发当前可信清单。
+各进程独用可更新的清单文件，目录应可写。`--check-config` 不创建自动缓存。新集群可从 [revoked.example.json](examples/revoked.example.json) 初始化，已有集群应分发当前可信清单。
 
 ## Node
 
-[本机最小 Master](node/node.minimal.example.json) · [Master 完整示例](node/node.example.json) · [Slave 示例](node/node.slave.example.json)
+[本机最小 Master](examples/node.minimal.example.json) · [Master 完整示例](examples/node.example.json) · [Slave 示例](examples/node.slave.example.json)
 
 **必填**顶层字段为 `bandwidth_mbps`、`cluster`、`network_ports`、`control`、`tcp`、`udp` 和 [`certificate`](#谁信任谁)。可选 [`log`、`channel`](#公共段)。单节点也要配置集群端口，角色选 `master`。
 
@@ -172,7 +301,7 @@ TCP 令牌不足时等待。UDP 必须一次扣足整个数据报的令牌，否
 
 ## Agent
 
-[Producer 示例](agent/agent.producer.example.json) · [Consumer 示例](agent/agent.consumer.example.json) · [完整示例](agent/agent.example.json)
+[Producer 示例](examples/agent.producer.example.json) · [Consumer 示例](examples/agent.consumer.example.json) · [完整示例](examples/agent.example.json)
 
 **必填**对象为 `server` 和 [`certificate`](#谁信任谁)。角色来自设备证书。`producer` 只能发布，`consumer` 只能消费 `tls`、`dtls`，完整 `agent` 可同时发布和消费四种协议。`dashboard` 证书不能运行 Agent。
 
@@ -227,7 +356,7 @@ TCP 令牌不足时等待。UDP 必须一次扣足整个数据报的令牌，否
 
 ## Proxy
 
-[Proxy 示例](proxy/proxy.example.json) 提供 HTTP 和 SOCKS5 出口。**必填** `proxy` 对象，可用 `{}` 接受默认值。[`log`](#公共段) 可选。`socks5`、`http` 各为可选对象，省略即关闭对应监听，**至少配置一个**。Proxy 本身不做用户认证，建议绑定回环地址，通过 Agent 的加密服务限制访问。
+[Proxy 示例](examples/proxy.example.json) 提供 HTTP 和 SOCKS5 出口。**必填** `proxy` 对象，可用 `{}` 接受默认值。[`log`](#公共段) 可选。`socks5`、`http` 各为可选对象，省略即关闭对应监听，**至少配置一个**。Proxy 本身不做用户认证，建议绑定回环地址，通过 Agent 的加密服务限制访问。
 
 | 字段 | 要求与默认值 | 有效范围与含义 |
 |---|---|---|
@@ -248,7 +377,7 @@ TCP 令牌不足时等待。UDP 必须一次扣足整个数据报的令牌，否
 
 ## Dashboard
 
-[Dashboard 示例](dashboard/dashboard.example.json) 使用独立的控制连接采集集群状态。**必填**对象为 `server` 和 [`certificate`](#谁信任谁)，可选对象 `channel` 默认为 `{}`。生效的字符串字段均不能包含空字符（NUL）。HTTP 固定监听 `127.0.0.1`。
+[Dashboard 示例](examples/dashboard.example.json) 使用独立的控制连接采集集群状态。**必填**对象为 `server` 和 [`certificate`](#谁信任谁)，可选对象 `channel` 默认为 `{}`。生效的字符串字段均不能包含空字符（NUL）。HTTP 固定监听 `127.0.0.1`。
 
 | 生效字段 | 要求与默认值 | 有效范围与含义 |
 |---|---|---|
@@ -319,7 +448,7 @@ python3 scripts/check_cluster_configs.py \
 | 现象或日志 | 首先检查 |
 |---|---|
 | systemd 退出码 78 | 用实际运行账户执行 `--check-config`，Dashboard 另看历史库错误。修正后手动启动 |
-| `Consumer credential cannot configure services` | 使用 [Consumer 示例](agent/agent.consumer.example.json)，移除发布服务 |
+| `Consumer credential cannot configure services` | 使用 [Consumer 示例](examples/agent.consumer.example.json)，移除发布服务 |
 | `peer_id mismatch` | 将消费端 `peer_id` 与发布端证书中的设备 ID 逐字核对 |
 | `mode=agent-only` 或 `mode=deny-all` | 发布端省略了白名单或使用了空数组。受限 Consumer 需显式授权 |
 | `business setup failed` 或等待业务确认失败 | 按服务名和时间查 Producer 日志，核对授权及目标端口 |
@@ -330,9 +459,9 @@ python3 scripts/check_cluster_configs.py \
 
 ## 常见问题与文档
 
-- **没有证书时如何检查端口规划？** 用 `relayweave-node --check-cluster-config FILE`。实际端口占用须在启动时确认。多节点使用 [Slave 示例](node/node.slave.example.json)，修改 Master 地址和自身宣告地址，统一集群数据端口。
+- **没有证书时如何检查端口规划？** 用 `relayweave-node --check-cluster-config FILE`。实际端口占用须在启动时确认。多节点使用 [Slave 示例](examples/node.slave.example.json)，修改 Master 地址和自身宣告地址，统一集群数据端口。
 - **换证是否会撤销旧证？** 不会。见[证书签发、续签、授权与吊销](docs/证书制作与部署.md)。不要用空模板覆盖线上清单。
 - **如何安装和升级？** 见 [Linux Deb / Windows ZIP、构建与部署](docs/RelayWeave打包与安装.md)。Node、Agent、Dashboard 按同版本协同升级。
-- **如何发布管理界面？** 见 [Dashboard 部署](dashboard/README.md)和[独立发布配置](agent/agent.dashboard.example.json)。只允许指定管理员设备，避免在同机部署通用 Proxy。
-- [Producer](agent/agent.producer.example.json) · [Consumer](agent/agent.consumer.example.json) · [完整 Agent](agent/agent.example.json) · [HTTP 与 SOCKS5](docs/SOCKS5代理设计.md)
+- **如何发布管理界面？** 见 [Dashboard 部署](dashboard/README.md)和[独立发布配置](examples/agent.dashboard.example.json)。只允许指定管理员设备，避免在同机部署通用 Proxy。
+- [Producer](examples/agent.producer.example.json) · [Consumer](examples/agent.consumer.example.json) · [完整 Agent](examples/agent.example.json) · [HTTP 与 SOCKS5](docs/SOCKS5代理设计.md)
 - [架构、路由、流控、配置参考与控制协议](docs/RelayWeave设计.md) · [测试入口](test/README.md) · [性能基准](benchmark/README.md)

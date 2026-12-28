@@ -23,16 +23,16 @@ if(NOT WIN32)
         DESTINATION lib/systemd/system
         COMPONENT agent
     )
-    install(FILES agent.example.json
+    install(FILES "${PROJECT_SOURCE_DIR}/examples/agent.example.json"
         DESTINATION etc/relayweave
         RENAME agent.json
         COMPONENT agent
     )
-    install(FILES agent.consumer.example.json agent.producer.example.json agent.dashboard.example.json
-        DESTINATION usr/share/relayweave-agent
-        COMPONENT agent
-    )
-    install(FILES "${PROJECT_SOURCE_DIR}/revoked.example.json"
+    install(FILES
+        "${PROJECT_SOURCE_DIR}/examples/agent.consumer.example.json"
+        "${PROJECT_SOURCE_DIR}/examples/agent.producer.example.json"
+        "${PROJECT_SOURCE_DIR}/examples/agent.dashboard.example.json"
+        "${PROJECT_SOURCE_DIR}/examples/revoked.example.json"
         DESTINATION usr/share/relayweave-agent
         COMPONENT agent
     )

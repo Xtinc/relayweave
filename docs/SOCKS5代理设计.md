@@ -28,7 +28,7 @@ HTTP 和 SOCKS5 共用一个执行器和连接配额。每个入口接收失败�
 
 SOCKS5 只接受方法 `0x00`。客户端未提供该方法时回复 `0xff` 并断开。没有账号表或账号重载。设备身份和吊销由 Node 与加密业务的 Agent 执行，详见[证书制作与部署](证书制作与部署.md)。Proxy 只能看到连接来源和目标。按设备审计使用 Node 和 Agent 的 `device=` 日志。
 
-受限出口参见 [proxy.restricted.example.json](../proxy/proxy.restricted.example.json)。只发布对应的 TLS 服务。入口绑定回环地址仍可被同机其他进程访问，须结合宿主机权限隔离。HTTP 入口独立，不受 SOCKS5 策略约束。
+受限出口参见 [proxy.restricted.example.json](../examples/proxy.restricted.example.json)。只发布对应的 TLS 服务。入口绑定回环地址仍可被同机其他进程访问，须结合宿主机权限隔离。HTTP 入口独立，不受 SOCKS5 策略约束。
 
 | 配置 | 行为 |
 | --- | --- |
@@ -108,7 +108,7 @@ UDP 目标在 IPv4 出口可用时优先采用首个 IPv4 地址，否则选取�
 等待队列最多容纳 32 个报文、合计 128 KiB 载荷。超过上限时丢弃新入队报文，
 等待时间计入解析期限。域名之间可能因缓存和解析耗时发生乱序。
 
-配置文件必须有 `proxy` 对象，可用 `{}` 采用默认值。启用的入口必须填写 `address` 和 `port`。未知字段会导致配置加载失败。完整示例见 [proxy.example.json](../proxy/proxy.example.json)。
+配置文件必须有 `proxy` 对象，可用 `{}` 采用默认值。启用的入口必须填写 `address` 和 `port`。未知字段会导致配置加载失败。完整示例见 [proxy.example.json](../examples/proxy.example.json)。
 
 | 可选字段 | 默认值 | 范围与用途 |
 |---|---:|---|
@@ -140,7 +140,7 @@ Linux 等待套接字可读后才借用约 64 KiB 缓冲。每个并发发送独
 从仓库根目录使用示例配置启动代理。
 
 ```console
-./build/proxy/relayweave-proxy proxy/proxy.example.json
+./build/proxy/relayweave-proxy examples/proxy.example.json
 ```
 
 HTTP 客户端使用 `http://127.0.0.1:11081`。SOCKS5 客户端使用 `127.0.0.1:11080`，需要代理端解析目标时应传入域名。两个端口均来自示例配置。

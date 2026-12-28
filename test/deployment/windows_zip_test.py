@@ -18,13 +18,9 @@ class WindowsZipTest(unittest.TestCase):
         self.source = Path(directory.name) / 'zip source'
         self.build = Path(directory.name) / 'zip build'
         shutil.copytree(ROOT / 'cmake', self.source / 'cmake')
-        shutil.copyfile(ROOT / 'revoked.example.json', self.source / 'revoked.example.json')
+        shutil.copytree(ROOT / 'examples', self.source / 'examples')
         (self.source / 'scripts').mkdir()
         shutil.copyfile(ROOT / 'scripts/start-agent.ps1', self.source / 'scripts/start-agent.ps1')
-        for role in ROLES:
-            (self.source / role).mkdir()
-            for config in (ROOT / role).glob('*.example.json'):
-                shutil.copyfile(config, self.source / role / config.name)
         (self.source / 'main.cpp').write_text('int main() { return 0; }\n')
         (self.source / 'CMakeLists.txt').write_text('''cmake_minimum_required(VERSION 3.22)
 project(relayweave VERSION 1.2.3 LANGUAGES CXX)

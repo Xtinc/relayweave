@@ -28,9 +28,9 @@ class SchemaTest(unittest.TestCase):
             definition = json.loads(schema.read_text())
             Draft7Validator.check_schema(definition)
             validate = Draft7Validator(definition, format_checker=FormatChecker())
-            examples = list((ROOT / role).glob("*.example.json"))
+            examples = list((ROOT / "examples").glob(f"{role}*.example.json"))
             if role == "dashboard":
-                examples.append(ROOT / "agent/agent.example.json")
+                examples.append(ROOT / "examples/agent.example.json")
             self.assertTrue(examples)
             for path in examples:
                 with self.subTest(path=path):
@@ -54,13 +54,13 @@ class CrossConfigTest(unittest.TestCase):
             return values
 
         self.configs = {}
-        self.master = fixture("master", "node/node.example.json", "server")
+        self.master = fixture("master", "examples/node.example.json", "server")
         self.master["control"]["dashboard_admin_id"] = "test-dashboard"
-        self.slave = fixture("slave", "node/node.slave.example.json", "server")
+        self.slave = fixture("slave", "examples/node.slave.example.json", "server")
         self.slave["cluster"]["address"] = "localhost"
-        self.dashboard = fixture("dashboard", "dashboard/dashboard.example.json", "dashboard")
-        self.producer = fixture("producer", "agent/agent.producer.example.json", "producer")
-        self.consumer = fixture("consumer", "agent/agent.consumer.example.json", "consumer")
+        self.dashboard = fixture("dashboard", "examples/dashboard.example.json", "dashboard")
+        self.producer = fixture("producer", "examples/agent.producer.example.json", "producer")
+        self.consumer = fixture("consumer", "examples/agent.consumer.example.json", "consumer")
         self.producer["services"][0]["allowed_peer_ids"] = ["test-consumer"]
         self.consumer["forwards"][0]["peer_id"] = "test-producer"
 

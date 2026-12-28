@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'scripts/provision_relayweave.sh'
@@ -22,13 +23,14 @@ class DashboardProvisionTest(unittest.TestCase):
         self.work = Path(directory.name)
         for source, target in [
             ('tls_channel_test_ca.pem', 'server-ca.pem'),
-            ('tls_channel_test_client_ca.pem', 'client-ca.pem'),
             ('tls_channel_test_dashboard.pem', 'client.pem'),
             ('tls_channel_test_dashboard.key', 'client.key'),
         ]:
             shutil.copyfile(DATA / source, self.work / target)
+        self.installed = self.work / 'etc/dashboard-certs'
+        self.installed.mkdir(parents=True)
         self.config = self.work / 'dashboard.json'
-        shutil.copyfile(ROOT / 'dashboard/dashboard.example.json', self.config)
+        shutil.copyfile(ROOT / 'examples/dashboard.example.json', self.config)
         launcher = self.work / 'relayweave-dashboard'
         launcher.write_text(f"""#!/bin/sh
 exec "{sys.executable}" "{ROOT}/dashboard/dashboard.py" "$@"
@@ -44,7 +46,12 @@ exec "{sys.executable}" "{ROOT}/dashboard/dashboard.py" "$@"
             command = ['bash', str(executable)]
         else:
             command = ['bash', str(script), 'dashboard']
-        return subprocess.run(command + ['--cert-dir', str(self.work), '--config',
+        bundle = self.work / 'dashboard.zip'
+        with zipfile.ZipFile(bundle, 'w') as archive:
+            for name in ('server-ca.pem', 'client.pem', 'client.key'):
+                if (self.work / name).exists():
+                    archive.write(self.work / name, name)
+        return subprocess.run(command + ['--install-certs', str(bundle), '--config',
             str(self.config), '--dry-run', *extra], capture_output=True, text=True,
             env=dict(os.environ, PATH=f'{self.work}:{os.environ["PATH"]}'))
 
@@ -62,14 +69,13 @@ exec "{sys.executable}" "{ROOT}/dashboard/dashboard.py" "$@"
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('KEY_VALUES_MISMATCH', result.stderr)
 
-    def test_three_file_client_directory_needs_no_client_ca(self):
-        (self.work / 'client-ca.pem').unlink()
+    def test_three_file_bundle_needs_no_client_ca(self):
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('Dry run complete', result.stdout)
 
     def test_untrusted_client_certificate_is_rejected(self):
-        shutil.copyfile(DATA / 'tls_channel_test_ca.pem', self.work / 'client-ca.pem')
+        shutil.copyfile(DATA / 'tls_channel_test_ca.pem', self.installed / 'client-ca.pem')
         result = self.run_script('--verify-certs')
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn('Dry run complete', result.stdout)
@@ -78,22 +84,21 @@ exec "{sys.executable}" "{ROOT}/dashboard/dashboard.py" "$@"
         (self.work / 'client.pem').unlink()
         result = self.run_script()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('Required certificate file', result.stderr)
+        self.assertIn('Unexpected bundle contents', result.stderr)
 
     def test_server_verification_option_is_rejected_for_dashboard(self):
         result = self.run_script('--verify-host', 'localhost')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('only to RelayNode', result.stderr)
 
-    def test_source_directory_is_not_modified_by_staging(self):
-        installed = self.work / 'etc/dashboard-certs'
-        installed.mkdir(parents=True)
-        (self.work / 'client-ca.pem').unlink()
-        shutil.copyfile(DATA / 'tls_channel_test_client_ca.pem', installed / 'client-ca.pem')
+    def test_staging_uses_installed_client_ca_without_replacing_it(self):
+        ca = self.installed / 'client-ca.pem'
+        shutil.copyfile(DATA / 'tls_channel_test_client_ca.pem', ca)
         result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('client_chain=verified', result.stdout)
-        self.assertFalse((self.work / 'client-ca.pem').exists())
+        self.assertEqual(list(self.installed.iterdir()), [ca])
+        self.assertEqual(ca.read_bytes(), (DATA / 'tls_channel_test_client_ca.pem').read_bytes())
 
 
 if __name__ == '__main__':

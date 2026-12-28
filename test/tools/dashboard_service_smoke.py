@@ -65,7 +65,7 @@ def main() -> None:
             sock.getsockname()[1] for sock in reserved
         ][:8]
         link_tcp, link_udp = [sock.getsockname()[1] for sock in reserved[8:10]]
-        config = json.loads((ROOT / 'node' / 'node.example.json').read_text())
+        config = json.loads((ROOT / 'examples' / 'node.example.json').read_text())
         config['cluster'].update(role='master', node_id='dashboard-smoke', address='127.0.0.1', control_port=cluster, tcp_port=link_tcp, udp_port=link_udp)
         config['network_ports'] = [{'label': 'default', 'address': '127.0.0.1'}]
         config['control'].update(address='127.0.0.1', port=control)
@@ -95,7 +95,7 @@ def main() -> None:
         config['control']['dashboard_admin_id'] = 'test-dashboard'
         # A managing Dashboard has just one protected TLS entry. The read-only
         # two-Node fixture separately covers ordinary TCP forwarding.
-        publisher = json.loads((ROOT / 'agent' / 'agent.dashboard.example.json').read_text())
+        publisher = json.loads((ROOT / 'examples' / 'agent.dashboard.example.json').read_text())
         service, = publisher['services']
         assert service['protocol'] == 'tls' and service['target_host'] == '127.0.0.1'
         assert service['allowed_peer_ids'] == ['admin-laptop']
@@ -136,7 +136,7 @@ def main() -> None:
         else:
             client['certificate'].update(certificate_chain=str(DATA / 'tls_channel_test_consumer.pem'),
                                          private_key=str(DATA / 'tls_channel_test_consumer.key'))
-        collector = json.loads((ROOT / 'dashboard' / 'dashboard.example.json').read_text())
+        collector = json.loads((ROOT / 'examples' / 'dashboard.example.json').read_text())
         collector['server']['port'] = client['server']['port']
         collector['certificate'].update(ca_file=str(DATA / 'tls_channel_test_ca.pem'),
                                         certificate_chain=str(DATA / 'tls_channel_test_dashboard.pem'),

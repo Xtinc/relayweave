@@ -12,7 +12,7 @@ install(PROGRAMS "${PROJECT_BINARY_DIR}/packaging/dashboard/relayweave-dashboard
     DESTINATION usr/bin COMPONENT dashboard)
 install(FILES "${PROJECT_SOURCE_DIR}/packaging/dashboard/relayweave-dashboard.service"
     DESTINATION lib/systemd/system COMPONENT dashboard)
-install(FILES dashboard.example.json
+install(FILES "${PROJECT_SOURCE_DIR}/examples/dashboard.example.json"
     DESTINATION etc/relayweave RENAME dashboard.json COMPONENT dashboard)
 install(PROGRAMS "${PROJECT_SOURCE_DIR}/scripts/provision_relayweave.sh"
     DESTINATION usr/sbin RENAME relayweave-provision-dashboard COMPONENT dashboard)

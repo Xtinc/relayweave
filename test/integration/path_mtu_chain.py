@@ -105,7 +105,7 @@ table netdev wire_{dev} {{
 def start(net, tmp, build, name):
     node = name in PATH
     role = "node" if node else "agent"
-    config = json.loads((ROOT / role / f"{role}.example.json").read_text())
+    config = json.loads((ROOT / "examples" / f"{role}.example.json").read_text())
     config["log"]["debug_enable"] = True
     cert = config["certificate"]
     cert["revoked_file"] = str(ROOT / "test/data/revoked.json")

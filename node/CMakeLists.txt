@@ -31,16 +31,15 @@ if(NOT WIN32)
         DESTINATION lib/systemd/system
         COMPONENT node
     )
-    install(FILES node.example.json
+    install(FILES "${PROJECT_SOURCE_DIR}/examples/node.example.json"
         DESTINATION etc/relayweave
         RENAME node.json
         COMPONENT node
     )
-    install(FILES node.minimal.example.json node.slave.example.json
-        DESTINATION usr/share/relayweave-node
-        COMPONENT node
-    )
-    install(FILES "${PROJECT_SOURCE_DIR}/revoked.example.json"
+    install(FILES
+        "${PROJECT_SOURCE_DIR}/examples/node.minimal.example.json"
+        "${PROJECT_SOURCE_DIR}/examples/node.slave.example.json"
+        "${PROJECT_SOURCE_DIR}/examples/revoked.example.json"
         DESTINATION usr/share/relayweave-node
         COMPONENT node
     )

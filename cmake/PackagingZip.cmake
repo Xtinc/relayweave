@@ -41,12 +41,12 @@ foreach(role IN LISTS CPACK_COMPONENTS_ALL)
         install(CODE "message(FATAL_ERROR [=[Missing matching libssl and libcrypto DLLs for ${zip_arch} in ${RELAYWEAVE_OPENSSL_BIN}]=])"
             COMPONENT ${role})
     endif()
-    install(FILES "${PROJECT_SOURCE_DIR}/${role}/${role}.example.json"
+    install(FILES "${PROJECT_SOURCE_DIR}/examples/${role}.example.json"
         DESTINATION "${directory}" RENAME "${role}.json" COMPONENT ${role})
     if(NOT role STREQUAL "proxy")
-        install(FILES "${PROJECT_SOURCE_DIR}/revoked.example.json"
+        install(FILES "${PROJECT_SOURCE_DIR}/examples/revoked.example.json"
             DESTINATION "${directory}" COMPONENT ${role})
-        file(GLOB examples "${PROJECT_SOURCE_DIR}/${role}/${role}.*.example.json")
+        file(GLOB examples "${PROJECT_SOURCE_DIR}/examples/${role}.*.example.json")
         install(FILES ${examples} DESTINATION "${directory}" COMPONENT ${role})
         install(DIRECTORY DESTINATION "${directory}/certs" COMPONENT ${role})
     endif()

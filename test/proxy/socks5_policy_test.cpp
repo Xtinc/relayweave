@@ -39,7 +39,7 @@ template <class F> void rejected(F fn)
 void verify_config(const Files &files)
 {
     const auto example = load_proxy_config(std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() /
-                                           "proxy" / "proxy.restricted.example.json");
+                                           "examples" / "proxy.restricted.example.json");
     require(example.socks5_targets && !example.socks5_allow_udp && !example.http.port,
             "Invalid restricted example");
     njson config = {{"proxy", njson::object()},

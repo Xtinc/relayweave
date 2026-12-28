@@ -430,7 +430,7 @@ cpack --config build/CPackConfig.cmake -G DEB -D CPACK_COMPONENTS_ALL=dashboard
 | 持久化历史库 | `/var/lib/relayweave-dashboard/history.sqlite3` |
 | 部署工具 | `/usr/sbin/relayweave-provision-dashboard` |
 
-安装 Deb 后编辑 `/etc/relayweave/dashboard.json`，参考 [dashboard.example.json](dashboard.example.json)。示例中的 Dashboard 和发布端 Agent 都通过 `127.0.0.1:18443` 连接同机 Master。签发 Master 证书时，在原有地址列表中加入 `127.0.0.1`，安装 Node 证书时用 `--verify-host 127.0.0.1` 核验。详见[证书制作与部署](../docs/证书制作与部署.md)。
+安装 Deb 后编辑 `/etc/relayweave/dashboard.json`，参考 [dashboard.example.json](../examples/dashboard.example.json)。示例中的 Dashboard 和发布端 Agent 都通过 `127.0.0.1:18443` 连接同机 Master。签发 Master 证书时，在原有地址列表中加入 `127.0.0.1`，安装 Node 证书时用 `--verify-host 127.0.0.1` 核验。详见[证书制作与部署](../docs/证书制作与部署.md)。
 
 采集连接和 TLS 握手超时均默认为 5 秒。即使连接同机 Node 也需要双向 TLS 认证。只读看板可将 `server.host` 和 `server.port` 改为其他入口 Node 的地址和端口。
 
@@ -449,7 +449,7 @@ curl http://127.0.0.1:5000/api/health
 
 安装和更新使用同一条命令；更新后执行 `sudo systemctl restart relayweave-dashboard` 加载。单独使用 `--install-certs ZIP` 不修改 JSON 或服务状态。搭配 `--restart` 时按已安装配置预检，换证后只重启正在运行的服务。`--remove-certs` 备份并移除证书，`--cert-dir DEST` 可自定义目标目录，配置中的路径须同步调整。默认安装到独立的 `/etc/relayweave/dashboard-certs/`，目录为 `root:relayweave-dashboard`、`0750`，公钥证书为 `0644`，私钥为 `0640`。同机 Agent 仍使用自己的证书目录和权限。示例 JSON 中的 `dashboard-certs/` 相对于 `dashboard.json` 所在目录，原有绝对路径也可使用。
 
-[组合部署、备份与回滚](../docs/RelayWeave打包与安装.md#一次部署配置证书和清单)也适用于看板。目录部署使用 `--cert-dir SOURCE --config FILE`，组件预检会优先使用安装目标内已有的 `client-ca.pem` 验证签发链。目标中没有时，可在来源目录额外提供该文件用于预检，该文件不会安装。
+[组合部署、备份与回滚](../docs/RelayWeave打包与安装.md#一次部署配置证书和清单)也适用于看板。同时部署证书和配置时，使用 `sudo relayweave-provision-dashboard --install-certs ./dashboard-monitor.zip --config ./dashboard.json`。若目标目录已有 `client-ca.pem`，组件预检会用它验证签发链。Dashboard 证书包不包含该文件，也不会替换它。
 
 服务使用单进程 Waitress，HTTP 固定监听 `127.0.0.1`，默认端口 `5000`。无需开放公网端口。`/api/health` 返回 HTTP 200 表示 HTTP 服务可用。健康检查只读取内存中的连接状态、节点成员和报告轮次，不查询 SQLite 历史数据。只有控制连接在线，且入口节点和其他已知节点都在当前连接最近三轮内返回过有效状态报告时，JSON 的 `ok` 才为真。重连后需要重新收到报告。
 
@@ -469,7 +469,7 @@ sudo apt purge relayweave-dashboard
 
 ### 2. 服务端 Agent 发布看板
 
-将[专用发布端配置](../agent/agent.dashboard.example.json)作为 Master 主机的 `/etc/relayweave/agent.json` 模板。填写本机发布端证书路径和获准访问的设备 ID。Agent 始终校验 `server.host`，`certificate.server_name` 只控制 SNI，无法替代证书中的回环地址。使用独立的 `producer` 证书，只在 `services` 中发布以下 TLS 服务。
+将[专用发布端配置](../examples/agent.dashboard.example.json)作为 Master 主机的 `/etc/relayweave/agent.json` 模板。填写本机发布端证书路径和获准访问的设备 ID。Agent 始终校验 `server.host`，`certificate.server_name` 只控制 SNI，无法替代证书中的回环地址。使用独立的 `producer` 证书，只在 `services` 中发布以下 TLS 服务。
 
 ```json
 {"name": "dashboard", "target_host": "127.0.0.1", "target_port": 5000,

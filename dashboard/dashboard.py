@@ -6,7 +6,7 @@ One ProxyControlClient runs on a background thread; Waitress serves
 HTTP requests in a single process, listening only on 127.0.0.1.
 
 Usage:
-    python dashboard.py dashboard.example.json
+    python3 dashboard/dashboard.py /path/to/dashboard.json
 """
 
 from __future__ import annotations

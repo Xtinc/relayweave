@@ -195,7 +195,7 @@ class DashboardConfigTest(unittest.TestCase):
             self.assertNotIn("expected_node_id", config)
 
     def test_strict_dashboard_configuration(self):
-        example = Path(__file__).with_name("dashboard.example.json")
+        example = Path(__file__).resolve().parents[1] / "examples/dashboard.example.json"
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "test.json"
             for section, key, value in [
@@ -212,7 +212,7 @@ class DashboardConfigTest(unittest.TestCase):
                         _load_agent_config(path)
 
     def test_agent_config_compatibility(self):
-        path = Path(__file__).resolve().parents[1] / "agent/agent.example.json"
+        path = Path(__file__).resolve().parents[1] / "examples/agent.example.json"
         config = _load_agent_config(path)
         self.assertEqual(config["ca_file"], str(path.parent / "certs/server-ca.pem"))
         self.assertNotIn("services", config)

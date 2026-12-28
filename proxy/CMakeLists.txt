@@ -24,7 +24,7 @@ if(NOT WIN32)
         DESTINATION lib/systemd/system
         COMPONENT proxy
     )
-    install(FILES proxy.example.json
+    install(FILES "${PROJECT_SOURCE_DIR}/examples/proxy.example.json"
         DESTINATION etc/relayweave
         RENAME proxy.json
         COMPONENT proxy

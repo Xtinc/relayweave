@@ -137,7 +137,7 @@ def exercise(args, tmp, stack):
 
     for name in ("node", "producer", "consumer"):
         role = "node" if name == "node" else "agent"
-        config = json.loads((ROOT / role / f"{role}.example.json").read_text())
+        config = json.loads((ROOT / "examples" / f"{role}.example.json").read_text())
         identity = "server" if role == "node" else name
         prefix = str(ROOT / "test/data/tls_channel_test_")
         config["certificate"] = dict(certificate_chain=prefix + identity + ".pem",

@@ -21,6 +21,7 @@ class DebianControlFilesTest(unittest.TestCase):
             build = work / 'build'
             shutil.copytree(ROOT / 'packaging', source / 'packaging')
             shutil.copytree(ROOT / 'cmake', source / 'cmake')
+            shutil.copytree(ROOT / 'examples', source / 'examples')
             shutil.copytree(ROOT / 'dashboard', source / 'dashboard',
                             ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
             (source / 'scripts').mkdir()
