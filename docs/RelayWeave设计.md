@@ -161,7 +161,7 @@ Agent 在所选地址变化时更新探测目标并清除路径缓存；已知�
 4. **端到端半关闭语义完整传递**：
    - TCP 与 TLS 业务在中继路径上完全保留标准 BSD Socket 的双向半关闭（Half-Close）能力。
    - TCP 写半关闭沿路径传递为对向 EOF 或 Flow `Fin` 帧；TLS 两端 Agent 用加密零长度业务帧传递单向 FIN，双向业务排空并完成 TLS 关闭后才向 Node 传递 TCP EOF。
-   - Proxy、Agent 和 Node 的流式转发在首次转发 FIN 后开始计算空闲时间。反向数据转发会刷新期限，第二个 FIN 正常结束转发，连续 1 分钟无转发进展则取消并回收会话。
+   - Proxy、Agent 和 Node 的流式转发在首次转发 FIN 后开始计算空闲时间。反向数据转发会刷新期限，第二个 FIN 正常结束转发，连续 45 秒无转发进展则取消并回收会话。
 5. **UDP 拥塞保护与端到端分片**：
    - UDP 业务在队列满时采取尾丢弃策略，丢包保护健康流而不主动关闭 Flow。
    - 多跳 UDP 的 Flow 收发队列各容纳 132 包，NodeLink 共享 UDP 发送队列容纳 132 个业务包，另留 4 个控制帧位置。每片 500 字节时，65,467 字节的 UDP 报文需 131 片，DTLS 加密后四条记录各需 33 片。发送时不等待凑齐分片。
@@ -353,6 +353,8 @@ Agent 和 Node 工作线程保留普通调度策略，仅通过 `set_current_thr
 
 Consumer 提交 `relay.open` 后，AgentSession 每次被唤醒都检查端点、取消原因和原始截止时间。只有获得端点且未取消、未超时才能进入接入阶段。`attach_stream()` 完成 TCP/TLS 载体连接、读取连接编号并提交控制授权，`attach_udp()` 完成 UDP 连接、路径 MTU 探测并生成接入报文。`attach()` 统一等待 Ready，UDP 在等待期间每隔 500 毫秒重发接入报文，始终受原始截止时间限制。
 
+TCP/TLS Consumer 在建立期间不额外监视本地 socket。若客户端提前断开，建立失败或超时会触发清理。若建立成功，转发任务在读写时处理本地 EOF 或复位，允许正常的 TCP 半关闭。
+
 AgentSession 用 `optional<RelayEndpoint>` 表示尚未获得或已获得的接入端点。端点保存地址、端口、uuid 和 ticket。安装前校验可选的 `flow_id`，UDP 另校验 `session_id`，直接生成报文头并按是否经过多跳设置载荷上限。会话只保留转发需要的结果。Forwarder 使用端点完成消息分派和去重，ServiceKey 和 RelaySelection 保存服务协议、选路及 epoch。
 
 业务会话使用一个固定的 `relay.open_timeout_ms` 截止时间，覆盖选路、Node 信令、数据接入、TLS/DTLS 认证和服务确认。阶段限制只用于 DNS/TCP 连接（`server.connect_timeout_ms`）和实际 TLS/DTLS 握手（`channel.handshake_timeout_ms`），取其与剩余建立预算的较小值。读取连接编号、发送 UDP attach、TLS/DTLS 服务名和确认消息均直接使用原始建立截止时间，不为每次协议收发重新套用 connect timeout；宣布业务 Ready 前统一检查取消与总期限。
@@ -523,7 +525,9 @@ flowchart TD
 
 RelayNode 以 (AgentPeer, request_id) 唯一标识一次单跳或多跳打开请求。相同请求在端点安装前等待原任务继续，已通知后只向 Consumer 重发原接入信息。服务、协议、路径或 epoch 冲突时返回错误。多跳会话发出终态通知后即释放请求号，端点、Flow 与会话额度仍保留到排空完成。接入按 UUID 分派，Peer 消息按 (epoch, flow_id) 分派。会话继续检查来源、角色、接入凭据和阶段。
 
-`RelayNode::start_relay()` 按传输类型检查容量。TCP 和 TLS 共用 `tcp.max_relays`，UDP 和 DTLS 共用 `udp.max_relays`。多跳会话还受 `control.max_connections` 限制。建立、传输和排空中的会话均占用额度，启动失败回滚或任务完成后释放。
+`RelayNode::start_relay()` 按传输类型检查容量。TCP 和 TLS 共用 `tcp.max_relays`，默认 512，UDP 和 DTLS 共用 `udp.max_relays`。多跳会话还受 `control.max_connections` 限制。建立、传输和排空中的会话均占用额度，启动失败回滚或任务完成后释放。
+
+容量不足时，Node 在 `control_io` 上统计触发拒绝的额度池，输出 `Relay capacity reached` 并记录 `relay.capacity` 事件。`pool=tcp`、`udp`、`path` 分别对应上述三项限制，多跳会话同时占用传输额度和路径额度。每个池每秒最多采样一次，`suppressed` 是上次采样后省略的拒绝次数。每个请求仍收到错误回复，容量拒绝不再重复写入 `relay.rejected`。每条记录中 `used = opening + active + closing`，`limit` 为该池上限。`opening` 表示 Node 尚未就绪，`active` 表示 Node 已就绪且未记录关闭原因，包括 Agent 业务握手和半关闭等待，`closing` 表示已有关闭原因且任务还未退出。
 
 取消必须且只能携带一个非零编号，拒绝只接受 UUID。取消和拒绝的编号与原因、peer.close 的 stage/reason 均在匹配前校验。非法 Agent 控制报文经现有异常路径关闭对应连接，非法集群报文由接收边界记录并隔离；该校验不依赖是否存在对应会话。省略原因使用原默认值，显式空原因保留。peer.open 在未命中已有会话后才解析创建所需字段，重复 open 仍可由现有身份直接消费；attach 的非法报文继续按原策略忽略。
 
@@ -1690,7 +1694,7 @@ Node、Agent、Dashboard 的证书路径在 JSON 中显式填写。相对路径�
 
 Node、Agent 和 Proxy 的 JSON 配置均拒绝未知字段。显式配置的端口范围为 1～65535，超时及间隔为 1～3,600,000 毫秒。证书相对路径以配置文件目录为基准。安装模板见 [Node](../examples/node.example.json)、[Agent](../examples/agent.example.json) 和 [Proxy](../examples/proxy.example.json)。
 
-Node 与 Agent 共用可选的 `channel` 配置。握手、断开和心跳间隔默认各 5 秒，心跳超时默认 30 秒，间隔必须小于超时。收发队列各自的 `max_queued_messages` 默认 100，范围 1～10000。下例显式将心跳超时设为 20 秒。
+Node 与 Agent 共用可选的 `channel` 配置。握手期限和心跳间隔默认各 5 秒，断开等待默认 3 秒，心跳超时默认 30 秒，间隔必须小于超时。收发队列各自的 `max_queued_messages` 默认 100，范围 1～10000。下例显式将心跳超时设为 20 秒。
 
 ```json
 {
@@ -1704,7 +1708,7 @@ Node 与 Agent 共用可选的 `channel` 配置。握手、断开和心跳间隔
   },
   "channel": {
     "handshake_timeout_ms": 5000,
-    "disconnect_timeout_ms": 5000,
+    "disconnect_timeout_ms": 3000,
     "heartbeat_interval_ms": 5000,
     "heartbeat_timeout_ms": 20000,
     "max_queued_messages": 100
@@ -1733,8 +1737,8 @@ Node 与 Agent 共用可选的 `channel` 配置。握手、断开和心跳间隔
     "address": "0.0.0.0",
     "port": 18444,
     "max_setup_connections": 512,
-    "max_relays": 128,
-    "setup_timeout_ms": 10000,
+    "max_relays": 512,
+    "setup_timeout_ms": 8000,
     "rx_bytes_per_second": 2000000,
     "rx_max_burst_bytes": 262144,
     "tx_bytes_per_second": 2000000,
@@ -1744,7 +1748,7 @@ Node 与 Agent 共用可选的 `channel` 配置。握手、断开和心跳间隔
     "address": "0.0.0.0",
     "port": 18445,
     "max_relays": 128,
-    "setup_timeout_ms": 10000,
+    "setup_timeout_ms": 8000,
     "rx_bytes_per_second": 2000000,
     "rx_max_burst_bytes": 262144,
     "tx_bytes_per_second": 2000000,
@@ -1775,8 +1779,9 @@ Node 与 Agent 共用可选的 `channel` 配置。握手、断开和心跳间隔
 | **`control.max_connections`、`tcp.max_setup_connections`** | 整数 | 省略时各 1000，显式值 1～1000 | 前者限制 Agent 控制连接，Master 还按相同数值单独限制集群连接。后者限制未绑定的业务 TCP 连接。 |
 | **`control.dashboard_admin_id`** | 设备 ID | 默认关闭 | 仅 Master 可配置，指定本机管理看板证书 ID。 |
 | **`control.max_services`、`max_services_per_session`** | 整数 | 默认 256、16，均为 1～256 | 单连接上限不能超过本机上限。 |
-| **`tcp.max_relays`、`udp.max_relays`** | 整数 | 必填，1～10000 | TCP 与 TLS 共用流式额度，UDP 与 DTLS 共用数据报额度。首末节点的多跳会话总数还受 `control.max_connections` 限制。每个节点的 `FlowProtocol` 最多管理 1000 条 Flow。 |
-| **`tcp.setup_timeout_ms`、`udp.setup_timeout_ms`** | 整数 | 默认 10000 | 对应业务的建立期限。TCP 还用该时长限制未绑定连接。 |
+| **`tcp.max_relays`** | 整数 | 默认 512，1～10000 | TCP 与 TLS 共用流式额度。首末节点的多跳会话总数还受 `control.max_connections` 限制。每个节点的 `FlowProtocol` 最多管理 1000 条 Flow。 |
+| **`udp.max_relays`** | 整数 | 必填，1～10000 | UDP 与 DTLS 共用数据报额度，多跳会话同样受上述限制。 |
+| **`tcp.setup_timeout_ms`、`udp.setup_timeout_ms`** | 整数 | 默认 8000 | 对应业务的建立期限。TCP 还用该时长限制未绑定连接。 |
 | **`rx_bytes_per_second`、`tx_bytes_per_second`** | 非负整数 | 默认 0 | 各业务入口分别设置限速，零表示不限速。 |
 | **`rx_max_burst_bytes`、`tx_max_burst_bytes`** | 非负整数 | 默认 0 | UDP 某方向启用限速时，该方向必须显式配置正数突发容量。 |
 
@@ -1822,7 +1827,7 @@ RelayAgent 负责声明导出的服务（`services`）或本地监听端口映�
   },
   "channel": {
     "handshake_timeout_ms": 5000,
-    "disconnect_timeout_ms": 5000,
+    "disconnect_timeout_ms": 3000,
     "heartbeat_interval_ms": 5000,
     "heartbeat_timeout_ms": 20000,
     "max_queued_messages": 100
@@ -1832,7 +1837,7 @@ RelayAgent 负责声明导出的服务（`services`）或本地监听端口映�
     "max_delay_ms": 10000
   },
   "relay": {
-    "open_timeout_ms": 10000,
+    "open_timeout_ms": 8000,
     "udp_idle_timeout_ms": 60000
   },
   "routing": {
@@ -1881,10 +1886,10 @@ RelayAgent 负责声明导出的服务（`services`）或本地监听端口映�
 | **`server.host` / `port`** | 字符串/整数 | 均必填。主控 Node 的连接地址和端口，示例端口为 18443。 |
 | **`certificate`** | 对象 | 必填 `ca_file`、`business_ca_file`、`certificate_chain`、`private_key`。`services` 非空时必填 `revoked_file`，纯 Consumer 可省略，省略时自动使用 `<配置文件名>.revoked.json` 缓存。可选的 `server_name` 控制 SNI，见 §6.2.1。 |
 | **`reconnect.initial_delay_ms`、`max_delay_ms`** | 正整数 | 默认 500、10000。初始重连延迟不能超过最大延迟。 |
-| **`relay.open_timeout_ms`** | 正整数，默认 10000 | 单个业务会话从创建到业务 Ready 的总建立预算，各阶段不续期。 |
+| **`relay.open_timeout_ms`** | 正整数，默认 8000 | 单个业务会话从创建到业务 Ready 的总建立预算，各阶段不续期。 |
 | **`server.connect_timeout_ms`** | 正整数，默认 5000 | DNS/TCP 连接操作上限；业务连接同时受剩余总建立预算限制。 |
 | **`channel.handshake_timeout_ms`** | 正整数，默认 5000 | 实际 TLS/DTLS 握手上限；业务 TLS/DTLS 同时受剩余总建立预算限制。 |
-| **`channel.disconnect_timeout_ms`** | 正整数，默认 5000 | 控制通道的 TLS 关闭握手时限。TLS 业务双向结束后，关闭握手与载体 EOF 校验共用这一时限。 |
+| **`channel.disconnect_timeout_ms`** | 正整数，默认 3000 | 控制通道的 TLS 关闭握手时限。TLS 业务双向结束后，关闭握手与载体 EOF 校验共用这一时限。 |
 | **`relay.udp_idle_timeout_ms`** | 正整数，默认 60000 | Consumer UDP 关联双向业务空闲期限；回收通过既有取消链路释放 Node/Producer 资源。 |
 | **`routing.max_nodes`** | 整数 1～8 (默认 4) | 单条路径允许的最大 Node 数，含入口和目的节点。 |
 | **`services`** | 数组 (Producer 配置) | 最多 256 项，服务名唯一。每项必填 `name`、`target_host`、`target_port` 和 `protocol`。 |

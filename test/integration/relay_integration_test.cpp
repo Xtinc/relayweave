@@ -8,7 +8,6 @@
 #include "relay_agent.h"
 #include "relay_node.h"
 
-#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -67,10 +66,21 @@ asio::awaitable<njson> relay_status(const std::shared_ptr<TLSChannel> &channel, 
     if (expected_rejections)
     {
         const auto &events = response.params->at("journal").at("entries");
-        const auto rejected = std::ranges::count_if(events, [](const auto &event) {
-            return event.at("code") == "service.rejected";
-        });
+        int rejected = 0;
+        int capacity = 0;
+        for (const auto &event : events)
+        {
+            const auto &code = event.at("code");
+            rejected += code == "service.rejected";
+            capacity += code == "relay.capacity";
+            if (code == "relay.rejected")
+            {
+                require(!event.at("detail").get_ref<const std::string &>().ends_with("lifecycle/tcp"),
+                        "Capacity rejection also produced a generic admission event");
+            }
+        }
         require(rejected == *expected_rejections, "Expected one rejection event per failed registration batch");
+        require(capacity == 1, "Expected a single capacity event for the full TCP relay pool");
     }
     co_return std::move(response.params->at("relays"));
 }

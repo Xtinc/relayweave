@@ -22,8 +22,8 @@
     "address": "0.0.0.0",
     "port": 18444,
     "max_setup_connections": 512,
-    "max_relays": 128,
-    "setup_timeout_ms": 10000,
+    "max_relays": 512,
+    "setup_timeout_ms": 8000,
     "rx_bytes_per_second": 2000000,
     "rx_max_burst_bytes": 262144,
     "tx_bytes_per_second": 2000000,
@@ -33,7 +33,7 @@
     "address": "0.0.0.0",
     "port": 18445,
     "max_relays": 128,
-    "setup_timeout_ms": 10000,
+    "setup_timeout_ms": 8000,
     "rx_bytes_per_second": 2000000,
     "rx_max_burst_bytes": 262144,
     "tx_bytes_per_second": 2000000,
@@ -48,7 +48,7 @@
   },
   "channel": {
     "handshake_timeout_ms": 5000,
-    "disconnect_timeout_ms": 5000,
+    "disconnect_timeout_ms": 3000,
     "heartbeat_interval_ms": 5000,
     "heartbeat_timeout_ms": 20000,
     "max_queued_messages": 100

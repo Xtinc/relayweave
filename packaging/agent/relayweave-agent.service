@@ -5,6 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+LimitNOFILE=4096:524288
 ExecStart=/usr/bin/relayweave-agent /etc/relayweave/agent.json
 Restart=on-failure
 RestartPreventExitStatus=78

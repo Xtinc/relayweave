@@ -104,6 +104,8 @@ class RelayNode
     void handle_cluster_relay(CtrlCommand command, CtrlMessage message);
     void handle_relay_peer(CtrlCommand command, const CtrlMessage &message);
     void start_relay(std::unique_ptr<NodeSession> relay);
+    /** @brief Sample the saturated quota on control_io at most once per second per pool. */
+    void log_relay_capacity(NodeSession &request, bool path, std::size_t limit);
     NodeSessionList::iterator track_relay(std::unique_ptr<NodeSession> relay);
     void bind_endpoint(NodeSession &relay);
     void bind_flow(MultiSession &relay);
@@ -151,6 +153,15 @@ class RelayNode
     std::map<std::pair<std::uint64_t, std::uint64_t>, MultiSession *> flows_;
     std::size_t udp_count_ = 0;
     std::size_t multi_count_ = 0;
+    /** @brief Throttle rejection diagnostics independently for each Node admission limit. */
+    struct CapacityLog
+    {
+        std::chrono::steady_clock::time_point next{};
+        std::size_t suppressed = 0;
+    };
+    CapacityLog tcp_capacity_log_;
+    CapacityLog udp_capacity_log_;
+    CapacityLog path_capacity_log_;
     NodeControl control_;
 };
 

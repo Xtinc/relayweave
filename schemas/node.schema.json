@@ -58,7 +58,7 @@
       "properties": {
         "address": {"type": "string", "format": "ipv4"},
         "port": {"$ref": "#/definitions/port"},
-        "max_relays": {"type": "integer", "minimum": 1, "maximum": 10000},
+        "max_relays": {"type": "integer", "minimum": 1, "maximum": 10000, "default": 512},
         "setup_timeout_ms": {"$ref": "#/definitions/duration"},
         "rx_bytes_per_second": {"$ref": "#/definitions/bytes"},
         "rx_max_burst_bytes": {"$ref": "#/definitions/bytes"},
@@ -67,7 +67,7 @@
         "max_setup_connections": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 1000}
       },
       "additionalProperties": false,
-      "required": ["address", "port", "max_relays"]
+      "required": ["address", "port"]
     },
     "udp": {
       "type": "object",

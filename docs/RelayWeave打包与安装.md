@@ -37,15 +37,15 @@ relayweave-dashboard_<upstream-version>-<debian-release>_all.deb
 例如：
 
 ```text
-relayweave-node_1.1.0-1_arm64.deb
-relayweave-agent_1.1.0-1_arm64.deb
-relayweave-proxy_1.1.0-1_arm64.deb
+relayweave-node_1.1.0-3_arm64.deb
+relayweave-agent_1.1.0-3_arm64.deb
+relayweave-proxy_1.1.0-3_arm64.deb
 ```
 
 版本来源只有两处：
 
 - upstream version 在顶层 [`CMakeLists.txt`](../CMakeLists.txt) 的 `project(relayweave VERSION ...)` 中维护；
-- Debian revision 使用 CMake cache 变量 `RELAYWEAVE_PACKAGE_RELEASE`。直接配置新构建目录时，[PackagingDeb.cmake](../cmake/PackagingDeb.cmake) 默认为 `4`。[打包脚本](../scripts/build_deb.sh) 会显式传入同名环境变量，未设置或为空时传入 `1`。
+- Debian revision 由 [PackagingDeb.cmake](../cmake/PackagingDeb.cmake) 中的 `RELAYWEAVE_PACKAGE_RELEASE` 指定。[打包脚本](../scripts/build_deb.sh) 优先使用非空的同名环境变量，否则清除这一个缓存项，采用项目默认值。
 
 应用输出的版本、CMake project version 和包的 upstream version 来自同一 `PROJECT_VERSION`。只修改 Debian 构建或维护脚本而应用版本不变时，可以递增 revision，例如从 `1.1.0-1` 变为 `1.1.0-2`。
 
@@ -169,20 +169,19 @@ scripts/build_deb.sh
 - 配置 `Release`；
 - 关闭测试目标；
 - 使用静态 OpenSSL 和项目库、关闭 io_uring，避免沿用旧构建缓存引入额外动态库；
-- 脚本默认传入 Debian revision `1`。项目版本为 `1.1.0` 时生成 `1.1.0-1`；
 - 使用单作业编译，降低小内存设备的峰值占用；
 - 把结果写入 `build-package/packages/`。
 
 指定构建目录、Debian revision 或并行数：
 
 ```console
-RELAYWEAVE_PACKAGE_RELEASE=2 scripts/build_deb.sh /tmp/relayweave-package
+RELAYWEAVE_PACKAGE_RELEASE=4 scripts/build_deb.sh /tmp/relayweave-package
 RELAYWEAVE_BUILD_JOBS=2 scripts/build_deb.sh
 ```
 
 `RELAYWEAVE_BUILD_JOBS` 必须是正整数。在内存有限的 ARM 设备上建议保持默认值 `1`。
 
-手工构建时可以明确指定相同的包修订号。
+手工构建时可用 `-URELAYWEAVE_PACKAGE_RELEASE` 恢复项目默认修订号，也可用 `-DRELAYWEAVE_PACKAGE_RELEASE=4` 指定修订号。
 
 ```console
 cmake -S . -B build-package \
@@ -191,7 +190,7 @@ cmake -S . -B build-package \
   -DBUILD_SHARED_LIBS=OFF \
   -DOPENSSL_USE_STATIC_LIBS=ON \
   -DENABLE_IO_URING=OFF \
-  -DRELAYWEAVE_PACKAGE_RELEASE=1
+  -URELAYWEAVE_PACKAGE_RELEASE
 cmake --build build-package --parallel 1
 cpack --config build-package/CPackConfig.cmake -G DEB
 ```
@@ -225,7 +224,7 @@ Git 对 `packaging/` 文件统一要求 LF 换行；CMake 还会把 `conffiles`�
 
 四个组件包只安装运行文件和部署工具，不安装仓库中的文档、README 或 requirements.txt。文档从源码仓库查阅。route 模块静态链接到 Node 和 Agent，不单独打包；测试、诊断程序及测试证书不安装。
 
-Node 的 UDP 建立超时使用 `udp.setup_timeout_ms`，默认 10000 毫秒；旧 `udp.service_wait_timeout_ms` 已删除，升级已有配置时需要移除旧字段。服务离线仅在 Agent 本地等待，不分配 Node 资源。
+Node 的 UDP 建立超时使用 `udp.setup_timeout_ms`，默认 8000 毫秒；旧 `udp.service_wait_timeout_ms` 已删除，升级已有配置时需要移除旧字段。服务离线仅在 Agent 本地等待，不分配 Node 资源。
 
 在 Master 上部署管理看板时，给 Master 证书的 IP SAN 加入 `127.0.0.1`，用 `--verify-host 127.0.0.1` 核验。按[看板说明](../dashboard/README.md#2-服务端-agent-发布看板)只发布专用 TLS 服务，显式配置 `allowed_peer_ids`。看板主机不部署通用 Proxy。
 
@@ -233,14 +232,30 @@ Node 的 UDP 建立超时使用 `udp.setup_timeout_ms`，默认 10000 毫秒；�
 
 Node、Agent 和 Dashboard 的 Deb 包只创建证书目录，不包含运行证书或私钥。三个角色的 `relayweave-provision-<role>` 命令使用同一份脚本，统一用 `--install-certs ZIP` 安装或更新证书，用 `--remove-certs` 备份并移除证书。Proxy 无需证书。安装、升级、卸载或清除 Deb 包都不会替换或删除运行证书。
 
+### 文件描述符上限
+
+Deb 包在 Node、Agent 和 Proxy 的 systemd 服务中分别设置 [`LimitNOFILE=4096:524288`](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#LimitNOFILE=)，每个进程的软上限为 4096，硬上限为 524288。安装脚本执行 `systemctl daemon-reload`，已运行的服务会在下次重启时应用新值。手动运行的进程沿用启动环境的限制。
+
+Node 的 `tcp.max_relays` 默认值为 512。如果升级后保留了旧配置中的 `128`，需要将其改为 `512` 或删除该字段才能使用新默认值。`udp.max_relays` 仍为必填项。扩大并发前还要为控制连接、未绑定连接和监听端口预留描述符。
+
+以 Node 为例，第一条命令检查 systemd 配置，后两条检查运行中进程的实际限制。Agent 和 Proxy 可替换服务名检查。
+
+```bash
+systemctl show relayweave-node.service -p LimitNOFILESoft -p LimitNOFILE
+pid=$(systemctl show relayweave-node.service -p MainPID --value)
+grep 'Max open files' "/proc/$pid/limits"
+```
+
+如需单独调整，运行 `sudo systemctl edit relayweave-node.service`，在 `[Service]` 下填写所需的 `LimitNOFILE`，保存后在合适的维护窗口重启该服务。
+
 ## 5. 首次安装
 
 使用 `apt` 安装本地包，让它同时解析共享库依赖：
 
 ```console
-sudo apt install ./build-package/packages/relayweave-node_1.1.0-1_arm64.deb
-sudo apt install ./build-package/packages/relayweave-agent_1.1.0-1_arm64.deb
-sudo apt install ./build-package/packages/relayweave-proxy_1.1.0-1_arm64.deb
+sudo apt install ./build-package/packages/relayweave-node_1.1.0-3_arm64.deb
+sudo apt install ./build-package/packages/relayweave-agent_1.1.0-3_arm64.deb
+sudo apt install ./build-package/packages/relayweave-proxy_1.1.0-3_arm64.deb
 ```
 
 只安装当前主机需要的角色；应用代理通常与发布该代理服务的 Agent 安装在同一台远端主机。仅发布 TCP/TLS 入口时可使用 HTTP 和 SOCKS5 CONNECT。UDP ASSOCIATE 的动态端口与来源要求见[代理设计](SOCKS5代理设计.md#使用方式)。
@@ -424,7 +439,7 @@ systemctl --no-pager --full status relayweave-node.service relayweave-agent.serv
 ```console
 sudo relayweave-provision-node --install-certs /secure/relayweave/node-master-1.zip \
   --config /secure/relayweave/config/master-1.json --verify-host proxy.example.com
-sudo apt install ./relayweave-node_1.1.0-1_arm64.deb
+sudo apt install ./relayweave-node_1.1.0-3_arm64.deb
 sudo systemctl restart relayweave-node
 ```
 

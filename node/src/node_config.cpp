@@ -21,15 +21,6 @@ TrafficLimitConfig parse_traffic_limit_config(const njson &parent, std::string_v
     return result;
 }
 
-std::size_t required_capacity(const njson &parent, std::string_view name, std::string_view location)
-{
-    if (!parent.contains(name))
-    {
-        throw std::invalid_argument(std::string(location) + "." + std::string(name) + " is required");
-    }
-    return static_cast<std::size_t>(config::optional_unsigned(parent, name, 0, 1, config::max_queue_size, location));
-}
-
 void parse_stream_limits(const njson &stream, StreamNodeConfig &result)
 {
     using namespace config;
@@ -39,7 +30,8 @@ void parse_stream_limits(const njson &stream, StreamNodeConfig &result)
                            "rx_bytes_per_second", "rx_max_burst_bytes", "tx_bytes_per_second", "tx_max_burst_bytes"},
                           name);
 
-    result.max_relays = required_capacity(stream, "max_relays", name);
+    result.max_relays = static_cast<std::size_t>(optional_unsigned(
+        stream, "max_relays", result.max_relays, 1, max_queue_size, name));
     result.max_setup_connections = static_cast<std::size_t>(optional_unsigned(
         stream, "max_setup_connections", result.max_setup_connections, 1, max_connection_count, name));
     result.setup_timeout = optional_duration(stream, "setup_timeout_ms", result.setup_timeout, name);
@@ -152,7 +144,11 @@ NodeConfig load_node_config(const std::filesystem::path &path)
     }
 
     parse_stream_limits(root.at("tcp"), result.tcp);
-    result.datagram.max_relays = required_capacity(udp, "max_relays", "udp");
+    result.datagram.max_relays = static_cast<std::size_t>(optional_unsigned(udp, "max_relays", 0, 1, max_queue_size, "udp"));
+    if (!result.datagram.max_relays)
+    {
+        throw std::invalid_argument("udp.max_relays is required");
+    }
     result.datagram.setup_timeout = optional_duration(udp, "setup_timeout_ms", result.datagram.setup_timeout, "udp");
     result.datagram.traffic = parse_traffic_limit_config(udp, "udp");
     const auto check_burst = [](std::string direction, std::size_t rate, std::size_t burst) {

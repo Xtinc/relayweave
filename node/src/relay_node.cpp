@@ -1,5 +1,6 @@
 #include "relay_node.h"
 #include <algorithm>
+#include <cstdio>
 #include <future>
 #include <tuple>
 
@@ -540,18 +541,70 @@ void RelayNode::remove_relay(NodeSessionList::iterator position) noexcept
     relay_sessions_.erase(position);
 }
 
+static constexpr char relay_capacity_reached[] = "relay capacity reached";
+static constexpr char relay_path_capacity_reached[] = "relay path capacity reached";
+
+void RelayNode::log_relay_capacity(NodeSession &request, bool path, std::size_t limit)
+{
+    const bool datagram = is_datagram(request.protocol());
+    auto &log = path ? path_capacity_log_ : (datagram ? udp_capacity_log_ : tcp_capacity_log_);
+    const auto now = std::chrono::steady_clock::now();
+    if (now < log.next)
+    {
+        ++log.suppressed;
+        return;
+    }
+    log.next = now + std::chrono::seconds(1);
+
+    std::size_t opening = 0;
+    std::size_t active = 0;
+    std::size_t closing = 0;
+    for (const auto &session : relay_sessions_)
+    {
+        if (path ? !session->multi() : is_datagram(session->protocol()) != datagram)
+        {
+            continue;
+        }
+        if (session->close_reason_)
+        {
+            ++closing;
+        }
+        else if (session->progress_ == NodeSession::Progress::Ready)
+        {
+            ++active;
+        }
+        else
+        {
+            ++opening;
+        }
+    }
+
+    const auto *pool = path ? "path" : (datagram ? "udp" : "tcp");
+    const auto *role = !request.multi() ? "single" : (request.consumer() ? "ingress" : "egress");
+    char detail[NodeJournal::max_detail + 1];
+    std::snprintf(detail, sizeof(detail), "pool=%s used=%zu limit=%zu opening=%zu active=%zu closing=%zu suppressed=%zu",
+                  pool, opening + active + closing, limit, opening, active, closing, log.suppressed);
+    log.suppressed = 0;
+    journal_.record(NodeJournal::Level::Warn, "relay.capacity", {detail, " role=", role, " service=", request.service_});
+    PROXY_ERROR_PRINT("Relay capacity reached node=%s %s role=%s protocol=%s service=%s request_id=%llu",
+                      config_.cluster.node_id.c_str(), detail, role, relay_protocol_name(request.protocol()).data(),
+                      request.service_.c_str(), static_cast<unsigned long long>(request.request_id_));
+}
+
 void RelayNode::start_relay(std::unique_ptr<NodeSession> relay)
 {
     if (relay->multi() && multi_count_ >= config_.control.max_connections)
     {
-        throw std::runtime_error("relay path capacity reached");
+        log_relay_capacity(*relay, true, config_.control.max_connections);
+        throw std::runtime_error(relay_path_capacity_reached);
     }
     const bool datagram = is_datagram(relay->protocol());
     const auto capacity = datagram ? config_.datagram.max_relays : config_.tcp.max_relays;
     const auto count = datagram ? udp_count_ : relay_sessions_.size() - udp_count_;
     if (count >= capacity)
     {
-        throw std::runtime_error("relay capacity reached");
+        log_relay_capacity(*relay, false, capacity);
+        throw std::runtime_error(relay_capacity_reached);
     }
     const auto position = track_relay(std::move(relay));
     ScopeGuard rollback([&]() noexcept { remove_relay(position); });
@@ -664,10 +717,13 @@ void RelayNode::handle_relay(CtrlCommand command, const AgentPeer &session, cons
         catch (const std::exception &error)
         {
             const std::string_view reason = error.what();
-            journal_.record(NodeJournal::Level::Warn, "relay.rejected",
-                            {reason == relay_service_unavailable || reason == relay_protocol_mismatch
-                                 ? reason : "Relay admission failed",
-                             " · ", service, "/", relay_protocol_name(protocol)});
+            if (reason != relay_capacity_reached && reason != relay_path_capacity_reached)
+            {
+                journal_.record(NodeJournal::Level::Warn, "relay.rejected",
+                                {reason == relay_service_unavailable || reason == relay_protocol_mismatch
+                                     ? reason : "Relay admission failed",
+                                 " · ", service, "/", relay_protocol_name(protocol)});
+            }
             send_relay_error(session, request, service, protocol, error.what(), multi ? "validate" : "");
         }
         break;

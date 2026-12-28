@@ -1256,7 +1256,10 @@ void integration()
             {
                 tcp::socket app(client);
                 co_await app.async_connect({asio::ip::address_v4::loopback(), port}, asio::use_awaitable);
-                auto service_socket = co_await target.async_accept(asio::cancel_after(2s, asio::use_awaitable));
+                auto [accept_error, service_socket] =
+                    co_await target.async_accept(asio::cancel_after(2s, use_nothrow_awaitable));
+                require(!accept_error, "Same-Agent service accept failed on port " + std::to_string(port) +
+                                       ": " + accept_error.message());
                 const std::array<std::uint8_t, 3> bytes{8, 2, 1};
                 std::array<std::uint8_t, 3> received;
                 co_await asio::async_write(app, asio::buffer(bytes), asio::use_awaitable);
@@ -1413,7 +1416,10 @@ void integration()
                     tcp::socket app(client);
                     co_await app.async_connect({asio::ip::address_v4::loopback(), fallback_ports[protocol_index]},
                         asio::use_awaitable);
-                    auto service_socket = co_await target.async_accept(asio::cancel_after(3s, asio::use_awaitable));
+                    auto [accept_error, service_socket] =
+                        co_await target.async_accept(asio::cancel_after(3s, use_nothrow_awaitable));
+                    require(!accept_error, "Fallback service accept failed for " + std::string(relay_protocol_name(protocol)) +
+                                               ": " + accept_error.message());
                     co_await asio::async_write(app, asio::buffer(bytes), asio::use_awaitable);
                     co_await asio::async_read(service_socket, asio::buffer(data), asio::cancel_after(1s, asio::use_awaitable));
                     require(data == bytes, "Unavailable configured stream path did not fall back");

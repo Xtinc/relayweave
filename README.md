@@ -210,7 +210,7 @@ sudo systemctl stop relayweave-agent relayweave-node
 |---|---|---|---|
 | `log.debug_enable` | 可选，`false` | 布尔值 | 输出调试日志 |
 | `channel.handshake_timeout_ms` | 可选，`5000` | 1–3600000 | TLS 握手及后续身份确认各阶段的等待期限 |
-| `channel.disconnect_timeout_ms` | 可选，`5000` | 1–3600000 | 等待 TLS 正常关闭的期限 |
+| `channel.disconnect_timeout_ms` | 可选，`3000` | 1–3600000 | 等待 TLS 正常关闭的期限 |
 | `channel.heartbeat_interval_ms` | 可选，`5000` | 1–3600000，须小于心跳超时 | 发送心跳的间隔 |
 | `channel.heartbeat_timeout_ms` | 可选，`30000` | 1–3600000，须大于心跳间隔 | 持续收不到完整控制帧时断开连接的期限 |
 | `channel.max_queued_messages` | 可选，`100` | 1–10000 | 每条控制连接的收、发队列各自的容量，任一队列溢出时关闭连接 |
@@ -283,8 +283,11 @@ Node 不接受 `server_name`。Dashboard 若在 `certificate_chain` 同目录找
 | `tcp.address`、`tcp.port` | 均必填 | 本机 IPv4 和 TCP 端口，供 `tcp`、`tls` 业务共用 |
 | `udp.address`、`udp.port` | 均必填 | 本机 IPv4 或 IPv6 和 UDP 端口，供 `udp`、`dtls` 业务共用 |
 | `tcp.max_setup_connections` | 可选，`1000` | 1–1000，等待绑定到中继的 TCP 连接数上限 |
-| `tcp.max_relays`、`udp.max_relays` | 均必填 | 各 1–10000，分别限制流式和数据报中继的并发数 |
-| `tcp.setup_timeout_ms`、`udp.setup_timeout_ms` | 可选，各 `10000` | 1–3600000，分别限制中继建立时间，TCP 还用它限制未绑定连接的等待时间 |
+| `tcp.max_relays` | 可选，`512` | 1–10000，TCP 和 TLS 共用的并发中继上限 |
+| `udp.max_relays` | 必填 | 1–10000，UDP 和 DTLS 共用的并发中继上限 |
+| `tcp.setup_timeout_ms`、`udp.setup_timeout_ms` | 可选，各 `8000` | 1–3600000，分别限制中继建立时间，TCP 还用它限制未绑定连接的等待时间 |
+
+升级时，旧配置中显式填写的 `tcp.max_relays` 仍然生效。512 条单跳 TCP/TLS 中继仅在 Node 上就需要 1024 个数据连接描述符，控制连接和监听端口还需额外空间。Deb 包为 Node、Agent 和 Proxy 分别设置了 4096 的软上限，详见[文件描述符上限](docs/RelayWeave打包与安装.md#文件描述符上限)。
 
 ### 双向限速
 
@@ -316,7 +319,7 @@ TCP 令牌不足时等待。UDP 必须一次扣足整个数据报的令牌，否
 | `server.connect_timeout_ms` | 可选，`5000` | 1–3600000，解析和连接入口、数据端口及目标时各阶段的超时，业务建立还受总期限约束 |
 | `network_label` | 可选，`"default"` | 非空字符串，选择 Node 的[探测和数据地址](#集群与宣告地址) |
 | `routing.max_nodes` | 可选，`4` | 1–8，路径的节点数上限，包含数据入口和服务所在节点 |
-| `relay.open_timeout_ms` | 可选，`10000` | 1–3600000，建立一次中继的总期限 |
+| `relay.open_timeout_ms` | 可选，`8000` | 1–3600000，建立一次中继的总期限 |
 | `relay.udp_idle_timeout_ms` | 可选，`60000` | 1–3600000，回收空闲 UDP / DTLS 会话的时间阈值 |
 | `reconnect.initial_delay_ms` | 可选，`500` | 1–3600000，控制连接首次重试前的等待时间，不能大于 `max_delay_ms` |
 | `reconnect.max_delay_ms` | 可选，`10000` | 1–3600000，连续失败时等待时间逐次翻倍至此上限，连接成功后重置 |
@@ -452,7 +455,7 @@ python3 scripts/check_cluster_configs.py \
 | `peer_id mismatch` | 将消费端 `peer_id` 与发布端证书中的设备 ID 逐字核对 |
 | `mode=agent-only` 或 `mode=deny-all` | 发布端省略了白名单或使用了空数组。受限 Consumer 需显式授权 |
 | TCP/TLS 消费端报 `attach: End of file` | 连接编号尚未读完，数据连接就已关闭。查实际入口 Node 的 `Transfer rejected TCP setting_up=` 和 `tcp.max_setup_connections`。使用 1.1.0 发布版 Node 时，另查同一来源 IP 的 `Blacklist ban listener=agent-data` |
-| TCP/TLS 在 `validate` 或 `bind` 阶段报 `relay capacity reached` | 核对相关 Node 的 `tcp.max_relays` 和并发中继数 |
+| TCP/TLS 在 `validate` 或 `bind` 阶段报 `relay capacity reached` | 查相关 Node 的 `Relay capacity reached` 日志或 `relay.capacity` 事件。对照 `tcp.max_relays` 查看建立中（`opening`）、已就绪（`active`）和清理中（`closing`）的数量 |
 | `business setup failed` 或等待业务确认失败 | 按服务名和时间查 Producer 日志，核对授权及目标端口 |
 | `Revocation changes require a newer version` | 用 `--check-revocations` 对比可信 Master 快照，切勿重置线上清单 |
 | Dashboard 只能查看 | 核实 Dashboard 证书 ID 与 Master 的 `control.dashboard_admin_id` 一致，并通过本机回环连接 |

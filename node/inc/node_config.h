@@ -64,8 +64,8 @@ struct StreamNodeConfig
     std::string address;
     std::uint16_t port = 0;
     std::size_t max_setup_connections = config::max_connection_count;
-    std::size_t max_relays = 1024;
-    std::chrono::steady_clock::duration setup_timeout = std::chrono::seconds(10);
+    std::size_t max_relays = 512;
+    std::chrono::steady_clock::duration setup_timeout = std::chrono::seconds(8);
     TrafficLimitConfig traffic;
 };
 
@@ -75,7 +75,7 @@ struct DatagramNodeConfig
     std::string address;
     std::uint16_t port = 0;
     std::size_t max_relays = 1024;
-    std::chrono::steady_clock::duration setup_timeout = std::chrono::seconds(10);
+    std::chrono::steady_clock::duration setup_timeout = std::chrono::seconds(8);
     TrafficLimitConfig traffic;
 };
 

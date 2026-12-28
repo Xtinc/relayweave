@@ -194,7 +194,8 @@ void half_close_idle_timeout()
         timed_out = error.code() == asio::error::timed_out;
     }
     const auto finished = std::chrono::steady_clock::now();
-    require(progress_at && finished - *progress_at >= 1min, "Reverse traffic did not extend the half-close deadline");
+    require(progress_at && finished - *progress_at >= StreamActivity::idle_timeout,
+            "Reverse traffic did not extend the half-close deadline");
     require(timed_out, "Half-closed stream survived the idle deadline");
     require(reverse_cancelled, "Idle timeout did not cancel the reverse transfer");
 }

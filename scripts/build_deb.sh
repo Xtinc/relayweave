@@ -4,7 +4,10 @@ set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 source_dir=$(cd -- "$script_dir/.." && pwd -P)
 build_dir=${1:-"$source_dir/build-package"}
-package_release=${RELAYWEAVE_PACKAGE_RELEASE:-1}
+release_arg=-URELAYWEAVE_PACKAGE_RELEASE
+if [[ -n ${RELAYWEAVE_PACKAGE_RELEASE:-} ]]; then
+    release_arg="-DRELAYWEAVE_PACKAGE_RELEASE=$RELAYWEAVE_PACKAGE_RELEASE"
+fi
 build_jobs=${RELAYWEAVE_BUILD_JOBS:-1}
 
 if [[ ! "$build_jobs" =~ ^[1-9][0-9]*$ ]]; then
@@ -19,7 +22,7 @@ cmake -S "$source_dir" -B "$build_dir" \
     -DBUILD_SHARED_LIBS=OFF \
     -DOPENSSL_USE_STATIC_LIBS=ON \
     -DENABLE_IO_URING=OFF \
-    -DRELAYWEAVE_PACKAGE_RELEASE="$package_release"
+    "$release_arg"
 cmake --build "$build_dir" --parallel "$build_jobs"
 cpack --config "$build_dir/CPackConfig.cmake" -G DEB
 

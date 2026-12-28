@@ -16,12 +16,15 @@ TEST_MEMBER(RelayNode, flows_)
 TEST_MEMBER(RelayNode, udp_count_)
 TEST_MEMBER(RelayNode, multi_count_)
 TEST_MEMBER(RelayNode, relay_sessions_)
+TEST_MEMBER(RelayNode, journal_)
+TEST_MEMBER(RelayNode, udp_capacity_log_)
 TEST_MEMBER(RelayNode, state_)
 TEST_MEMBER(RelayNode, stop_relays)
 TEST_MEMBER(RelayNode, handle_relay_peer)
 TEST_MEMBER(RelayNode, handle_relay)
 TEST_MEMBER(RelayNode, handle_cluster_message)
 TEST_MEMBER(NodeSession, stage_)
+TEST_MEMBER(NodeSession, progress_)
 TEST_MEMBER(NodeSession, close_reason_)
 TEST_MEMBER(NodeSession, transfer_)
 TEST_MEMBER(SessionTransfer, authorized_)
@@ -447,13 +450,23 @@ int main()
                 {
                     test_access::RelayNode_start_relay(node, make_relay(protocol));
                 }
-                for (int i = 0; i < 20; ++i)
-                {
-                    reject(protocol);
-                }
+                reject(protocol);
             }
         };
         const auto &relays = test_access::RelayNode_relay_sessions_(node);
+        auto capacity_events = [&] {
+            const auto report = test_access::RelayNode_journal_(node).report(njson::object(), "node");
+            std::vector<std::string> events;
+            for (const auto &entry : report.at("entries"))
+            {
+                if (entry.at("code") == "relay.capacity")
+                {
+                    require_capacity(entry.at("level") == "warn", "Wrong capacity event severity");
+                    events.push_back(entry.at("detail").get<std::string>());
+                }
+            }
+            return events;
+        };
         auto cancel_all = [&] {
             for (const auto &relay : relays)
                 relay->cancel("test", "cancelled");
@@ -501,6 +514,21 @@ int main()
             verify_session_events(node, session, producer, unrelated);
             verify_cluster_failure_reason(node, session);
             admit();
+            const auto events = capacity_events();
+            require_capacity(events.size() == 2 &&
+                             events[0].starts_with("pool=tcp used=1 limit=1 opening=1 active=0 closing=0 suppressed=0") &&
+                             events[1].starts_with("pool=udp used=3 limit=3 opening=3 active=0 closing=0 suppressed=0"),
+                             "Capacity samples mixed pools or logged every rejection");
+            auto &progress = test_access::NodeSession_progress_(**std::next(relays.begin()));
+            const auto original = progress;
+            progress = decltype(original)::Ready;
+            relays.back()->cancel("test", "draining");
+            test_access::RelayNode_udp_capacity_log_(node).next = {};
+            reject(RelayProtocol::Dtls);
+            require_capacity(capacity_events().back().starts_with(
+                                 "pool=udp used=3 limit=3 opening=1 active=1 closing=1 suppressed=1"),
+                             "Capacity sample lost active, closing or suppressed counts");
+            progress = original;
         });
         poll_control();
         require_capacity(test_access::RelayNode_relay_sessions_(node).size() == 4, "shared stream or UDP quota was exceeded");
@@ -572,6 +600,13 @@ int main()
                 test_access::RelayNode_start_relay(node, std::move(egress));
                 reject_multi(true);
                 reject_multi(false);
+                if (attempt == 0)
+                {
+                    const auto sample = capacity_events().back();
+                    require_capacity(sample.starts_with("pool=path used=2 limit=2 ") &&
+                                         sample.find("suppressed=0 role=ingress") != std::string::npos,
+                                     "Multi-hop quota did not report both endpoint roles");
+                }
                 ingress_session->cancel("test", "cancelled");
                 egress_session->cancel("test", "cancelled");
                 reject_multi(true);

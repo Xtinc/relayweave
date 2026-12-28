@@ -70,10 +70,17 @@ void verify_server_config()
     static_cast<void>(load_node_config(temporary));
     {
         auto candidate = baseline;
+        candidate["tcp"].erase("setup_timeout_ms");
+        candidate["udp"].erase("setup_timeout_ms");
         candidate["control"].erase("max_connections");
         candidate["tcp"].erase("max_setup_connections");
+        candidate["tcp"].erase("max_relays");
         write_candidate(candidate);
         const auto defaults = load_node_config(temporary);
+        require(defaults.tcp.setup_timeout == 8s && defaults.datagram.setup_timeout == 8s &&
+                    defaults.channel.disconnect_timeout == 3s, "Unexpected Node relay or shutdown deadline");
+        require(defaults.tcp.max_relays == 512 && defaults.datagram.max_relays == 11,
+                "Omitting tcp.max_relays must default to 512 without changing UDP capacity");
         candidate["control"]["max_connections"] = defaults.control.max_connections;
         candidate["tcp"]["max_setup_connections"] = defaults.tcp.max_setup_connections;
         write_candidate(candidate);
@@ -283,11 +290,16 @@ void verify_server_config()
         candidate["log"]["debug_enable"] = "yes";
         require_rejected(std::move(candidate), "non-boolean log.debug_enable");
     }
-    for (const auto *object : {"tcp", "udp"})
+    for (const auto &invalid : {njson(0), njson(10001), njson(nullptr), njson("512")})
     {
         auto candidate = baseline;
-        candidate[object].erase("max_relays");
-        require_rejected(std::move(candidate), std::string("missing ") + object + ".max_relays");
+        candidate["tcp"]["max_relays"] = invalid;
+        require_rejected(std::move(candidate), "invalid tcp.max_relays", "tcp.max_relays");
+    }
+    {
+        auto candidate = baseline;
+        candidate["udp"].erase("max_relays");
+        require_rejected(std::move(candidate), "missing udp.max_relays", "udp.max_relays");
     }
     for (const auto *field : {"listen", "data_listen", "tls", "tls_data", "udp_listen", "pipe"})
     {

@@ -101,7 +101,7 @@ class PeerBlacklist
 struct TLSChannelConfig
 {
     std::chrono::steady_clock::duration handshake_timeout = std::chrono::seconds(5);
-    std::chrono::steady_clock::duration disconnect_timeout = std::chrono::seconds(5);
+    std::chrono::steady_clock::duration disconnect_timeout = std::chrono::seconds(3);
     std::chrono::steady_clock::duration heartbeat_interval = std::chrono::seconds(5);
     std::chrono::steady_clock::duration heartbeat_timeout = std::chrono::seconds(30);
     std::size_t max_queued_messages = 100;

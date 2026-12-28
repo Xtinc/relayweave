@@ -523,11 +523,16 @@ int main()
         write_settings();
         rejects([&] { load_agent_config(temporary); }, "UDP and DTLS listeners shared a port");
         settings.erase("forwards");
-        settings["relay"] = {{"udp_idle_timeout_ms", 250}};
+        settings["relay"] = {{"udp_idle_timeout_ms", 250}, {"open_timeout_ms", 10000}};
+        settings["channel"] = {{"disconnect_timeout_ms", 5000}};
         write_settings();
         const auto udp_settings = load_agent_config(temporary);
         require(udp_settings.udp_idle_timeout == std::chrono::milliseconds(250),
                 "UDP idle configuration was not loaded");
+        require(udp_settings.relay_open_timeout == std::chrono::seconds(10) &&
+                    udp_settings.channel.disconnect_timeout == std::chrono::seconds(5),
+                "Explicit Agent relay or shutdown deadline was ignored");
+        settings.erase("channel");
         for (const Json invalid : {Json(0), Json(-1), Json(1.5), Json("invalid")})
         {
             settings["relay"] = {{"udp_idle_timeout_ms", invalid}};
@@ -537,6 +542,9 @@ int main()
         settings.erase("relay");
         write_settings();
         const auto defaults = load_agent_config(temporary);
+        require(defaults.relay_open_timeout == std::chrono::seconds(8) &&
+                    defaults.channel.disconnect_timeout == std::chrono::seconds(3),
+                "Unexpected Agent relay or shutdown deadline");
         require(defaults.udp_idle_timeout == std::chrono::seconds(60),
                 "UDP lifecycle defaults changed");
 
