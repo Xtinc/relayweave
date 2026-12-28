@@ -194,8 +194,7 @@ void blacklist_journal(Fixture &fixture)
             require(list.blocked(source), "Expected a ban after reaching the failure limit");
             fail(source);
             const auto rounds = test_access::PeerBlacklist_entries_(list).at(source.to_uint()).rounds;
-            const auto expected = index == 3 ? PeerBlacklist::initial_rounds + 1 : PeerBlacklist::initial_rounds;
-            require(rounds == expected, "Wrong listener renewal policy");
+            require(rounds == PeerBlacklist::ban_rounds, "Rejected connection or late failure extended a ban");
             if (index == 3)
             {
                 for (std::uint32_t ip = 1; ip <= PeerBlacklist::capacity + 1; ++ip)

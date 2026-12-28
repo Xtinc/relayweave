@@ -50,18 +50,15 @@ class PeerBlacklist
     using Clock = std::chrono::steady_clock;
     static constexpr auto round_duration = std::chrono::minutes(1);
     static constexpr std::uint8_t failure_limit = 5;
-    static constexpr std::uint16_t initial_rounds = 30;
-    static constexpr std::uint16_t maximum_rounds = 720;
+    static constexpr std::uint8_t ban_rounds = 30;
     static constexpr std::size_t capacity = 16384;
-    enum class Renewal { Fixed, ExtendOnReject };
     enum class Result { None, Banned, Full };
 
     /**
      * @brief Initialize the listener's common aging clock without starting a timer.
      * @param listener Listener name copied for ban and capacity diagnostics.
-     * @param renewal Only NodeLink TCP extends an active ban on each rejected connection.
      */
-    explicit PeerBlacklist(std::string_view listener, Renewal renewal = Renewal::Fixed);
+    explicit PeerBlacklist(std::string_view listener);
 
     std::string_view listener() const noexcept
     {
@@ -69,10 +66,10 @@ class PeerBlacklist
     }
 
     /**
-     * @brief Age entries and reject active bans according to the listener renewal policy.
+     * @brief Age entries and check for an active ban without extending it.
      * @param address IPv4 source of a newly accepted TCP socket, independent of its source port.
      * @return True when the socket must be rejected; false for loopback, an allowed or expired source.
-     * @pre Call exactly once per accepted socket, on this listener's executor.
+     * @pre Call on this listener's executor.
      */
     bool blocked(asio::ip::address_v4 address);
 
@@ -89,14 +86,13 @@ class PeerBlacklist
     struct Entry
     {
         std::uint8_t failures = 0;
-        std::uint16_t rounds = 0;
+        std::uint8_t rounds = 0;
     };
 
     /** @brief Clear all suspicion counters and subtract elapsed rounds from bans in one bounded scan. */
     void age(Clock::time_point now);
 
     std::string listener_;
-    Renewal renewal_;
     Clock::time_point round_at_ = Clock::now();
     std::map<std::uint32_t, Entry> entries_;
     bool capacity_reported_ = false;

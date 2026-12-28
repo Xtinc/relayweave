@@ -491,7 +491,7 @@ bool TLSChannel::peer_violation(const asio::error_code &error) noexcept
     }
 }
 
-PeerBlacklist::PeerBlacklist(std::string_view listener, Renewal renewal) : listener_(listener), renewal_(renewal)
+PeerBlacklist::PeerBlacklist(std::string_view listener) : listener_(listener)
 {
 }
 
@@ -510,7 +510,7 @@ void PeerBlacklist::age(Clock::time_point now)
         }
         else
         {
-            it->second.rounds -= static_cast<std::uint16_t>(elapsed);
+            it->second.rounds -= static_cast<std::uint8_t>(elapsed);
             ++it;
         }
     }
@@ -526,15 +526,7 @@ bool PeerBlacklist::blocked(asio::ip::address_v4 address)
     }
     age(Clock::now());
     const auto found = entries_.find(address.to_uint());
-    if (found == entries_.end() || found->second.rounds == 0)
-    {
-        return false;
-    }
-    if (renewal_ == Renewal::ExtendOnReject && found->second.rounds < maximum_rounds)
-    {
-        ++found->second.rounds;
-    }
-    return true;
+    return found != entries_.end() && found->second.rounds != 0;
 }
 
 PeerBlacklist::Result PeerBlacklist::record_failure(asio::ip::address_v4 address, std::string_view reason)
@@ -565,9 +557,9 @@ PeerBlacklist::Result PeerBlacklist::record_failure(asio::ip::address_v4 address
         return Result::None;
     }
     entry.failures = 0;
-    entry.rounds = initial_rounds;
+    entry.rounds = ban_rounds;
     PROXY_INFO_PRINT("Blacklist ban listener=%s ip=%s failures=%u rounds=%u reason=%.*s", listener_.c_str(),
                      address.to_string().c_str(), static_cast<unsigned int>(failure_limit),
-                     static_cast<unsigned int>(initial_rounds), static_cast<int>(reason.size()), reason.data());
+                     static_cast<unsigned int>(ban_rounds), static_cast<int>(reason.size()), reason.data());
     return Result::Banned;
 }

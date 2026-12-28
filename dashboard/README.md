@@ -142,10 +142,11 @@ executor. Its fixed 256-entry memory ring is independent of the normal log level
 It records startup, cluster connection and membership changes, service registration,
 rejection and removal, control failures, relay admission and execution errors.
 Agent control, cluster control and NodeLink TCP report new bans as `blacklist.ban` (warning), with the
-listener name, source IP, failure count and initial number of one-minute rounds.
+listener name, source IP, failure count and ban duration in one-minute rounds.
 Control listeners count explicit TLS certificate or protocol errors. Disconnects
-and handshake timeouts do not count, and retries do not extend control bans.
-Only NodeLink TCP extends bans on rejected connections. Agent TCP data has no IP blacklist.
+and handshake timeouts do not count on these listeners. All three listeners ban a source
+for 30 rounds after five failures in one round. Retries never extend a ban.
+Agent TCP data has no IP blacklist.
 When a listener cannot track a new IP because its blacklist is full, it reports
 `blacklist.full` (error) once per round with the listener name and capacity.
 NodeLink TCP posts blacklist events directly to the journal's

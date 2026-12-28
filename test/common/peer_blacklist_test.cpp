@@ -32,7 +32,7 @@ void ban(PeerBlacklist &list, asio::ip::address_v4 ip)
                 "Only the threshold failure should return Banned");
     }
     require(test_access::PeerBlacklist_entries_(list).at(ip.to_uint()).rounds == 30,
-            "Fifth failure did not install the initial ban");
+            "Fifth failure did not install the fixed ban");
 }
 
 void rounds_and_expiry()
@@ -51,11 +51,14 @@ void rounds_and_expiry()
     advance(119s);
     ban(list, address);
     advance(30min + 59s);
-    for (int i = 0; i < 3; ++i)
-        require(list.blocked(address), "Control ban ended early");
+    for (int i = 0; i < 1000; ++i)
+    {
+        require(list.blocked(address), "Ban ended early");
+    }
     advance(31min);
-    require(!list.blocked(address), "Repeated control connections extended a fixed ban");
+    require(!list.blocked(address), "Repeated connections extended a fixed ban");
     ban(list, address);
+    advance(60min);
     require(list.record_failure(address, "late failure") == Result::None, "Late failure reported another ban");
     advance(61min);
     require(!list.blocked(address), "Late failure renewed a ban");
@@ -85,27 +88,6 @@ void loopback_exemption()
     }
 }
 
-void renewal_and_cap()
-{
-    PeerBlacklist list("nodelink-tcp", PeerBlacklist::Renewal::ExtendOnReject);
-    const auto start = test_access::PeerBlacklist_round_at_(list);
-    ban(list, address);
-    for (int i = 0; i < 1000; ++i)
-        require(list.blocked(address), "Repeated access removed a ban");
-    require(test_access::PeerBlacklist_entries_(list).at(address.to_uint()).rounds == 720, "Wrong ban cap");
-    test_access::PeerBlacklist_age(list, start + 720min);
-    require(!list.blocked(address), "Ban exceeded the 720-round cap");
-
-    ban(list, address);
-    for (int i = 1; i <= 1000; ++i)
-    {
-        test_access::PeerBlacklist_age(list, start + 720min + std::chrono::minutes(i));
-        require(list.blocked(address), "Continuous access lost its ban");
-    }
-    test_access::PeerBlacklist_age(list, start + 1750min);
-    require(!list.blocked(address), "Renewal failed to age after access stopped");
-}
-
 void capacity_and_isolation()
 {
     PeerBlacklist first("first"), second("second");
@@ -132,7 +114,6 @@ int main()
     {
         rounds_and_expiry();
         loopback_exemption();
-        renewal_and_cap();
         capacity_and_isolation();
         std::cout << "peer_blacklist_test passed\n";
         return 0;

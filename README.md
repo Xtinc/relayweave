@@ -451,6 +451,8 @@ python3 scripts/check_cluster_configs.py \
 | `Consumer credential cannot configure services` | 使用 [Consumer 示例](examples/agent.consumer.example.json)，移除发布服务 |
 | `peer_id mismatch` | 将消费端 `peer_id` 与发布端证书中的设备 ID 逐字核对 |
 | `mode=agent-only` 或 `mode=deny-all` | 发布端省略了白名单或使用了空数组。受限 Consumer 需显式授权 |
+| TCP/TLS 消费端报 `attach: End of file` | 连接编号尚未读完，数据连接就已关闭。查实际入口 Node 的 `Transfer rejected TCP setting_up=` 和 `tcp.max_setup_connections`。使用 1.1.0 发布版 Node 时，另查同一来源 IP 的 `Blacklist ban listener=agent-data` |
+| TCP/TLS 在 `validate` 或 `bind` 阶段报 `relay capacity reached` | 核对相关 Node 的 `tcp.max_relays` 和并发中继数 |
 | `business setup failed` 或等待业务确认失败 | 按服务名和时间查 Producer 日志，核对授权及目标端口 |
 | `Revocation changes require a newer version` | 用 `--check-revocations` 对比可信 Master 快照，切勿重置线上清单 |
 | Dashboard 只能查看 | 核实 Dashboard 证书 ID 与 Master 的 `control.dashboard_admin_id` 一致，并通过本机回环连接 |

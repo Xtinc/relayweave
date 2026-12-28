@@ -45,7 +45,7 @@ void NodeJournal::record_blacklist(std::string_view listener, asio::ip::address_
     case PeerBlacklist::Result::Banned:
         record(Level::Warn, "blacklist.ban",
                {"listener=", listener, " ip=", source.to_string(), " failures=",
-                std::to_string(PeerBlacklist::failure_limit), " rounds=", std::to_string(PeerBlacklist::initial_rounds)});
+                std::to_string(PeerBlacklist::failure_limit), " rounds=", std::to_string(PeerBlacklist::ban_rounds)});
         return;
     case PeerBlacklist::Result::Full:
         record(Level::Error, "blacklist.full",
