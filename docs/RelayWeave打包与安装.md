@@ -255,7 +255,7 @@ sudo apt install ./build-package/packages/relayweave-proxy_1.1.0-1_arm64.deb
 
 按[证书部署说明](证书制作与部署.md#3-部署和配置)准备各自的证书包和独立吊销清单。升级时保留线上清单。
 
-所有 Deb 随附的部署工具均通过命令参数指定操作，不读取交互输入或请求确认。缺少操作参数时显示用法并退出；`--help` 查看参数，`--dry-run` 与具体操作一起使用。首次安装和更新证书使用同一命令：
+所有 Deb 随附的部署工具均通过命令参数指定操作，不读取交互输入或请求确认。缺少操作参数时显示用法并退出；`--help` 查看参数，`--dry-run` 与具体操作一起使用。以下命令适用于已准备好配置和吊销清单的主机。新集群也可直接使用[组合部署](#一次部署配置证书和清单)。
 
 ```console
 relayweave-provision-node --install-certs ./node-master-1.zip --dry-run
@@ -289,9 +289,20 @@ sudo relayweave-provision-agent --install-certs ./agent-exit-a.zip --config ./ag
 
 第一条演示**全新集群**的空清单，确认场景和路径后移除 `--dry-run`。第二条导入同一集群的可信快照。两种参数互斥，需在配置中显式指定独立的 `certificate.revoked_file`，内容为 JSON，文件名不限。可使用绝对路径或相对配置目录的路径。请提前建好自定义目录。目标存在即拒绝。更新已有实例时省略两者，沿用现有清单。单独使用清单参数时会预检已安装的配置和证书，只创建新清单。ZIP 搭配启停参数且省略 `--config` 时，按现有配置预检，不替换配置。切勿在丢失策略的线上集群重新初始化。纯 Consumer 无需清单参数。
 
-ZIP 与配置组合部署会核对目标路径，将快照送到对应程序的 `--check-config`，预检失败不写现网。组合预检负责证书用途、密钥匹配及本地可用的签发链。`--verify-certs` 补充证书摘要和已有 Node 身份比对，`--verify-host` 另核验指定端点。安装原始 JSON，路径以最终配置目录为准。`--cert-dir` 搭配 ZIP 时指定目标目录。Node 和 Agent 共用证书目录时要求两套 CA 文件与另一方一致。宣告地址只作 SAN 候选提示，显式指定需要核验的地址。文件提交失败会尝试回滚，检查备份目录并核对权限。systemd 操作在提交后进行，失败保留新文件，先看 status 和 journal，再决定修复重启或停机从打印的备份目录恢复。若首次安装没有备份，请核对新增文件，不要重置清单。
+带配置的部署统一调用对应程序的 `--check-config`，包括 Proxy、ZIP 和解压目录方式。预检失败不写入目标文件，也不操作服务。部署前建议先加 `--dry-run`，核对来源、目标、共享 CA、清单处理方式、预检结果和服务动作。预检权限取决于执行用户，安装后仍需核实服务账户可读写相应文件。
 
-各角色的附加示例在 `/usr/share/relayweave-<role>/`。原有完整部署接口继续保留。
+| 参数组合 | 证书路径含义 | 组件预检 |
+|---|---|---|
+| `--install-certs ZIP [--cert-dir DEST]` | ZIP 解压到目标目录 | 仅换证时跳过，另加 `--config` 或启停选项时执行 |
+| `--config FILE --cert-dir SOURCE` | 从已解压的来源目录暂存证书，安装到角色默认目录 | 执行 |
+| `--config FILE` | 使用配置所指的已安装证书，Proxy 无需证书 | 执行 |
+| `--remove-certs [--cert-dir DEST]` | 备份并移除目标目录内本角色的证书 | 跳过 |
+
+Node 和 Agent 的默认证书目录为 `/etc/relayweave/certs/`，Dashboard 为 `/etc/relayweave/dashboard-certs/`。带证书部署时，JSON 中的证书路径必须指向安装目标。脚本在临时副本中改写路径供预检，提交时保留原始 JSON。
+
+组合预检负责证书用途、密钥匹配及本地可用的签发链。`--verify-certs` 补充证书摘要和已有 Node 身份比对，`--verify-host` 另核验指定端点。Node 和 Agent 共用证书目录时要求两套 CA 文件与另一方一致。宣告地址只作 SAN 候选提示，显式指定需要核验的地址。文件提交失败会尝试回滚，检查备份目录并核对权限。systemd 操作在提交后进行，失败保留新文件，先看 status 和 journal，再决定修复重启或停机从打印的备份目录恢复。若首次安装没有备份，请核对新增文件，不要重置清单。
+
+各角色的附加示例在 `/usr/share/relayweave-<role>/`。其中 `node.minimal.example.json` 仅供本机实验。已有清单的主机可以从解压目录部署。
 
 ```console
 sudo relayweave-provision-node \
@@ -306,7 +317,7 @@ sudo relayweave-provision-agent \
 sudo relayweave-provision-proxy --config /secure/relayweave/config/proxy.json --start
 ```
 
-这里的 Node/Agent 证书目录来自对应压缩包的解压结果；启用 `--verify-certs` 时，Agent 使用必备的 `client-ca.pem` 做签发链验证。完整部署接口默认不改变服务状态；只有显式的 `--start` 执行 `systemctl enable --now`，`--restart` 执行 `systemctl try-restart`。`--verify-host` 仅适用于 Node，可重复指定，并自动启用 `--verify-certs`；普通文件部署无需此参数。
+Agent 的组件预检始终使用 `client-ca.pem` 验证本机签发链。完整部署接口默认不改变服务状态；只有显式的 `--start` 执行 `systemctl enable --now`，`--restart` 执行 `systemctl try-restart`。`--verify-host` 仅适用于 Node，可重复指定，并自动启用 `--verify-certs`；普通文件部署无需此参数。
 
 Proxy 不需要证书。Dashboard 采集使用独立的 `dashboard` 角色证书，参见 [Dashboard 部署说明](../dashboard/README.md#独立服务部署)。
 
@@ -374,7 +385,7 @@ sudo apt install ./relayweave-proxy_1.1.0-2_arm64.deb
 
 Node 配置需要将旧 `cluster.port` 改为必填 `cluster.control_port`，并增加必填的
 `cluster.tcp_port/udp_port`。所有 Node 的两个数据端口一致，不能与各自普通数据监听冲突。
-新的部署工具使用同版本 `relayweave-node --check-cluster-config FILE` 验证这些字段。
+部署工具使用同版本 `relayweave-node --check-config FILE` 预检。证书尚未就绪时，可先用 `--check-cluster-config FILE` 检查集群和监听设置。
 Node 升级时先停止服务、安装新包、迁移配置，再使用部署工具 `--start`；保留的 conffile 不会自动迁移。
 
 ### 6.1 协议与配置迁移边界
@@ -416,7 +427,7 @@ sudo apt install ./relayweave-node_1.1.0-1_arm64.deb
 sudo systemctl restart relayweave-node
 ```
 
-只更新证书时使用 `--install-certs`，然后手动执行 `systemctl restart relayweave-<role>`。仅上面的完整部署接口可以指定 `--restart`。
+单独使用 `--install-certs ZIP` 后可手动执行 `systemctl restart relayweave-<role>`。也可以使用 `--install-certs ZIP --restart`，脚本会按已安装配置预检，换证后只重启原先正在运行的服务。
 
 ## 7. 服务脚本生命周期
 

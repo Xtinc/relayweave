@@ -143,7 +143,7 @@ if ($RestoreProxy) {
 $AgentPath = (Resolve-Path -LiteralPath $AgentPath).ProviderPath
 $ConfigPath = (Resolve-Path -LiteralPath $ConfigPath).ProviderPath
 if (Test-Path -LiteralPath $recovery) {
-    throw "Pending recovery at $recovery. Stop the previous Agent and run -RestoreProxy first."
+    throw "Pending recovery at $recovery. Stop the previous Agent and run: & '$PSCommandPath' -RestoreProxy"
 }
 if ($ProxyEndpoint -notmatch '^(127(?:\.[0-9]{1,3}){3}|\[::1\]):([1-9][0-9]{0,4})$' -or [int]$Matches[2] -gt 65535) {
     throw 'Use a loopback endpoint such as 127.0.0.1:8080 or [::1]:8080.'

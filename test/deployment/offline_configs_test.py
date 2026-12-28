@@ -57,14 +57,15 @@ class CrossConfigTest(unittest.TestCase):
         self.master = fixture("master", "node/node.example.json", "server")
         self.master["control"]["dashboard_admin_id"] = "test-dashboard"
         self.slave = fixture("slave", "node/node.slave.example.json", "server")
+        self.slave["cluster"]["address"] = "localhost"
         self.dashboard = fixture("dashboard", "dashboard/dashboard.example.json", "dashboard")
         self.producer = fixture("producer", "agent/agent.producer.example.json", "producer")
         self.consumer = fixture("consumer", "agent/agent.consumer.example.json", "consumer")
         self.producer["services"][0]["allowed_peer_ids"] = ["test-consumer"]
         self.consumer["forwards"][0]["peer_id"] = "test-producer"
 
-    def run_check(self, *markers):
-        args = []
+    def run_check(self, *markers, policies=False):
+        args = ["--check-revocations"] if policies else []
         for name, config in self.configs.items():
             file = self.work / f"{name}.json"
             file.write_text(json.dumps(config))
@@ -76,6 +77,34 @@ class CrossConfigTest(unittest.TestCase):
         for marker in markers:
             self.assertIn(marker, result.stderr)
         self.assertEqual(before, {path: path.read_bytes() for path in self.work.iterdir()})
+
+        return result
+
+    def test_entry_san(self):
+        self.slave["cluster"]["address"] = "no-match.example"
+        self.consumer["server"]["host"] = "127.0.0.2"
+        self.consumer["certificate"]["server_name"] = "localhost"
+        self.run_check("cluster.address", "127.0.0.2 missing")
+        self.slave["cluster"]["address"] = "127.0.0.1"
+        self.consumer["server"]["host"] = "behind-nat.example"
+        self.assertIn("cannot uniquely match", self.run_check().stderr)
+
+    def test_policy_versions(self):
+        master = self.work / "revoked.json"
+        producer = self.work / "agent-revoked.json"
+        data = dict(version=5, disabled_ids=["a", "b"], revoked_fingerprints=["a" * 64])
+        master.write_text(json.dumps(dict(data, revoked_devices={"a"*64: "a"})))
+        producer.write_text(json.dumps(dict(data, disabled_ids=["b", "a"])))
+        self.run_check(policies=True)
+        producer.write_text(json.dumps(dict(data, version=3)))
+        self.assertIn("needs synchronization", self.run_check(policies=True).stderr)
+        producer.write_text(json.dumps(dict(data, version=8)))
+        self.run_check("ahead of Master", policies=True)
+        producer.write_text(json.dumps(dict(data, revoked_fingerprints=[])))
+        self.run_check("different rules", policies=True)
+        producer.unlink()
+        self.run_check("agent-revoked.json", policies=True)
+        self.run_check()
 
     def test_consistency(self):
         self.run_check()

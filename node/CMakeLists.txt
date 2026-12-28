@@ -36,7 +36,7 @@ if(NOT WIN32)
         RENAME node.json
         COMPONENT node
     )
-    install(FILES node.slave.example.json
+    install(FILES node.minimal.example.json node.slave.example.json
         DESTINATION usr/share/relayweave-node
         COMPONENT node
     )

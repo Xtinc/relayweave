@@ -1,12 +1,13 @@
 #include "message.h"
-#include <map>
 #include <algorithm>
 #include <asio/ip/address.hpp>
 #include <cassert>
 #include <fstream>
+#include <set>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 static constexpr std::pair<RelayProtocol, std::string_view> relay_protocols[] = {
     {RelayProtocol::Tcp, "tcp"},
@@ -159,7 +160,24 @@ njson load_json(const std::filesystem::path &path)
 
     try
     {
-        auto root = njson::parse(input);
+        // Reject duplicate keys before the DOM silently replaces the first value.
+        std::vector<std::set<std::string>> keys;
+        auto root = njson::parse(input, [&](int, njson::parse_event_t event, njson &value) {
+            using Event = njson::parse_event_t;
+            if (event == Event::object_start)
+            {
+                keys.emplace_back();
+            }
+            else if (event == Event::object_end)
+            {
+                keys.pop_back();
+            }
+            else if (event == Event::key && !keys.back().insert(value.get_ref<const std::string &>()).second)
+            {
+                throw std::runtime_error("Duplicate JSON key " + value.dump() + " in " + path.string());
+            }
+            return true;
+        });
         if (!root.is_object())
         {
             throw std::runtime_error("Configuration root must be an object");
@@ -186,20 +204,7 @@ void reject_unknown_fields(const njson &object, std::initializer_list<std::strin
             std::ranges::any_of(allowed, [&name](std::string_view allowed_name) { return name == allowed_name; });
         if (!known)
         {
-            const auto field = std::string(location) + "." + name;
-            static const std::map<std::string, std::string> migrations{
-                {"cluster.port", "set cluster.control_port, tcp_port and udp_port explicitly"},
-                {"routing.enabled", "remove enabled, use routing.max_nodes or forwards[].path"},
-                {"udp.service_wait_timeout_ms", "remove this field, use udp.setup_timeout_ms for setup deadlines"},
-                {"control.advertise_address", "set root.network_ports with a default label"},
-                {"cluster.label", "move labels to root.network_ports[]"},
-                {"cluster.label_address", "move addresses to root.network_ports[]"},
-                {"root.tls", "use certificate for credentials and tcp for the shared TCP/TLS listener"},
-                {"proxy.auth_file", "remove auth_file, restrict listeners to loopback and authorize via Agent TLS"},
-            };
-            const auto hint = migrations.find(field);
-            throw std::runtime_error("Unknown configuration field: " + field +
-                                     (hint == migrations.end() ? "" : ". Migration: " + hint->second));
+            throw std::runtime_error("Unknown configuration field: " + std::string(location) + "." + name);
         }
     }
 }

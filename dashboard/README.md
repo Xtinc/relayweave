@@ -46,7 +46,7 @@ and expiration both seek each series' primary-key timestamp range. Size-based
 trimming removes the oldest samples per series, retaining each series' latest
 point until it expires. Location cache tables also use `WITHOUT ROWID`.
 Raw sampling frequency and timestamp precision are unchanged.
-See [operations and history migration](#4-运维与历史迁移) for SQLite compatibility, backups and disabling public IP lookups.
+See [operations](#4-运维与历史迁移) for checking SQLite compatibility and disabling public IP lookups.
 
 ## Protocol summary (from the C++ source)
 
@@ -447,9 +447,9 @@ sudo systemctl enable --now relayweave-dashboard
 curl http://127.0.0.1:5000/api/health
 ```
 
-安装和更新使用同一条命令；更新后执行 `sudo systemctl restart relayweave-dashboard` 加载。证书操作不修改 JSON，也不启动、停止或重启服务。`--remove-certs` 备份并移除证书，`--cert-dir DEST` 可自定义目标目录，配置中的路径须同步调整。默认安装到独立的 `/etc/relayweave/dashboard-certs/`，目录为 `root:relayweave-dashboard`、`0750`，公钥证书为 `0644`，私钥为 `0640`。同机 Agent 仍使用自己的证书目录和权限。示例 JSON 中的 `dashboard-certs/` 相对于 `dashboard.json` 所在目录，原有绝对路径也可使用。
+安装和更新使用同一条命令；更新后执行 `sudo systemctl restart relayweave-dashboard` 加载。单独使用 `--install-certs ZIP` 不修改 JSON 或服务状态。搭配 `--restart` 时按已安装配置预检，换证后只重启正在运行的服务。`--remove-certs` 备份并移除证书，`--cert-dir DEST` 可自定义目标目录，配置中的路径须同步调整。默认安装到独立的 `/etc/relayweave/dashboard-certs/`，目录为 `root:relayweave-dashboard`、`0750`，公钥证书为 `0644`，私钥为 `0640`。同机 Agent 仍使用自己的证书目录和权限。示例 JSON 中的 `dashboard-certs/` 相对于 `dashboard.json` 所在目录，原有绝对路径也可使用。
 
-[组合部署、备份与回滚](../docs/RelayWeave打包与安装.md#一次部署配置证书和清单)也适用于看板。目录部署使用 `--cert-dir SOURCE --config FILE`，启用 `--verify-certs` 时可额外提供 `client-ca.pem` 验证签发链，该文件不会安装。
+[组合部署、备份与回滚](../docs/RelayWeave打包与安装.md#一次部署配置证书和清单)也适用于看板。目录部署使用 `--cert-dir SOURCE --config FILE`，组件预检会优先使用安装目标内已有的 `client-ca.pem` 验证签发链。目标中没有时，可在来源目录额外提供该文件用于预检，该文件不会安装。
 
 服务使用单进程 Waitress，HTTP 固定监听 `127.0.0.1`，默认端口 `5000`。无需开放公网端口。`/api/health` 返回 HTTP 200 表示 HTTP 服务可用。健康检查只读取内存中的连接状态、节点成员和报告轮次，不查询 SQLite 历史数据。只有控制连接在线，且入口节点和其他已知节点都在当前连接最近三轮内返回过有效状态报告时，JSON 的 `ok` 才为真。重连后需要重新收到报告。
 
@@ -532,7 +532,7 @@ relayweave-dashboard /etc/relayweave/dashboard.json --database /var/lib/relaywea
 
 服务接收 SIGTERM 后停止 HTTP 服务，等待已接纳的 Flask 页面/API 处理结束，再结束采集和位置查询线程并关闭 SQLite。页面/API 均一次性生成响应，不使用流式数据库响应；重启时底层 HTTP 连接可能关闭，浏览器后续请求会重新连接。数据库位于 systemd `StateDirectory`，当前结构版本的数据库会在重启后保留，卸载软件包也不主动删除该目录。修改监听端口、采样间隔或历史容量时使用 `sudo systemctl edit relayweave-dashboard` 覆盖 `ExecStart`，再重启；端口变化时同步修改发布端 Agent 的目标端口。
 
-历史库使用 `PRAGMA user_version=1`。版本 0 且结构与现行库一致时自动补记版本号。旧结构或未来版本会拒绝启动，不自动删库。请停机备份实际数据库和同名 `-wal`、`-shm`，用匹配的软件读取原库，或将 `--database` 指向新路径开始重新采样。新库不会导入原历史。
+Dashboard 启动时检查 SQLite 历史库。新库写入 `PRAGMA user_version=1`。未标记版本的已有库通过表结构检查后补记版本。不兼容时返回 78 并显示实际路径，不自动迁移或删除历史。请停止服务，备份数据库及同名的 `-wal`、`-shm` 文件。可用匹配版本查看旧库，或将 `--database` 指向新文件重新采样。`--check-config` 不打开历史库。
 
 默认开启公网 IP 地理查询，向 ipapi.co 发送公网地址，并从 opensource.unicc.org 下载国家位置数据。需要禁止此类外部请求时，给命令行加 `--disable-ip-lookup`。systemd 可用 `systemctl edit relayweave-dashboard` 添加以下覆盖并重启。关闭后位置线程不会启动，正常的 Node 监控连接仍会建立。
 

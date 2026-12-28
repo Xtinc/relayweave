@@ -87,8 +87,10 @@ if name == 'id':
     sys.exit(0)
 if name == 'systemctl':
     sys.exit('certificate operations must not call systemctl')
-if name == 'relayweave-node':
-    sys.exit(0)
+if name.startswith('relayweave-'):
+    assert args[0] == '--check-config'
+    json.loads(pathlib.Path(args[1]).read_text())
+    sys.exit(1 if os.environ.get('FAIL_CHECK') else 0)
 if name == 'install':
     cleaned = []
     i = 0
@@ -111,7 +113,8 @@ tools = ''' + repr(real_tools) + '''
 sys.exit(subprocess.run([tools[name], *args]).returncode)
 ''')
         wrapper.chmod(0o755)
-        for name in (*real_tools, 'id', 'systemctl', 'relayweave-node'):
+        for name in (*real_tools, 'id', 'systemctl', 'relayweave-node', 'relayweave-agent',
+                     'relayweave-dashboard', 'relayweave-proxy'):
             (self.tools / name).symlink_to(wrapper)
 
     def provision(self, role='node', *options, alias=False):
@@ -470,6 +473,10 @@ PYTHON
         openssl.write_text('#!/bin/bash\n[[ $1 == x509 ]] || exit 99\nexec ' + shutil.which('openssl') + ' "$@"\n')
         openssl.chmod(0o755)
         self.environment['FAIL_CHECK'] = '1'
+        original = config.read_text()
+        config.write_text(original.replace('"role": "master"', '"role": "slave", "role": "master"'))
+        self.assertIn('Duplicate JSON key', deploy('--init-revoked').stderr)
+        config.write_text(original)
         result = deploy('--init-revoked')
         self.assertIn('Staged preflight failed', result.stderr)
         self.assertEqual(live.read_text(), 'original')
@@ -658,16 +665,25 @@ PYTHON
 
     def test_legacy_agent_node_and_proxy_dry_run_interfaces(self):
         config = self.work / 'config.json'
-        config.write_text('{}')
         for role, cert_dir in (('agent', self.agent), ('dashboard', self.agent),
                                ('node', self.node), ('proxy', None)):
             with self.subTest(role=role):
-                options = ['--config', str(config), '--dry-run']
+                config.write_bytes((ROOT / role / f'{role}.example.json').read_bytes())
+                options = ['--config', str(config), '--dry-run', '--restart']
                 if cert_dir:
                     options += ['--cert-dir', str(cert_dir)]
                 script = self.work / 'legacy'
                 script.write_text(PROVISION.read_text().replace('/etc/relayweave', str(self.work / 'etc')))
-                self.assert_success(run('bash', str(script), role, *options, env=self.environment))
+                result = run('bash', str(script), role, *options, env=self.environment)
+                self.assert_success(result)
+                self.assertIn('Component preflight: passed', result.stdout)
+                self.assertIn('restart only if active', result.stdout)
+                if cert_dir:
+                    self.assertIn(f'Certificate source: {cert_dir}', result.stdout)
+                result = run('bash', str(script), role, *options, env=dict(self.environment, FAIL_CHECK='1'))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('Staged preflight failed', result.stderr)
+                self.assertFalse((self.work / 'etc').exists())
 
     def test_certificate_operations_without_system_openssl(self):
         # Fail every OpenSSL invocation, even on hosts where it is installed.

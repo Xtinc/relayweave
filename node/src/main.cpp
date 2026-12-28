@@ -41,6 +41,17 @@ int main(int argc, char *argv[])
                       << " cluster=" << config.cluster.address << ":" << config.cluster.control_port
                       << " link_tcp=" << config.cluster.tcp_port << " link_udp=" << config.cluster.udp_port << '\n'
                       << credentials << '\n';
+            const auto warn_burst = [](const char *direction, std::size_t rate, std::size_t burst) {
+                if (rate && burst < UdpLimits::smallest)
+                {
+                    std::cerr << "Warning: udp." << direction << "_max_burst_bytes=" << burst
+                              << " is below the minimum fragment budget (" << UdpLimits::smallest
+                              << "). Datagrams larger than the burst will be dropped.\n";
+                }
+            };
+            const auto &traffic = config.datagram.traffic;
+            warn_burst("rx", traffic.rx_bytes_per_second, traffic.rx_burst_bytes);
+            warn_burst("tx", traffic.tx_bytes_per_second, traffic.tx_burst_bytes);
             return 0;
         }
         PROXY_INFO_PRINT("RelayWeave Node version=%s node=%s", RELAYWEAVE_VERSION, config.cluster.node_id.c_str());

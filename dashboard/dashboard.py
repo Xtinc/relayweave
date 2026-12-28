@@ -34,7 +34,7 @@ from markupsafe import Markup
 DASHBOARD_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(DASHBOARD_DIR))
 
-from history_store import IncompatibleHistory, HistoryStore, MAX_HISTORY_SECONDS  # noqa: E402
+from history_store import HistoryStore, IncompatibleHistory, MAX_HISTORY_SECONDS  # noqa: E402
 from flow_map import RELAY_PROTOCOLS, FlowMapRenderer  # noqa: E402
 from ip_location import IpLocationCache, PENDING_LOCATION  # noqa: E402
 from proxy_client import control_context, DeviceMismatch, ProxyControlClient, Snapshot  # noqa: E402
@@ -403,8 +403,16 @@ def _history_cursor(snap: Snapshot, previous: float | None) -> float | None:
 
 
 def _load_agent_config(path: Path) -> dict:
+    def unique_fields(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"Duplicate JSON key {key!r}")
+            result[key] = value
+        return result
+
     with path.open("r", encoding="utf-8") as stream:
-        root = json.load(stream)
+        root = json.load(stream, object_pairs_hook=unique_fields)
 
     def fields(obj, name, required, optional=()):
         if not isinstance(obj, dict):
@@ -413,8 +421,7 @@ def _load_agent_config(path: Path) -> dict:
             if field not in obj:
                 raise ValueError(f"missing {name}.{field}")
         for field in obj.keys() - set(required) - set(optional):
-            hint = " (use certificate)" if field == "tls" else ""
-            raise ValueError(f"unknown field {name}.{field}{hint}")
+            raise ValueError(f"unknown field {name}.{field}")
 
     # Agent-format files may also contain settings unused by the Dashboard.
     fields(root, "root", ("server", "certificate"),

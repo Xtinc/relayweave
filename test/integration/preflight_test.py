@@ -59,10 +59,14 @@ def exercise(work, role, command):
 
     value = examples[f"{role}.example.json"]
     validate(dict(value, unknown=True), 78)
+    path.write_text('{"items":[{"port":1,"port":2}]}')
+    duplicate = subprocess.run([*command, "--check-config", path], capture_output=True, text=True)
+    assert duplicate.returncode == 78 and "Duplicate JSON key" in duplicate.stderr, duplicate
     path.write_text("{")
     assert subprocess.run([*command, "--check-config", path], capture_output=True).returncode == 78
 
     if role == "dashboard":
+        assert validate(dict(value, tls={}), 78).strip().endswith("unknown field root.tls")
         issuer = work / "dashboard-certs/client-ca.pem"
         shutil.copy(DATA / "tls_channel_test_client_ca.pem", issuer)
         assert "client_chain=verified" in validate(value)
@@ -83,12 +87,14 @@ def exercise(work, role, command):
         assert "back up" in check(value, 78, "--database", database)
         assert database.read_bytes() == original
     elif role == "node":
+        tiny = dict(value["udp"], rx_bytes_per_second=100, rx_max_burst_bytes=1)
+        assert "Warning: udp.rx_max_burst_bytes" in validate(dict(value, udp=tiny))
         cert = value.pop("certificate")
         check(value, 0, "--check-cluster-config")
         value["certificate"] = cert
         validate(dict(value, certificate=dict(cert, ca_file=cert["server_ca_file"])), 78)
         validate(dict(value, control=dict(value["control"], address="invalid")), 78)
-        assert "Migration" in validate(dict(value, tls={}), 78)
+        assert validate(dict(value, tls={}), 78).strip().endswith("Unknown configuration field: root.tls")
         validate(dict(value, tcp=dict(value["tcp"], port=value["control"]["port"])), 78)
         cert["server_ca_file"], cert["ca_file"] = cert["ca_file"], cert["server_ca_file"]
         assert "swapped" in validate(value, 78)
@@ -100,6 +106,8 @@ def exercise(work, role, command):
         policy = work / value["certificate"]["revoked_file"]
         policy.unlink()
         assert "revoked_file" in validate(value, 78)
+        policy.write_text('{"version":2,"version":1,"disabled_ids":[],"revoked_fingerprints":[]}')
+        assert "Duplicate JSON key" in validate(value, 78)
         policy.write_text('{"version":1,"disabled_ids":["a","a"],"revoked_fingerprints":[]}')
         assert "Duplicate" in validate(value, 78)
         shutil.copy(DATA / "revoked.json", policy)
@@ -116,7 +124,8 @@ def exercise(work, role, command):
         prepare(work, role, "producer")
         assert "Producer credential" in validate(value, 78)
     elif role == "proxy":
-        assert "Migration" in validate(dict(value, proxy={"auth_file": "old"}), 78)
+        unknown = validate(dict(value, proxy={"auth_file": "old"}), 78)
+        assert unknown.strip().endswith("Unknown configuration field: proxy.auth_file")
 
 
 if __name__ == "__main__":

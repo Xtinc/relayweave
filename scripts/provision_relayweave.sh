@@ -20,7 +20,10 @@ usage() {
     echo "  With --config or installed configuration: --init-revoked (NEW cluster, empty policy) or --revoked-file TRUSTED_FILE" >&2
     echo "  --remove-certs [--cert-dir DEST] [--dry-run]        Back up and remove certificates" >&2
     echo "  --config FILE [--cert-dir SOURCE] [--start|--restart] [--dry-run]" >&2
-    echo "  --verify-certs [--verify-host HOST]...             Opt in to certificate validation using system openssl" >&2
+    echo "  --cert-dir is the destination for ZIP/removal and the source for unpacked files." >&2
+    echo "  Configuration deployments always run the component's --check-config before writing." >&2
+    echo "  --restart restarts active services only. --start enables and starts the service." >&2
+    echo "  --verify-certs [--verify-host HOST]...             Additional checks using system openssl" >&2
     exit "${1:-2}"
 }
 
@@ -36,6 +39,7 @@ config_file=
 archive=
 policy_source=
 policy_destination=
+policy_path=
 certificate_action=
 service_action=none
 dry_run=false
@@ -190,15 +194,16 @@ node_identity() {
     echo "${BASH_REMATCH[2]}"
 }
 
-if [[ -n "$config_file" ]]; then
-    cp -- "$config_file" "$work_dir/config.input"
-    config_file=$work_dir/config.input
-fi
+config_source=$config_file
+cert_source=${archive:-$cert_dir}
+policy_input=$policy_source
 if [[ -n "$certificate_action" ]]; then
     destination_cert_dir=${cert_dir:-$destination_cert_dir}
 fi
-if [[ -n "$config_file" && ( "$certificate_action" == install || -n "$policy_source" ) ]]; then
+if [[ -n "$config_file" ]]; then
     command -v "relayweave-$role" >/dev/null || die "Install relayweave-$role for --check-config first."
+    cp -- "$config_file" "$work_dir/config.input"
+    config_file=$work_dir/config.input
     snapshot=$work_dir
     if [[ "$policy_source" == init ]]; then
         echo "NEW cluster only: initializing an EMPTY revocation list. No device or fingerprint is denied." >&2
@@ -242,14 +247,20 @@ if [[ "$certificate_action" != remove && ${#deployed_files[@]} -gt 0 ]]; then
         [[ -s "$cert_dir/$file" && -f "$cert_dir/$file" ]] ||
             die "Required certificate file does not exist or is empty: $cert_dir/$file"
     done
-    if [[ "$role" == node && -z "$certificate_action" && -z "$snapshot" ]]; then
-        command -v relayweave-node >/dev/null ||
-            die "relayweave-node is required to validate cluster listener configuration."
-        relayweave-node --check-cluster-config "$config_file"
+    if [[ -z "$certificate_action" ]]; then
+        # Preflight and commit the same private copy. Never modify the source directory.
+        mkdir "$work_dir/certs"
+        for file in "${deployed_files[@]}"; do
+            cp -- "$cert_dir/$file" "$work_dir/certs/$file"
+        done
+        if [[ "$role" == dashboard && -f "$cert_dir/client-ca.pem" ]]; then
+            cp -- "$cert_dir/client-ca.pem" "$work_dir/certs/client-ca.pem"
+        fi
+        cert_dir=$work_dir/certs
     fi
 fi
 
-# Standalone bundles and the legacy directory interface have no component preflight.
+# Standalone bundles may be installed before the configuration exists.
 verify_bundle() {
     local private_key_file=$cert_dir/$identity.key
     check_certificate "$cert_dir/server-ca.pem" "SSL server CA"
@@ -301,7 +312,10 @@ if [[ "$certificate_action" == install && -z "$config_file" && -f "$destination_
       "$destination_cert_dir" == /etc/relayweave/certs ]]; then
     policy_config=$destination_config
 fi
-if [[ -n "$snapshot" || ( -n "$policy_config" && ( "$role" == node || "$role" == agent ) ) ]]; then
+if [[ "$role" == proxy ]]; then
+    # Proxy has no certificate or policy paths to rebase and needs no Python.
+    preflight_file=$config_file
+elif [[ -n "$snapshot" || ( -n "$policy_config" && ( "$role" == node || "$role" == agent ) ) ]]; then
     python3 - "$policy_config" "$destination_config" "$cert_dir" "$destination_cert_dir" \
         "$snapshot" "$policy_source" "$role" "$certificate_action" > "$work_dir/paths" <<'PYTHON'
 import json, os, shutil, sys
@@ -320,14 +334,23 @@ other = base / ("agent.json" if role == "node" else "node.json")
 has_other = role != "dashboard" and other.is_file()
 if not snapshot and not has_other:
     sys.exit()
-root = json.loads(source.read_text())
+
+def unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+root = json.loads(source.read_text(), object_pairs_hook=unique_fields)
 cert = root.get("certificate", {})
 if role != "dashboard":
     policy = policy_path(cert, target)
     if has_other:
         try:
-            peer_config = json.loads(other.read_text())
-        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            peer_config = json.loads(other.read_text(), object_pairs_hook=unique_fields)
+        except (OSError, ValueError) as error:
             if action != "install" or snapshot:
                 raise
             print(f"Warning: cannot read {other}: {error}. Check that Node and Agent use distinct revocation file paths.",
@@ -359,7 +382,7 @@ if incoming:
         shutil.copyfile(Path(installed) / "client-ca.pem", Path(incoming) / "client-ca.pem")
 else:
     for field in ("ca_file", "certificate_chain", "private_key", "server_ca_file", "business_ca_file"):
-        if field in cert:
+        if field in cert and isinstance(cert[field], str) and cert[field]:
             cert[field] = str(base / cert[field])
 
 if policy_source:
@@ -378,16 +401,21 @@ elif role != "dashboard":
     elif policy.exists():
         shutil.copyfile(policy, stage / policy.name)
 (stage / target.name).write_text(json.dumps(root))
-print(policy if policy_source else "", cert["certificate_chain"], cert.get("server_ca_file", ""),
+print(policy if policy_source else "", cert.get("certificate_chain", ""), cert.get("server_ca_file", ""),
+      policy if role != "dashboard" else "",
       sep="\0", end="\0")
 PYTHON
+    if [[ -n "$snapshot" ]]; then
+        mapfile -d '' -t paths < "$work_dir/paths"
+        policy_destination=${paths[0]}
+        certificate_file=${paths[1]}
+        server_ca=${paths[2]}
+        policy_path=${paths[3]}
+        preflight_file=$snapshot/$role.json
+    fi
 fi
 if [[ -n "$snapshot" ]]; then
-    mapfile -d '' -t paths < "$work_dir/paths"
-    policy_destination=${paths[0]}
-    certificate_file=${paths[1]}
-    server_ca=${paths[2]}
-    "relayweave-$role" --check-config "$snapshot/$role.json" ||
+    "relayweave-$role" --check-config "$preflight_file" ||
         die "Staged preflight failed. Existing files and services are unchanged."
 fi
 if [[ "$verify_certs" == true ]]; then
@@ -404,7 +432,7 @@ if [[ "$verify_certs" == true ]]; then
             openssl verify -CAfile "$server_ca" -untrusted "$certificate_file" -purpose sslserver \
                 "$verify_option" "$host" "$certificate_file"
         done
-        if [[ "$certificate_action" == install && -e "$destination_cert_dir/server.pem" ]]; then
+        if [[ ${#deployed_files[@]} -gt 0 && -e "$destination_cert_dir/server.pem" ]]; then
             incoming_id=$(node_identity "$certificate_file")
             reject_links "$destination_cert_dir/server.pem"
             installed_id=$(node_identity "$destination_cert_dir/server.pem")
@@ -444,8 +472,44 @@ for destination in "${destinations[@]}"; do
     [[ ! -e "$destination" || -f "$destination" ]] || die "Destination is not a regular file: $destination"
 done
 echo "RelayWeave $role, action: ${certificate_action:-configuration and certificate deployment}"
-(( ! ${#destinations[@]} )) || printf '  %s\n' "${destinations[@]}"
-[[ -z "$policy_destination" ]] || echo "  $policy_destination"
+if [[ -n "$snapshot" ]]; then
+    if [[ "$deploy_config" == true ]]; then
+        echo "  Configuration: $config_source -> $destination_config"
+    else
+        echo "  Using installed configuration: $destination_config"
+    fi
+    echo "  Component preflight: passed"
+else
+    echo "  Component preflight: skipped (standalone certificate operation)"
+fi
+if ((${#deployed_files[@]})); then
+    [[ "$certificate_action" == remove ]] || echo "  Certificate source: $cert_source"
+    echo "  Certificate target: $destination_cert_dir"
+    if [[ "$role" != dashboard && -e "$destination_cert_dir/$other.pem" ]]; then
+        echo "  Shared CA files: Node and Agent"
+    fi
+fi
+if [[ -n "$policy_path" ]]; then
+    echo "  Revocation file: $policy_path"
+    case "$policy_input" in
+    init) echo "  Policy: create empty list for NEW cluster" ;;
+    "") echo "  Policy: keep existing policy or implicit cache" ;;
+    *) echo "  Policy: import $policy_input" ;;
+    esac
+fi
+case "$service_action" in
+start) echo "  Service: enable and start" ;;
+restart) echo "  Service: restart only if active" ;;
+none) echo "  Service: unchanged" ;;
+esac
+for destination in "${destinations[@]}"; do
+    if [[ -f "$destination" ]]; then
+        echo "  Back up and ${certificate_action:-replace}: $destination"
+    else
+        echo "  Create: $destination"
+    fi
+done
+
 if [[ "$dry_run" == true ]]; then
     echo "Dry run complete; no files or services were changed."
     exit 0

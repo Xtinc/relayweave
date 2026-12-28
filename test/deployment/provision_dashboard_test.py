@@ -1,5 +1,7 @@
 """Run provisioning validation without writing host configuration or services."""
-import json
+import importlib.util
+import os
+import sys
 from pathlib import Path
 import shutil
 import subprocess
@@ -11,6 +13,8 @@ SCRIPT = ROOT / 'scripts/provision_relayweave.sh'
 DATA = ROOT / 'test/data'
 
 
+@unittest.skipUnless(all(importlib.util.find_spec(dep) for dep in ('flask', 'cryptography', 'cbor2')),
+                     'Install Dashboard requirements to run component preflight')
 class DashboardProvisionTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -24,9 +28,14 @@ class DashboardProvisionTest(unittest.TestCase):
         ]:
             shutil.copyfile(DATA / source, self.work / target)
         self.config = self.work / 'dashboard.json'
-        self.config.write_text(json.dumps({'server': {'host': '127.0.0.1'}}))
+        shutil.copyfile(ROOT / 'dashboard/dashboard.example.json', self.config)
+        launcher = self.work / 'relayweave-dashboard'
+        launcher.write_text(f"""#!/bin/sh
+exec "{sys.executable}" "{ROOT}/dashboard/dashboard.py" "$@"
+""")
+        launcher.chmod(0o755)
 
-    def run_script(self, *extra, alias=False, role='dashboard'):
+    def run_script(self, *extra, alias=False):
         script = self.work / 'provision'
         script.write_text(SCRIPT.read_text().replace('/etc/relayweave', str(self.work / 'etc')))
         if alias:
@@ -34,9 +43,10 @@ class DashboardProvisionTest(unittest.TestCase):
             executable.symlink_to(script)
             command = ['bash', str(executable)]
         else:
-            command = ['bash', str(script), role]
+            command = ['bash', str(script), 'dashboard']
         return subprocess.run(command + ['--cert-dir', str(self.work), '--config',
-            str(self.config), '--dry-run', *extra], capture_output=True, text=True)
+            str(self.config), '--dry-run', *extra], capture_output=True, text=True,
+            env=dict(os.environ, PATH=f'{self.work}:{os.environ["PATH"]}'))
 
     def test_dashboard_and_installed_alias_validate_without_installing(self):
         for alias in [False, True]:
@@ -50,7 +60,7 @@ class DashboardProvisionTest(unittest.TestCase):
         shutil.copyfile(DATA / 'tls_channel_test_server.key', self.work / 'client.key')
         result = self.run_script('--verify-certs')
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('do not match', result.stderr)
+        self.assertIn('KEY_VALUES_MISMATCH', result.stderr)
 
     def test_three_file_client_directory_needs_no_client_ca(self):
         (self.work / 'client-ca.pem').unlink()
@@ -75,9 +85,15 @@ class DashboardProvisionTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('only to RelayNode', result.stderr)
 
-    def test_agent_validation_still_works(self):
-        result = self.run_script(role='agent')
+    def test_source_directory_is_not_modified_by_staging(self):
+        installed = self.work / 'etc/dashboard-certs'
+        installed.mkdir(parents=True)
+        (self.work / 'client-ca.pem').unlink()
+        shutil.copyfile(DATA / 'tls_channel_test_client_ca.pem', installed / 'client-ca.pem')
+        result = self.run_script()
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('client_chain=verified', result.stdout)
+        self.assertFalse((self.work / 'client-ca.pem').exists())
 
 
 if __name__ == '__main__':

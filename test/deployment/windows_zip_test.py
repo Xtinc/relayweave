@@ -96,7 +96,7 @@ include(cmake/Packaging.cmake)
                     config = json.loads(archive.read(f'{folder}/{role}.json'))
                     expected.update(('certs/', 'revoked.example.json'))
                     self.assertNotIn(config['certificate']['revoked_file'], expected)
-                    expected.update({'node.slave.example.json'} if role == 'node' else {
+                    expected.update({'node.slave.example.json', 'node.minimal.example.json'} if role == 'node' else {
                         'agent.producer.example.json', 'agent.consumer.example.json', 'agent.dashboard.example.json'})
                     for key, value in config['certificate'].items():
                         if key not in ('server_name', 'revoked_file'):

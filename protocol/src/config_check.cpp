@@ -123,7 +123,8 @@ std::string check_credentials(asio::ssl::context &context, const std::filesystem
             std::string message = std::string(issuer) + ": " + X509_verify_cert_error_string(error);
             if (error == X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY || error == X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN)
             {
-                message += ". Check for swapped CAs with ca_file";
+                message += device ? ". Check for swapped CAs: Agent expects Client CA in business_ca_file and Server CA in ca_file"
+                                  : ". Check for swapped CAs: Node expects Server CA in server_ca_file and Client CA in ca_file";
             }
             throw std::invalid_argument(message);
         }
