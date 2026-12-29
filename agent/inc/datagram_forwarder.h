@@ -37,8 +37,6 @@ class DatagramForwarder final : public Forwarder
     std::shared_ptr<AgentSession> make_producer(AgentSession::Start start) override;
     asio::awaitable<void> receive_local_datagrams(DatagramForwardId forward_id);
     asio::awaitable<void> expire_datagrams();
-    asio::awaitable<std::size_t> send_local_reply(std::size_t forward, asio::const_buffer payload,
-                                                  const asio::ip::udp::endpoint &peer);
     static constexpr std::size_t udp_opening_capacity = 100;
     std::optional<asio::ssl::context> dtls_context_;
     asio::steady_timer udp_idle_timer_;

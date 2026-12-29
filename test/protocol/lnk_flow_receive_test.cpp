@@ -275,8 +275,10 @@ int main()
             check(!eof.get(), "FIN did not become EOF");
             auto after_fin = asio::co_spawn(
                 f.caller, f.port->send(PooledBuffer(f.port->pool, std::array<std::uint8_t, 1>{1})), asio::use_future);
+            auto duplicate_fin = asio::co_spawn(f.caller, f.port->finish_send(), asio::use_future);
             f.pump();
             expect_failure(after_fin, "stream sending has finished");
+            expect_failure(duplicate_fin, "stream sending has finished");
         }
         {
             Fixture f;

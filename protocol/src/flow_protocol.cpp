@@ -16,6 +16,20 @@ std::string endpoint_close_reason(std::string reason)
 {
     return reason.empty() ? "flow closed" : std::move(reason);
 }
+
+/** @brief Check the endpoint before I/O and prefer its close reason over queue cancellation on resumption. */
+void check_endpoint(bool closed, const std::string &reason, asio::error_code error = {})
+{
+    if (closed)
+    {
+        throw std::runtime_error(reason);
+    }
+    if (error)
+    {
+        throw asio::system_error(error == asio::experimental::error::channel_cancelled ? asio::error::operation_aborted
+                                                                                       : error);
+    }
+}
 } // namespace
 
 // Endpoint I/O runs on the transfer executor.
@@ -28,73 +42,41 @@ FlowStream::FlowStream(asio::any_io_executor transfer, FlowProtocol &protocol, s
 
 asio::awaitable<void> FlowStream::send(PooledBuffer payload)
 {
-    const auto self = shared_from_this();
-    if (closed_)
-    {
-        throw std::runtime_error(reason_);
-    }
-    if (send_finished_)
-    {
-        throw std::runtime_error("stream sending has finished");
-    }
-    if (payload.size() > maximum_chunk_size)
-    {
-        throw std::invalid_argument("invalid stream chunk size");
-    }
-    const auto [error] = co_await send_queue_.async_send(
-        asio::error_code{}, std::optional<PooledBuffer>(std::move(payload)), use_nothrow_awaitable);
-    if (closed_)
-    {
-        throw std::runtime_error(reason_);
-    }
-    if (error)
-    {
-        throw asio::system_error(error == asio::experimental::error::channel_cancelled ? asio::error::operation_aborted
-                                                                                       : error);
-    }
+    return send_chunk(std::move(payload));
 }
 
 asio::awaitable<void> FlowStream::finish_send()
 {
-    const auto self = shared_from_this();
-    if (closed_)
-    {
-        throw std::runtime_error(reason_);
-    }
+    return send_chunk(std::nullopt);
+}
+
+asio::awaitable<void> FlowStream::send_chunk(std::optional<PooledBuffer> data)
+{
+    check_endpoint(closed_, reason_);
     if (send_finished_)
     {
         throw std::runtime_error("stream sending has finished");
     }
-    const auto [error] = co_await send_queue_.async_send(asio::error_code{}, std::nullopt, use_nothrow_awaitable);
-    if (closed_)
+    const bool finish = !data;
+    if (!finish && data->size() > maximum_chunk_size)
     {
-        throw std::runtime_error(reason_);
+        throw std::invalid_argument("invalid stream chunk size");
     }
-    if (error)
+    const auto self = shared_from_this();
+    const auto [error] = co_await send_queue_.async_send(asio::error_code{}, std::move(data), use_nothrow_deferred);
+    check_endpoint(closed_, reason_, error);
+    if (finish)
     {
-        throw asio::system_error(error == asio::experimental::error::channel_cancelled ? asio::error::operation_aborted
-                                                                                       : error);
+        send_finished_ = true;
     }
-    send_finished_ = true;
 }
 
 asio::awaitable<std::optional<PooledBuffer>> FlowStream::receive()
 {
+    check_endpoint(closed_, reason_);
     const auto self = shared_from_this();
-    if (closed_)
-    {
-        throw std::runtime_error(reason_);
-    }
-    auto [error, data] = co_await receive_queue_.async_receive(use_nothrow_awaitable);
-    if (closed_)
-    {
-        throw std::runtime_error(reason_);
-    }
-    if (error)
-    {
-        throw asio::system_error(error == asio::experimental::error::channel_cancelled ? asio::error::operation_aborted
-                                                                                       : error);
-    }
+    auto [error, data] = co_await receive_queue_.async_receive(use_nothrow_deferred);
+    check_endpoint(closed_, reason_, error);
     co_return std::move(data);
 }
 
@@ -178,21 +160,10 @@ bool FlowDatagram::try_send(std::span<const std::uint8_t> payload)
 
 asio::awaitable<PooledBuffer> FlowDatagram::receive()
 {
+    check_endpoint(closed_, reason_);
     const auto self = shared_from_this();
-    if (closed_)
-    {
-        throw std::runtime_error(reason_);
-    }
-    auto [error, frame] = co_await receive_queue_->async_receive(use_nothrow_awaitable);
-    if (closed_)
-    {
-        throw std::runtime_error(reason_);
-    }
-    if (error)
-    {
-        throw asio::system_error(error == asio::experimental::error::channel_cancelled ? asio::error::operation_aborted
-                                                                                       : error);
-    }
+    auto [error, frame] = co_await receive_queue_->async_receive(use_nothrow_deferred);
+    check_endpoint(closed_, reason_, error);
     co_return std::move(frame);
 }
 
@@ -1007,14 +978,14 @@ asio::awaitable<void> FlowProtocol::Stream::send_loop(const std::shared_ptr<Flow
     }
     while (flow->phase == FlowState::Phase::Active)
     {
-        auto data = co_await port.send_queue_.async_receive(asio::use_awaitable);
+        auto data = co_await port.send_queue_.async_receive(asio::deferred);
         if (flow->phase == FlowState::Phase::Closed)
         {
             co_return;
         }
         while (!try_send(flow, port.reverse_, data))
         {
-            co_await port.send_space_.async_receive(asio::use_awaitable);
+            co_await port.send_space_.async_receive(asio::deferred);
             if (flow->phase == FlowState::Phase::Closed)
             {
                 co_return;
@@ -1032,34 +1003,29 @@ asio::awaitable<void> FlowProtocol::Stream::receive_loop(const std::shared_ptr<F
 {
     while (flow->phase == FlowState::Phase::Active)
     {
-        auto frame = co_await flow->stream->receive_queue.async_receive(asio::use_awaitable);
+        auto frame = co_await flow->stream->receive_queue.async_receive(asio::deferred);
         if (flow->phase == FlowState::Phase::Closed)
         {
             co_return;
         }
         const auto memory_bytes = frame.charge();
-        const auto credit_bytes = frame.header.kind == LnkFrType::Data ? memory_bytes : 0;
+        const bool is_data = frame.header.kind == LnkFrType::Data;
         const auto reverse = frame.header.reverse;
-        const auto kind = frame.header.kind;
-        std::optional<PooledBuffer> data;
-        if (kind == LnkFrType::Data)
-        {
-            data.emplace(std::move(frame.payload));
-        }
+        auto data = is_data ? std::optional{std::move(frame.payload)} : std::nullopt;
         if (!port.receive_queue_.try_send(asio::error_code{}, std::move(data)))
         {
             throw std::runtime_error("stream delivery capacity violated");
         }
-        if (kind == LnkFrType::Data)
+        if (is_data)
         {
-            co_await port.receive_completed_.async_receive(asio::use_awaitable);
+            co_await port.receive_completed_.async_receive(asio::deferred);
             if (flow->phase == FlowState::Phase::Closed)
             {
                 co_return;
             }
         }
-        release_buffer(flow, reverse, memory_bytes, credit_bytes);
-        if (kind == LnkFrType::Fin)
+        release_buffer(flow, reverse, memory_bytes, is_data ? memory_bytes : 0);
+        if (frame.header.kind == LnkFrType::Fin)
         {
             port.receive_queue_.close();
             co_return;
@@ -1144,7 +1110,7 @@ asio::awaitable<void> FlowProtocol::Datagram::run(std::shared_ptr<FlowState> flo
     {
         while (flow->phase == FlowState::Phase::Active)
         {
-            auto data = co_await port.send_queue_.async_receive(asio::use_awaitable);
+            auto data = co_await port.send_queue_.async_receive(asio::deferred);
             if (flow->phase == FlowState::Phase::Closed)
             {
                 co_return;

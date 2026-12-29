@@ -81,7 +81,7 @@ asio::awaitable<bool> UdpChannel::send(Socket &socket, Bytes payload)
             fragment = DatagramAssembly::encode(id, offset, payload.size());
         }
         buffers[2] = asio::buffer(payload.subspan(offset).data(), length);
-        const auto [error, sent] = co_await socket.async_send(buffers, use_nothrow_awaitable);
+        const auto [error, sent] = co_await socket.async_send(buffers, use_nothrow_deferred);
         if (error == asio::error::message_size)
         {
             co_return false;
@@ -195,7 +195,7 @@ asio::awaitable<asio::const_buffer> UdpChannel::receive(Socket &socket, Clock::t
         std::size_t size;
         if (deadline == Clock::time_point::max())
         {
-            std::tie(error, size) = co_await socket.async_receive(buffer, use_nothrow_awaitable);
+            std::tie(error, size) = co_await socket.async_receive(buffer, use_nothrow_deferred);
         }
         else
         {
@@ -203,7 +203,7 @@ asio::awaitable<asio::const_buffer> UdpChannel::receive(Socket &socket, Clock::t
             {
                 co_return asio::const_buffer{};
             }
-            std::tie(error, size) = co_await socket.async_receive(buffer, asio::cancel_at(deadline, use_nothrow_awaitable));
+            std::tie(error, size) = co_await socket.async_receive(buffer, asio::cancel_at(deadline, use_nothrow_deferred));
             if (error == asio::error::operation_aborted && socket.is_open() && Clock::now() >= deadline)
             {
                 co_return asio::const_buffer{};

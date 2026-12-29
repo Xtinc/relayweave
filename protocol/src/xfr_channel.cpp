@@ -200,7 +200,7 @@ asio::awaitable<void> TokenBucket::wait_until(TimePoint deadline)
         timer_.emplace(co_await asio::this_coro::executor);
     }
     timer_->expires_at(deadline);
-    co_await timer_->async_wait(asio::use_awaitable);
+    co_await timer_->async_wait(asio::deferred);
 }
 
 static void log_transfer_end(const asio::error_code &error, const char *operation, const tcp::socket &from,
@@ -238,7 +238,7 @@ asio::awaitable<void> relay_tcp(tcp::socket &left, tcp::socket &right, TokenBuck
         std::array<std::uint8_t, 32 * 1024> buffer{};
         for (;;)
         {
-            auto [er, nr] = co_await from.async_read_some(asio::buffer(buffer), use_nothrow_awaitable);
+            auto [er, nr] = co_await from.async_read_some(asio::buffer(buffer), use_nothrow_deferred);
             if (er)
             {
                 log_transfer_end(er, "read", from, to);
@@ -259,7 +259,7 @@ asio::awaitable<void> relay_tcp(tcp::socket &left, tcp::socket &right, TokenBuck
             }
 
             auto [ew, nw] = co_await asio::async_write(to, asio::buffer(buffer.data(), nr), activity.write_completion(),
-                                                       use_nothrow_awaitable);
+                                                       use_nothrow_deferred);
             if (traffic)
             {
                 traffic->add(nw);
@@ -305,14 +305,14 @@ static asio::awaitable<void> send_tls(tcp::socket &from, TLSStream &to, StreamAc
     BytesBuf buffer(32 * 1024);
     for (;;)
     {
-        const auto [error, size] = co_await from.async_read_some(asio::buffer(buffer), use_nothrow_awaitable);
+        const auto [error, size] = co_await from.async_read_some(asio::buffer(buffer), use_nothrow_deferred);
         if (error && error != asio::error::eof)
         {
             throw asio::system_error(error, "read local TCP stream");
         }
         const auto header = encode_tls_data_size(size);
         const std::array<asio::const_buffer, 2> buffers{asio::buffer(header), asio::buffer(buffer.data(), size)};
-        co_await asio::async_write(to, buffers, activity.write_completion(), asio::use_awaitable);
+        co_await asio::async_write(to, buffers, activity.write_completion(), asio::deferred);
         if (size == 0)
         {
             co_return;
@@ -328,16 +328,16 @@ static asio::awaitable<void> receive_tls(TLSStream &from, tcp::socket &to, Strea
     for (;;)
     {
         std::array<std::uint8_t, 4> header{};
-        co_await asio::async_read(from, asio::buffer(header), asio::use_awaitable);
+        co_await asio::async_read(from, asio::buffer(header), asio::deferred);
         const auto size = decode_tls_data_size(header);
         if (size == 0)
         {
             StreamActivity::shutdown_send(to);
             co_return;
         }
-        co_await asio::async_read(from, asio::buffer(buffer.data(), size), asio::use_awaitable);
+        co_await asio::async_read(from, asio::buffer(buffer.data(), size), asio::deferred);
         co_await asio::async_write(to, asio::buffer(buffer.data(), size), activity.write_completion(),
-                                   asio::use_awaitable);
+                                   asio::deferred);
         activity.record_progress();
     }
 }
@@ -353,7 +353,7 @@ static asio::awaitable<void> send_udp_payloads(udp::socket &local_socket, udp::s
     std::array<std::uint8_t, DatagramHeader::maximum_user_payload + 1> payload;
     for (;;)
     {
-        auto [er, nr] = co_await local_socket.async_receive(asio::buffer(payload), use_nothrow_awaitable);
+        auto [er, nr] = co_await local_socket.async_receive(asio::buffer(payload), use_nothrow_deferred);
         if (er)
         {
             if (er == asio::error::message_size)
@@ -373,7 +373,7 @@ static asio::awaitable<void> receive_udp_payloads(udp::socket &transfer_socket, 
     for (;;)
     {
         const auto payload = co_await channel.receive(transfer_socket);
-        const auto sent = co_await local_socket.async_send(payload, asio::use_awaitable);
+        const auto sent = co_await local_socket.async_send(payload, asio::deferred);
         if (sent != payload.size())
         {
             throw std::runtime_error("truncated target datagram");

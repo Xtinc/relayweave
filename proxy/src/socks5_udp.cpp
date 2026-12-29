@@ -25,8 +25,11 @@ constexpr std::size_t maximum_pending_bytes = 128 * 1024;
 struct Datagram
 {
     using Storage = std::array<std::uint8_t, maximum_datagram + 1>;
-    using ReceiveResult = std::tuple<asio::error_code, std::size_t>;
+    enum class Peer { Client, Target };
+    explicit Datagram(udp::socket &socket) : socket(socket) {}
+    udp::socket &socket;
     udp::endpoint source;
+    std::span<const std::uint8_t> payload;
 #if RELAYWEAVE_PLATFORM_LINUX
     inline static thread_local std::array<std::unique_ptr<Storage>, 16> pool;
     inline static thread_local std::size_t available = 0;
@@ -38,49 +41,69 @@ struct Datagram
             pool[available++] = std::move(storage);
         }
     }
-
-    /** @brief Receive one packet and return the socket error and byte count together. */
-    asio::awaitable<ReceiveResult> receive(udp::socket &socket)
-    {
-        const auto [wait_error] = co_await socket.async_wait(udp::socket::wait_read, use_nothrow_awaitable);
-        if (wait_error)
-        {
-            co_return ReceiveResult{wait_error, 0};
-        }
-        storage = available ? std::move(pool[--available]) : std::make_unique_for_overwrite<Storage>();
-        asio::error_code error;
-        const auto size = socket.receive_from(asio::buffer(*storage), source, 0, error);
-        co_return ReceiveResult{error, size};
-    }
-    const auto *data() const { return storage->data(); }
 #else
     Storage storage;
-    /** @brief Receive one packet and return the socket error and byte count together. */
-    asio::awaitable<ReceiveResult> receive(udp::socket &socket)
-    {
-        co_return co_await socket.async_receive_from(asio::buffer(storage), source, use_nothrow_awaitable);
-    }
-    const auto *data() const { return storage.data(); }
 #endif
+
+    /** @brief Wait for Linux readiness or receive directly into the packet on other platforms. */
+    auto start_receive()
+    {
+#if RELAYWEAVE_PLATFORM_LINUX
+        return socket.async_wait(udp::socket::wait_read, use_nothrow_deferred);
+#else
+        return socket.async_receive_from(asio::buffer(storage), source, use_nothrow_deferred);
+#endif
+    }
+
+    /** @brief Publish a complete payload, including empty datagrams. Ignore network errors only from targets. */
+    bool finish_receive(auto result, Peer peer)
+    {
+#if RELAYWEAVE_PLATFORM_LINUX
+        auto [error] = result;
+        std::size_t size = 0;
+        if (!error)
+        {
+            storage = available ? std::move(pool[--available]) : std::make_unique_for_overwrite<Storage>();
+            size = socket.receive_from(asio::buffer(*storage), source, 0, error);
+            payload = *storage;
+        }
+#else
+        const auto [error, size] = result;
+        payload = storage;
+#endif
+        if (!error)
+        {
+            payload = payload.first(size);
+            return true;
+        }
+        if (error == asio::error::would_block || error == asio::error::message_size)
+        {
+            return false;
+        }
+        if (peer == Peer::Target && (error == asio::error::connection_refused ||
+                                     error == asio::error::connection_reset ||
+                                     error == asio::error::network_unreachable || error == asio::error::host_unreachable))
+        {
+            return false;
+        }
+        throw asio::system_error(error);
+    }
 };
 
-/** @brief Try a nonblocking Linux send before waiting asynchronously for kernel queue space. */
+/** @brief Return would_block when the caller must use async_send_to. */
 template <class Buffers>
-asio::awaitable<asio::error_code> send_datagram(udp::socket &socket, const Buffers &buffers, const udp::endpoint &target)
+asio::error_code try_send(udp::socket &socket, const Buffers &buffers, const udp::endpoint &target)
 {
 #if RELAYWEAVE_PLATFORM_LINUX
     asio::error_code error;
     socket.send_to(buffers, target, 0, error);
-    if (error != asio::error::would_block)
-    {
-        co_return error;
-    }
+    return error;
+#else
+    return asio::error::would_block;
 #endif
-    const auto [send_error, sent] = co_await socket.async_send_to(buffers, target, use_nothrow_awaitable);
-    co_return send_error;
 }
 
-/** @brief Normalize IPv4-mapped TCP peer addresses before checking client identity. */
+/** @brief Normalize IPv4-mapped addresses before peer checks, socket selection and caching. */
 asio::ip::address canonical_address(asio::ip::address address)
 {
     if (address.is_v6() && address.to_v6().is_v4_mapped())
@@ -248,61 +271,71 @@ asio::awaitable<void> Socks5UdpAssociation::run()
     }
 }
 
+auto Socks5UdpAssociation::send_target(const asio::ip::address &address, std::uint16_t port,
+                                       std::span<const std::uint8_t> payload)
+{
+    const udp::endpoint destination(address, port);
+    const auto buffer = asio::buffer(payload.data(), payload.size());
+    std::optional<decltype(relay_.async_send_to(buffer, destination, use_nothrow_deferred))> pending;
+    if (!relay_.is_open() || address.is_unspecified() || address.is_multicast())
+    {
+        return pending;
+    }
+    auto &outbound = address.is_v4() ? outbound_v4_ : outbound_v6_;
+    if (!outbound.open(destination.protocol()))
+    {
+        return pending;
+    }
+    targets_.put(destination, true);
+    if (try_send(outbound.socket, buffer, destination) == asio::error::would_block)
+    {
+        pending.emplace(outbound.socket.async_send_to(buffer, destination, use_nothrow_deferred));
+    }
+    return pending;
+}
+
 asio::awaitable<void> Socks5UdpAssociation::receive_client()
 {
     while (relay_.is_open())
     {
-        Datagram packet;
-        const auto [error, size] = co_await packet.receive(relay_);
+        Datagram packet{relay_};
+        if (!packet.finish_receive(co_await packet.start_receive(), Datagram::Peer::Client))
+        {
+            continue;
+        }
         const auto &source = packet.source;
-        if (error == asio::error::would_block || error == asio::error::message_size)
+        auto payload = packet.payload;
+        if (payload.size() < 3 || payload.size() > maximum_datagram || payload[0] || payload[1] || payload[2] ||
+            canonical_address(source.address()) != peer_address_ || (client_.port() && source.port() != client_.port()))
         {
             continue;
         }
-        if (error)
-        {
-            throw asio::system_error(error);
-        }
-        if (size > maximum_datagram || canonical_address(source.address()) != peer_address_ ||
-            (client_.port() != 0 && source.port() != client_.port()))
-        {
-            continue;
-        }
-        if (size < 4 || packet.data()[0] || packet.data()[1] || packet.data()[2])
-        {
-            continue;
-        }
-        std::span<const std::uint8_t> payload(packet.data() + 3, size - 3);
+        payload = payload.subspan(3);
         const auto target = socks5::decode(payload);
         if (!target || !target->port)
         {
             continue;
         }
         client_ = source;
-        const auto *address = target->domain.empty() ? &target->address : resolved_.get(target->domain);
-        if (!address)
+        asio::ip::address address;
+        if (target->domain.empty())
+        {
+            address = canonical_address(target->address);
+        }
+        else if (const auto *cached = resolved_.get(target->domain))
+        {
+            address = *cached;
+        }
+        else
         {
             queue_lookup(*target, payload);
             continue;
         }
-        co_await send_target({*address, target->port}, payload);
+        if (auto pending = send_target(address, target->port, payload))
+        {
+            co_await std::move(*pending);
+        }
     }
-}
-
-asio::awaitable<void> Socks5UdpAssociation::send_target(udp::endpoint destination, std::span<const std::uint8_t> payload)
-{
-    destination.address(canonical_address(destination.address()));
-    if (!relay_.is_open() || destination.address().is_unspecified() || destination.address().is_multicast())
-    {
-        co_return;
-    }
-    auto &outbound = destination.address().is_v4() ? outbound_v4_ : outbound_v6_;
-    if (!outbound.open(destination.protocol()))
-    {
-        co_return;
-    }
-    targets_.put(destination, true);
-    co_await send_datagram(outbound.socket, asio::buffer(payload.data(), payload.size()), destination);
 }
 
 void Socks5UdpAssociation::queue_lookup(const ProxyTarget &target, std::span<const std::uint8_t> payload)
@@ -377,7 +410,10 @@ asio::awaitable<void> Socks5UdpAssociation::resolve_pending()
             queued_bytes_ -= packet.payload.size();
             if (address && Clock::now() < packet.deadline)
             {
-                co_await send_target({*address, packet.port}, packet.payload);
+                if (auto pending = send_target(*address, packet.port, packet.payload))
+                {
+                    co_await std::move(*pending);
+                }
             }
         }
         if (address)
@@ -396,32 +432,28 @@ asio::awaitable<void> Socks5UdpAssociation::receive_target(Outbound &outbound)
     }
     while (socket.is_open())
     {
-        Datagram payload;
-        const auto [error, size] = co_await payload.receive(socket);
-        const auto &source = payload.source;
-        if (error == asio::error::would_block || error == asio::error::message_size ||
-            error == asio::error::connection_refused ||
-            error == asio::error::connection_reset || error == asio::error::network_unreachable ||
-            error == asio::error::host_unreachable)
+        Datagram packet{socket};
+        if (!packet.finish_receive(co_await packet.start_receive(), Datagram::Peer::Target))
         {
             continue;
         }
-        if (error)
-        {
-            throw asio::system_error(error);
-        }
+        const auto &source = packet.source;
         if (!targets_.get(source))
         {
             continue;
         }
         const auto header = socks5::encode(source.address(), source.port());
-        if (header.size + size > maximum_datagram)
+        if (header.size + packet.payload.size() > maximum_datagram)
         {
             continue;
         }
         const std::array<asio::const_buffer, 2> buffers{asio::buffer(header.bytes.data(), header.size),
-                                                        asio::buffer(payload.data(), size)};
-        const auto send_error = co_await send_datagram(relay_, buffers, client_);
+                                                        asio::buffer(packet.payload.data(), packet.payload.size())};
+        auto send_error = try_send(relay_, buffers, client_);
+        if (send_error == asio::error::would_block)
+        {
+            std::tie(send_error, std::ignore) = co_await relay_.async_send_to(buffers, client_, use_nothrow_deferred);
+        }
         if (send_error == asio::error::operation_aborted || send_error == asio::error::bad_descriptor)
         {
             co_return;

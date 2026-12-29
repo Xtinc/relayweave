@@ -30,8 +30,8 @@ class DatagramSession final : public AgentSession
     asio::awaitable<void> establish() override;
     asio::awaitable<void> transfer_data(std::string &stage) override;
     asio::awaitable<void> connect_udp_target();
+    /** @brief Indexed clients retain the first packet throughout setup and its initial send. */
     bool active_datagram() const;
-    asio::awaitable<void> send_local_datagram(std::span<const std::uint8_t> payload);
     void expire_datagram(std::chrono::steady_clock::time_point cutoff);
 
     DatagramForwarder &datagram_;
@@ -61,7 +61,8 @@ class DatagramSession final : public AgentSession
             return channel.send(transfer, payload);
         }
     } sockets;
-    asio::awaitable<void> relay_datagrams(auto &channel);
+    /** @brief Send the first client packet and forward replies on the UDP worker. */
+    asio::awaitable<void> relay_client(auto &channel);
 };
 
 #endif

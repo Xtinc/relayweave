@@ -561,7 +561,7 @@ asio::awaitable<void> LnkChannel::tcp_read(NodeLink &link)
         LnkFrameHeader::Buffer bytes{};
         const auto deadline = Clock::now() + frame_read_timeout;
         co_await asio::async_read(*link.socket, asio::buffer(bytes),
-                                  asio::cancel_after(frame_read_timeout, asio::use_awaitable));
+                                  asio::cancel_after(frame_read_timeout, asio::deferred));
         const auto header = LnkFrameHeader::decode(bytes);
         if (header.kind == LnkFrType::Attach || header.kind == LnkFrType::Attached)
         {
@@ -571,7 +571,7 @@ asio::awaitable<void> LnkChannel::tcp_read(NodeLink &link)
         if (payload.size())
         {
             co_await asio::async_read(*link.socket, asio::buffer(payload.data(), payload.size()),
-                                      asio::cancel_after(deadline - Clock::now(), asio::use_awaitable));
+                                      asio::cancel_after(deadline - Clock::now(), asio::deferred));
         }
         if (link.phase == LinkPhase::Closed)
         {
@@ -592,7 +592,7 @@ asio::awaitable<void> LnkChannel::tcp_write(NodeLink &link)
     {
         if (link.writes.empty() && link.controls.empty() && link.credits.empty())
         {
-            co_await link.writable.async_receive(asio::use_awaitable);
+            co_await link.writable.async_receive(asio::deferred);
             continue;
         }
         LnkFrame queued;
@@ -622,7 +622,7 @@ asio::awaitable<void> LnkChannel::tcp_write(NodeLink &link)
         const auto header = queued.header.encode();
         const std::array<asio::const_buffer, 2> buffers{asio::buffer(header),
                                                         asio::buffer(queued.payload.data(), queued.payload.size())};
-        co_await asio::async_write(*link.socket, buffers, asio::use_awaitable);
+        co_await asio::async_write(*link.socket, buffers, asio::deferred);
         protocol_.written(std::move(queued));
     }
 }
@@ -634,7 +634,7 @@ asio::awaitable<void> LnkChannel::udp_read()
     {
         udp::endpoint source;
         auto [error, size] = co_await udp_socket_.async_receive_from(asio::buffer(buffer.data(), buffer.size()), source,
-                                                                     use_nothrow_awaitable);
+                                                                     use_nothrow_deferred);
         if (error)
         {
             if (error == asio::error::operation_aborted || error == asio::error::bad_descriptor)
@@ -734,7 +734,7 @@ asio::awaitable<void> LnkChannel::udp_write()
 {
     for (;;)
     {
-        auto datagram = co_await udp_writes_.async_receive(asio::use_awaitable);
+        auto datagram = co_await udp_writes_.async_receive(asio::deferred);
         // close_all() resets the pending count; late deliveries must not decrement it.
         if (protocol_.stopping_)
         {
@@ -760,7 +760,7 @@ asio::awaitable<void> LnkChannel::udp_write()
             asio::buffer(link_header), asio::buffer(frame_header),
             asio::buffer(datagram.frame.payload.data(), datagram.frame.payload.size())};
         // Copy the destination; the Link may be removed during the send.
-        auto [error, size] = co_await udp_socket_.async_send_to(buffers, endpoint, use_nothrow_awaitable);
+        auto [error, size] = co_await udp_socket_.async_send_to(buffers, endpoint, use_nothrow_deferred);
         if (error == asio::error::message_size && datagram.frame.header.kind == LnkFrType::Data)
         {
             continue;

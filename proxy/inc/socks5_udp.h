@@ -61,7 +61,8 @@ class Socks5UdpAssociation
     };
     asio::awaitable<void> receive_target(Outbound &outbound);
 
-    asio::awaitable<void> send_target(asio::ip::udp::endpoint destination, std::span<const std::uint8_t> payload);
+    /** @brief Send to a canonical address. The optional deferred retry borrows the payload until completion. */
+    auto send_target(const asio::ip::address &address, std::uint16_t port, std::span<const std::uint8_t> payload);
     /** @brief Copy cache misses within both packet and byte limits. */
     void queue_lookup(const ProxyTarget &target, std::span<const std::uint8_t> payload);
     /**

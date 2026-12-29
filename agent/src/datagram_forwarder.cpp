@@ -65,8 +65,8 @@ asio::awaitable<void> DatagramForwarder::receive_local_datagrams(DatagramForward
     for (;;)
     {
         udp::endpoint source;
-        const auto [error, size] =
-            co_await forward.listener_socket.async_receive_from(asio::buffer(payload), source, use_nothrow_awaitable);
+        const auto [error, size] = co_await forward.listener_socket.async_receive_from(
+            asio::buffer(payload), source, use_nothrow_deferred);
         if (!running_)
         {
             co_return;
@@ -118,8 +118,22 @@ asio::awaitable<void> DatagramForwarder::receive_local_datagrams(DatagramForward
         }
 
         auto *relay = client->second;
+        if (!relay->active_datagram())
+        {
+            continue;
+        }
         const auto keep_alive = relay->shared_from_this();
-        co_await relay->send_local_datagram(std::span(payload.data(), size));
+        try
+        {
+            if (co_await relay->sockets.send(std::span(payload).first(size)))
+            {
+                relay->sockets.last_activity = Clock::now();
+            }
+        }
+        catch (const std::exception &failure)
+        {
+            relay->fail("send relay datagram: " + std::string(failure.what()));
+        }
     }
 }
 
@@ -147,10 +161,4 @@ asio::awaitable<void> DatagramForwarder::expire_datagrams()
             }
         }
     }
-}
-
-asio::awaitable<std::size_t> DatagramForwarder::send_local_reply(std::size_t forward, asio::const_buffer payload,
-                                                                const udp::endpoint &peer)
-{
-    return datagram_forwards_[forward].listener_socket.async_send_to(payload, peer, asio::use_awaitable);
 }

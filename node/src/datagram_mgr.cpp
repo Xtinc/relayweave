@@ -211,7 +211,7 @@ asio::awaitable<void> DatagramMgr::run_pair(std::uint64_t uuid)
             continue;
         }
         const std::array<asio::const_buffer, 2> buffers{asio::buffer(header), asio::buffer(data.data(), data.size())};
-        auto [error, sent] = co_await socket_.async_send_to(buffers, *endpoint->source, use_nothrow_awaitable);
+        auto [error, sent] = co_await socket_.async_send_to(buffers, *endpoint->source, use_nothrow_deferred);
         if (error == asio::error::message_size)
         {
             continue;
@@ -271,7 +271,7 @@ asio::awaitable<void> DatagramMgr::receive_datagram()
     for (;;)
     {
         udp::endpoint source;
-        auto [error, size] = co_await socket_.async_receive_from(asio::buffer(buffer), source, use_nothrow_awaitable);
+        auto [error, size] = co_await socket_.async_receive_from(asio::buffer(buffer), source, use_nothrow_deferred);
         if (stopped_ || error == asio::error::operation_aborted)
         {
             co_return;
@@ -330,7 +330,7 @@ asio::awaitable<void> DatagramMgr::receive_datagram()
         const auto traffic = relay->traffic;
 
         const auto [send_error, sent] =
-            co_await socket_.async_send_to(asio::buffer(buffer.data(), size), destination, use_nothrow_awaitable);
+            co_await socket_.async_send_to(asio::buffer(buffer.data(), size), destination, use_nothrow_deferred);
         if (!send_error && sent == size)
         {
             auto &counter = side == Side::Producer ? traffic->rx : traffic->tx;

@@ -407,7 +407,7 @@ struct EarlyResponse {};
 asio::awaitable<void> flush_body(tcp::socket &upstream, asio::streambuf &input, std::size_t count)
 {
     const auto [error, sent] = co_await asio::async_write(upstream, asio::buffer(input.data(), count),
-                                                        use_nothrow_awaitable);
+                                                        use_nothrow_deferred);
     if (error == asio::error::broken_pipe || error == asio::error::connection_reset)
     {
         throw UploadClosed{error};
@@ -428,7 +428,7 @@ asio::awaitable<void> copy_bytes(tcp::socket &client, tcp::socket &upstream, asi
         if (!input.size())
         {
             const auto size = std::min<std::uint64_t>(remaining, std::min<std::size_t>(input.max_size(), 32768));
-            input.commit(co_await client.async_read_some(input.prepare(size), asio::use_awaitable));
+            input.commit(co_await client.async_read_some(input.prepare(size), asio::deferred));
         }
         const auto count = std::min<std::uint64_t>(input.size(), remaining);
         co_await flush_body(upstream, input, count);
@@ -448,7 +448,8 @@ asio::awaitable<std::string_view> read_line(tcp::socket &client, tcp::socket &up
         {
             co_await flush_body(upstream, input, std::exchange(pending, 0));
         }
-        const auto [error, size] = co_await asio::async_read_until(client, input, "\r\n", use_nothrow_awaitable);
+        const auto [error, size] =
+            co_await asio::async_read_until(client, input, "\r\n", use_nothrow_deferred);
         if (error == asio::error::not_found)
         {
             throw BadRequest("HTTP chunk line too long");
@@ -527,7 +528,7 @@ asio::awaitable<void> drain_upload(tcp::socket &client)
     for (std::size_t total = 0; total < 1024 * 1024 && std::chrono::steady_clock::now() < until;)
     {
         const auto [error, received] = co_await client.async_read_some(
-            asio::buffer(discard), asio::cancel_at(until, use_nothrow_awaitable));
+            asio::buffer(discard), asio::cancel_at(until, use_nothrow_deferred));
         if (error)
         {
             break;
@@ -619,14 +620,14 @@ asio::awaitable<void> forward(tcp::socket &client, tcp::socket &upstream, std::u
     if (!request->chunked && !request->content_length)
     {
         finish_upload();
-        co_await download(asio::cancel_after(StreamActivity::idle_timeout, use_nothrow_awaitable));
+        co_await download(asio::cancel_after(StreamActivity::idle_timeout, use_nothrow_deferred));
     }
     else
     {
         bool rejected = false;
         try
         {
-            co_await await_transfers(upload(), download(use_nothrow_awaitable), &activity);
+            co_await await_transfers(upload(), download(use_nothrow_deferred), &activity);
         }
         catch (const EarlyResponse &)
         {

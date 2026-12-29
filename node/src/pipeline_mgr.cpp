@@ -287,7 +287,7 @@ asio::awaitable<void> StreamPipeline::read_remote_pair(RemotePair &endpoint, Str
     for (;;)
     {
         const auto [error, received] =
-            co_await endpoint.stream->async_read_some(asio::buffer(read_buffer), use_nothrow_awaitable);
+            co_await endpoint.stream->async_read_some(asio::buffer(read_buffer), use_nothrow_deferred);
         if (error && error != asio::error::eof)
         {
             throw asio::system_error(error);
@@ -324,7 +324,7 @@ asio::awaitable<void> StreamPipeline::write_remote_pair(RemotePair &endpoint, St
             co_await limiter.wait_until(*deadline);
         }
         co_await asio::async_write(*endpoint.stream, asio::buffer(data->data(), data->size()),
-                                   activity.write_completion(), asio::use_awaitable);
+                                   activity.write_completion(), asio::deferred);
         activity.record_progress();
         endpoint.count(false, data->size());
         data.reset();

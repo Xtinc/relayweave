@@ -42,6 +42,8 @@ class FlowStream : public std::enable_shared_from_this<FlowStream>
     using Queue = asio::experimental::concurrent_channel<void(asio::error_code, std::optional<PooledBuffer>)>;
     FlowStream(asio::any_io_executor transfer, FlowProtocol &protocol,
                std::uint64_t id, bool reverse, std::shared_ptr<std::pmr::synchronized_pool_resource> payload_pool);
+    /** @brief Queue DATA or an ordered FIN on the transfer executor. Only an accepted FIN finishes sending. */
+    asio::awaitable<void> send_chunk(std::optional<PooledBuffer> data);
     const std::uint64_t id_;
     const bool reverse_;
     Queue send_queue_;

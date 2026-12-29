@@ -1,11 +1,12 @@
 #include "udp_fixture.h"
 #include <iostream>
 
-#ifdef SIMULATE_IPV6_ONLY
+#ifdef SIMULATE_UDP_ERRORS
 #include <atomic>
 #include <cerrno>
 static std::atomic<bool> reject_ipv4_udp{};
 static std::atomic<bool> ipv4_rejected{};
+static std::atomic<std::uint16_t> blocked_port{};
 extern "C" int __real_socket(int, int, int);
 extern "C" int __wrap_socket(int family, int type, int protocol)
 {
@@ -16,6 +17,33 @@ extern "C" int __wrap_socket(int family, int type, int protocol)
         return -1;
     }
     return __real_socket(family, type, protocol);
+}
+
+/** @brief Block only the first send to the chosen IPv4 destination, allowing its asynchronous retry. */
+static bool block_once(const sockaddr *destination)
+{
+    if (destination && destination->sa_family == AF_INET)
+    {
+        auto port = ntohs(reinterpret_cast<const sockaddr_in *>(destination)->sin_port);
+        if (port && blocked_port.compare_exchange_strong(port, 0))
+        {
+            errno = EAGAIN;
+            return true;
+        }
+    }
+    return false;
+}
+
+extern "C" ssize_t __real_sendto(int, const void *, size_t, int, const sockaddr *, socklen_t);
+extern "C" ssize_t __wrap_sendto(int fd, const void *data, size_t size, int flags, const sockaddr *peer, socklen_t len)
+{
+    return block_once(peer) ? -1 : __real_sendto(fd, data, size, flags, peer, len);
+}
+
+extern "C" ssize_t __real_sendmsg(int, const msghdr *, int);
+extern "C" ssize_t __wrap_sendmsg(int fd, const msghdr *message, int flags)
+{
+    return block_once(static_cast<const sockaddr *>(message->msg_name)) ? -1 : __real_sendmsg(fd, message, flags);
 }
 #endif
 
@@ -45,8 +73,19 @@ void verify_datagrams()
     udp::socket client(io, {asio::ip::address_v4::loopback(), 0});
     udp::socket origin(io, {asio::ip::address_v4::loopback(), 0});
     const std::array<std::uint8_t, 4> small{'P', 'I', 'N', 'G'};
+#ifdef SIMULATE_UDP_ERRORS
+    const auto blocked_exchange = [&](const udp::socket &destination, std::string_view domain = {}) {
+        blocked_port = destination.local_endpoint().port();
+        exchange(io, client, relay, origin, small, domain);
+        require(!blocked_port, "UDP exchange did not exercise the selected blocked send");
+    };
+    blocked_exchange(origin);
+    blocked_exchange(origin, "localhost");
+    blocked_exchange(client);
+#endif
     exchange(io, client, relay, origin, small);
     exchange(io, client, relay, origin, small, "localhost");
+    exchange(io, client, relay, origin, small, "::ffff:127.0.0.1");
     exchange(io, client, relay, origin, {});
     std::vector<std::uint8_t> largest(65507 - 10, 0xa5);
     exchange(io, client, relay, origin, largest);
@@ -97,7 +136,7 @@ void verify_ipv6_relay()
     exchange(io, client, relay, ipv6_origin, {});
     std::vector<std::uint8_t> largest(65507 - 22, 0x5a);
     exchange(io, client, relay, ipv6_origin, largest);
-#ifdef SIMULATE_IPV6_ONLY
+#ifdef SIMULATE_UDP_ERRORS
     tcp::socket single_stack(io);
     reject_ipv4_udp = true;
     const auto ipv6_relay = associate(io, single_stack, proxy.config.socks5.port,

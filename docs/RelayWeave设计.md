@@ -364,7 +364,7 @@ AgentSession 用 `optional<RelayEndpoint>` 表示尚未获得或已获得的接�
 
 TLS 复制结束后，`finish_tls()` 用一个 `channel.disconnect_timeout_ms` 截止时间完成 close_notify、载体写半关闭和 EOF 校验，各步不续期。传输阶段不套用建立期限；Consumer UDP 的双向空闲回收、控制通道的心跳失联判定、Node 未绑定 socket 的准入期限和多跳 Finished 收尾分别保护不同资源，独立保留。
 
-UDP 本地 forward 按 `(forward_id, 客户端 IP, 客户端端口)` 查找独立关联。每个监听器的 `clients` 把客户端 endpoint 映射到 `relays_` 持有的 `DatagramSession` 借用指针。注销时先删除客户端索引，再删除会话条目。监听器在调用 `DatagramSession::send_local_datagram()` 前复制会话的 `shared_ptr`，使挂起的发送可以安全完成。会话负责维护首包和活动时间，回包通过 `DatagramForwarder::send_local_reply()` 使用原监听器和会话固定的客户端地址。不同客户端复用现有协议分别建立 Node session / Flow，Producer 为每个会话创建独立目标 socket；回包不会再根据最后一次本地发送者选择地址。
+UDP 本地 forward 按 `(forward_id, 客户端 IP, 客户端端口)` 查找独立关联。每个监听器的 `clients` 把客户端 endpoint 映射到 `relays_` 持有的 `DatagramSession` 借用指针。注销时先删除客户端索引，再删除会话条目。监听循环确认关联可用后持有会话的 `shared_ptr`，直接等待 UDP 或 DTLS 通道发送，成功后更新活动时间。发送期间监听器保留当前报文，发送完成后再收下一包。会话的回包循环直接通过原监听器发往该会话固定的客户端地址。不同客户端分别建立 Node session / Flow，Producer 为每个会话创建独立目标 socket。
 
 Node 的 `DatagramMgr` 和 `LnkChannel` 分别向内核申请 2 MiB 的 UDP 接收缓冲，Agent 的本地监听、传输和目标 socket 分别申请 512 KiB。每次打开后设置并回读 `SO_RCVBUF`，每类 socket 首次生效或受限分别记录 INFO，受限时标记 `limited`。设置失败、回读失败分别限频记录 ERR 和错误码。Linux 正常回读 4 MiB 和 1 MiB，受 `net.core.rmem_max` 限制。该值是接收队列上限，实际内存随积压而变，需在进程 RSS 以外核算。详见[512 MiB 内存预算](Agent传输线程拆分设计与实施计划.md#231-适用的-socket)。
 
@@ -1647,6 +1647,8 @@ flowchart TD
 #### 8.2.1 协程数量模型 (Coroutine Budget)
 
 容量估算按任务职责分组。表中统计的是并行工作的循环，外层会话、跨域调用、组合操作及挂起的子协程还会占用额外协程帧。
+
+转发循环在当前协程中直接等待 `asio::deferred` 操作。需要检查错误码时使用 `use_nothrow_deferred`（即 `asio::as_tuple(asio::deferred)`）。在 Asio 1.38.2 中，这样可以省去 `use_awaitable` 为每次 socket 或队列操作创建的适配协程帧。UDP 在同一发送协程内处理全部分片。DTLS 握手、服务确认和业务收包共用一个读取循环，只有业务数据需要重组。发送时若 BIO 仅输出一包，直接返回 UDP 发送操作，只有多包输出才需要额外的顺序发送协程。Flow 端口在挂起前检查能否提交操作，恢复后优先报告等待期间发生的关闭，再处理队列错误。
 
 | 对象 | 执行域 | 主要并行任务 |
 |---|---|---|

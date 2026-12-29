@@ -16,24 +16,31 @@ constexpr std::array<std::uint8_t, 4> confirmation{};
     throw std::runtime_error(std::string(operation) + ": " + (code ? detail.data() : "DTLS peer closed or I/O failed"));
 }
 
-// Cancel and drain the whole stage, including any blocked fragment, before reusing the socket.
-asio::awaitable<void> run_setup(asio::steady_timer &timer, asio::awaitable<void> operation, const char *stage)
+/** @brief Run a setup stage on transfer_io and drain all its I/O before reusing the socket. */
+asio::awaitable<void> run_setup(asio::steady_timer &timer, auto operation, const char *stage)
 {
     using Clock = std::chrono::steady_clock;
-    if (Clock::now() >= timer.expiry())
-        throw asio::system_error(asio::error::timed_out, stage);
-
-    const auto [order, error, timer_error] = co_await asio::experimental::make_parallel_group(
+    const auto check_deadline = [&] {
+        if (Clock::now() >= timer.expiry())
+        {
+            throw asio::system_error(asio::error::timed_out, stage);
+        }
+    };
+    check_deadline();
+    const auto result = co_await asio::experimental::make_parallel_group(
         asio::co_spawn(timer.get_executor(), std::move(operation), asio::deferred),
         timer.async_wait(asio::deferred))
         .async_wait(asio::experimental::wait_for_one(), asio::use_awaitable);
-    if (order[0] == 1)
+    if (std::get<0>(result).front() == 1)
+    {
+        const auto timer_error = std::get<asio::error_code>(result);
         throw asio::system_error(timer_error ? timer_error : asio::error::timed_out, stage);
-    if (error)
+    }
+    if (const auto error = std::get<std::exception_ptr>(result))
+    {
         std::rethrow_exception(error);
-    // The executor may have resumed a ready operation after the deadline.
-    if (Clock::now() >= timer.expiry())
-        throw asio::system_error(asio::error::timed_out, stage);
+    }
+    check_deadline();
 }
 }
 
@@ -70,8 +77,7 @@ DtlsChannel::DtlsChannel(asio::ssl::context &context, UdpChannel &channel, bool 
 
 asio::awaitable<bool> DtlsChannel::flush(Socket &socket, Packet &packet)
 {
-    // A successful record write produces output. Control operations check before calling.
-    auto read = [&](std::span<std::uint8_t> buffer) {
+    auto read_output = [this](std::span<std::uint8_t> buffer) {
         const int size = BIO_read(network_.get(), buffer.data(), static_cast<int>(buffer.size()));
         if (size <= 0)
         {
@@ -79,14 +85,23 @@ asio::awaitable<bool> DtlsChannel::flush(Socket &socket, Packet &packet)
         }
         return size;
     };
-    const auto size = read(packet);
+    const auto size = read_output(packet);
+    const auto first = Bytes(packet).first(size);
     std::vector<BytesBuf> extra;
     while (const auto pending = BIO_ctrl_pending(network_.get()))
     {
-        read(extra.emplace_back(pending));
+        read_output(extra.emplace_back(pending));
     }
+    if (extra.empty())
+    {
+        return channel_.send(socket, first);
+    }
+    return send_flight(socket, first, std::move(extra));
+}
 
-    bool sent = co_await channel_.send(socket, Bytes(packet).first(size));
+asio::awaitable<bool> DtlsChannel::send_flight(Socket &socket, Bytes first, std::vector<BytesBuf> extra)
+{
+    bool sent = co_await channel_.send(socket, first);
     for (const auto &datagram : extra)
     {
         sent &= co_await channel_.send(socket, datagram);
@@ -94,7 +109,7 @@ asio::awaitable<bool> DtlsChannel::flush(Socket &socket, Packet &packet)
     co_return sent;
 }
 
-asio::awaitable<void> DtlsChannel::input(Socket &socket, Clock::time_point until)
+DtlsChannel::Clock::time_point DtlsChannel::input_deadline(Clock::time_point until) const
 {
     timeval timeout{};
     int infinite = 0;
@@ -108,35 +123,35 @@ asio::awaitable<void> DtlsChannel::input(Socket &socket, Clock::time_point until
         const auto delay = std::chrono::seconds(timeout.tv_sec) + std::chrono::microseconds(timeout.tv_usec);
         wake = std::min(until, Clock::now() + delay);
     }
-    const auto packet = co_await channel_.receive(socket, wake);
+    return wake;
+}
+
+bool DtlsChannel::process_input(asio::const_buffer packet, Clock::time_point until)
+{
     if (packet.data())
     {
         if (packet.size() == 0 || packet.size() > wire_size)
         {
-            co_return;
+            return false;
         }
         const auto size = static_cast<int>(packet.size());
         if (BIO_write(network_.get(), packet.data(), size) != size)
         {
             dtls_error("Write DTLS input");
         }
-        co_return;
+        return false;
     }
 
-    // Only the OpenSSL timer can wake us before the caller's deadline.
     if (Clock::now() >= until)
     {
-        co_return;
+        return false;
     }
     ERR_clear_error();
     if (!SSL_handle_events(ssl_.get()))
     {
         dtls_error("Handle DTLS timeout");
     }
-    if (BIO_ctrl_pending(network_.get()))
-    {
-        co_await flush(socket, control_);
-    }
+    return BIO_ctrl_pending(network_.get()) != 0;
 }
 
 asio::awaitable<bool> DtlsChannel::write_record(Socket &socket, Bytes record, Packet &packet)
@@ -150,65 +165,66 @@ asio::awaitable<bool> DtlsChannel::write_record(Socket &socket, Bytes record, Pa
     return flush(socket, packet);
 }
 
-asio::awaitable<DtlsChannel::Bytes> DtlsChannel::read_record(Socket &socket, Clock::time_point until)
+asio::awaitable<asio::const_buffer> DtlsChannel::read(Socket &socket, ReadMode mode, Clock::time_point until)
 {
+    const bool handshaking = mode == ReadMode::Handshake;
     while (until == Clock::time_point::max() || Clock::now() < until)
     {
         ERR_clear_error();
         std::size_t size = 0;
-        const int result = SSL_read_ex(ssl_.get(), plaintext_.data(), plaintext_.size(), &size);
-        if (result != 1 && SSL_get_error(ssl_.get(), result) != SSL_ERROR_WANT_READ)
+        const auto result = handshaking ? SSL_do_handshake(ssl_.get())
+                                        : SSL_read_ex(ssl_.get(), plaintext_.data(), plaintext_.size(), &size);
+        const bool ready = result == 1;
+        if (!ready && SSL_get_error(ssl_.get(), result) != SSL_ERROR_WANT_READ)
         {
-            dtls_error("Decrypt DTLS record");
+            dtls_error(handshaking ? "DTLS handshake" : "Decrypt DTLS record");
         }
         if (BIO_ctrl_pending(network_.get()))
         {
             co_await flush(socket, control_);
         }
-        if (result == 1)
+        if (!ready)
         {
-            co_return Bytes(plaintext_).first(size);
+            const auto packet = co_await channel_.receive(socket, input_deadline(until));
+            if (process_input(packet, until))
+            {
+                co_await flush(socket, control_);
+            }
+            continue;
         }
-        co_await input(socket, until);
+        if (mode != ReadMode::Datagram)
+        {
+            co_return asio::buffer(plaintext_.data(), size);
+        }
+        const auto record = Bytes(plaintext_).first(size);
+        if (producer_ && std::ranges::equal(record, request_))
+        {
+            co_await write_record(socket, confirmation, control_);
+            continue;
+        }
+        if (const auto datagram = assembly_.accept(record, UdpLimits::dtls_segment, channel_.limit()))
+        {
+            co_return *datagram;
+        }
     }
-    co_return Bytes{};
+    co_return asio::const_buffer{};
 }
 
 asio::awaitable<void> DtlsChannel::handshake(Socket &socket, Clock::time_point deadline, Clock::time_point handshake_until,
                                             std::function<void(PeerIdentity)> authorize)
 {
     asio::steady_timer timer(socket.get_executor(), std::min(handshake_until, deadline));
-    co_await run_setup(timer, perform_handshake(socket), "DTLS handshake");
+    co_await run_setup(timer, read(socket, ReadMode::Handshake), "DTLS handshake");
     auto peer = peer_identity(ssl_.get());
     if (authorize)
+    {
         authorize(std::move(peer));
+    }
     PROXY_DEBUG_PRINT("DTLS handshake complete role=%s version=%s cipher=%s", producer_ ? "server" : "client",
                       SSL_get_version(ssl_.get()), SSL_get_cipher(ssl_.get()));
 
     timer.expires_at(deadline);
     co_await run_setup(timer, exchange_service(socket), "DTLS service confirmation");
-}
-
-asio::awaitable<void> DtlsChannel::perform_handshake(Socket &socket)
-{
-    for (;;)
-    {
-        ERR_clear_error();
-        const auto result = SSL_do_handshake(ssl_.get());
-        if (result != 1 && SSL_get_error(ssl_.get(), result) != SSL_ERROR_WANT_READ)
-        {
-            dtls_error("DTLS handshake");
-        }
-        if (BIO_ctrl_pending(network_.get()))
-        {
-            co_await flush(socket, control_);
-        }
-        if (result == 1)
-        {
-            co_return;
-        }
-        co_await input(socket, Clock::time_point::max());
-    }
 }
 
 asio::awaitable<void> DtlsChannel::exchange_service(Socket &socket)
@@ -225,7 +241,8 @@ asio::awaitable<void> DtlsChannel::exchange_service(Socket &socket)
         Bytes record;
         do
         {
-            record = co_await read_record(socket, until);
+            const auto buffer = co_await read(socket, ReadMode::Service, until);
+            record = Bytes(static_cast<const std::uint8_t *>(buffer.data()), buffer.size());
         } while (!producer_ && record.size() >= UdpLimits::header &&
                  !std::ranges::equal(record.first(confirmation.size()), confirmation));
 
@@ -244,10 +261,8 @@ asio::awaitable<void> DtlsChannel::exchange_service(Socket &socket)
 asio::awaitable<void> DtlsChannel::confirm(Socket &socket, Clock::time_point deadline)
 {
     asio::steady_timer timer(socket.get_executor(), deadline);
-    auto reply = [&]() -> asio::awaitable<void> {
-        co_await write_record(socket, confirmation, control_);
-    };
-    co_await run_setup(timer, reply(), "DTLS service confirmation");
+    auto reply = [this, &socket] { return write_record(socket, confirmation, control_); };
+    co_await run_setup(timer, reply, "DTLS service confirmation");
 }
 
 asio::awaitable<bool> DtlsChannel::send(Socket &socket, Bytes payload)
@@ -278,17 +293,5 @@ asio::awaitable<bool> DtlsChannel::send(Socket &socket, Bytes payload)
 
 asio::awaitable<asio::const_buffer> DtlsChannel::receive(Socket &socket)
 {
-    for (;;)
-    {
-        const auto record = co_await read_record(socket);
-        if (producer_ && std::ranges::equal(record, request_))
-        {
-            co_await write_record(socket, confirmation, control_);
-            continue;
-        }
-        if (const auto datagram = assembly_.accept(record, UdpLimits::dtls_segment, channel_.limit()))
-        {
-            co_return *datagram;
-        }
-    }
+    return read(socket, ReadMode::Datagram);
 }

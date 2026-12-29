@@ -166,26 +166,7 @@ asio::awaitable<void> DatagramSession::establish()
 
 bool DatagramSession::active_datagram() const
 {
-    return ready() && reason.empty() && !sockets.first_packet;
-}
-
-asio::awaitable<void> DatagramSession::send_local_datagram(std::span<const std::uint8_t> payload)
-{
-    if (!active_datagram())
-    {
-        co_return;
-    }
-    try
-    {
-        if (co_await sockets.send(payload))
-        {
-            sockets.last_activity = Clock::now();
-        }
-    }
-    catch (const std::exception &error)
-    {
-        fail("send relay datagram: " + std::string(error.what()));
-    }
+    return !sockets.first_packet && reason.empty();
 }
 
 void DatagramSession::expire_datagram(Clock::time_point cutoff)
@@ -198,25 +179,23 @@ void DatagramSession::expire_datagram(Clock::time_point cutoff)
 
 asio::awaitable<void> DatagramSession::transfer_data(std::string &)
 {
-    if (sockets.dtls)
-    {
-        return relay_datagrams(*sockets.dtls);
-    }
-    return relay_datagrams(sockets.channel);
+    const auto relay = [this](auto &channel) {
+        if (producer())
+        {
+            return relay_udp_connected(*sockets.target, sockets.transfer, channel);
+        }
+        return relay_client(channel);
+    };
+    return sockets.dtls ? relay(*sockets.dtls) : relay(sockets.channel);
 }
 
-asio::awaitable<void> DatagramSession::relay_datagrams(auto &channel)
+asio::awaitable<void> DatagramSession::relay_client(auto &channel)
 {
-    if (producer())
-    {
-        co_await relay_udp_connected(*sockets.target, sockets.transfer, channel);
-        co_return;
-    }
-
     co_await channel.send(sockets.transfer, *sockets.first_packet);
     sockets.first_packet.reset();
     sockets.last_activity = Clock::now();
 
+    auto &listener = datagram_.datagram_forwards_[*forward].listener_socket;
     while (reason.empty())
     {
         const auto payload = co_await channel.receive(sockets.transfer);
@@ -225,7 +204,7 @@ asio::awaitable<void> DatagramSession::relay_datagrams(auto &channel)
             co_return;
         }
         sockets.last_activity = Clock::now();
-        const auto sent = co_await datagram_.send_local_reply(*forward, payload, sockets.local_peer);
+        const auto sent = co_await listener.async_send_to(payload, sockets.local_peer, asio::deferred);
         if (sent != payload.size())
         {
             throw std::runtime_error("truncated local datagram");

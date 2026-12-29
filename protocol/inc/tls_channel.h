@@ -8,6 +8,7 @@
 #include <map>
 
 inline constexpr auto use_nothrow_awaitable = asio::as_tuple(asio::use_awaitable);
+inline constexpr auto use_nothrow_deferred = asio::as_tuple(asio::deferred);
 
 template <typename F> class ScopeGuard
 {

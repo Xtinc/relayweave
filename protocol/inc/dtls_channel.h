@@ -4,6 +4,7 @@
 #include "udp_channel.h"
 #include "peer_identity.h"
 #include <functional>
+#include <vector>
 #include <asio/ssl/context.hpp>
 
 /**
@@ -68,15 +69,19 @@ class DtlsChannel
     asio::awaitable<asio::const_buffer> receive(Socket &socket);
 
   private:
-    asio::awaitable<void> perform_handshake(Socket &socket);
     asio::awaitable<void> exchange_service(Socket &socket);
 
-    /** @brief Drain each generated BIO datagram before suspending on its carrier send. */
+    /** @brief Drain BIO output synchronously and return the carrier send directly for a single packet. */
     asio::awaitable<bool> flush(Socket &socket, Packet &packet);
-    /** @brief Feed one reassembled record or handle an OpenSSL retransmission timer. */
-    asio::awaitable<void> input(Socket &socket, Clock::time_point until);
-    /** @brief Read through control traffic until an application record or timer expiry. */
-    asio::awaitable<Bytes> read_record(Socket &socket, Clock::time_point until = Clock::time_point::max());
+    /** @brief Retain additional BIO packets until the full flight has been sent in order. */
+    asio::awaitable<bool> send_flight(Socket &socket, Bytes first, std::vector<BytesBuf> extra);
+    /** @brief Bound the next carrier read by the caller's deadline and OpenSSL's event timer. */
+    Clock::time_point input_deadline(Clock::time_point until) const;
+    /** @brief Feed a carrier packet or handle a timer expiry. Return true for pending retransmissions. */
+    bool process_input(asio::const_buffer packet, Clock::time_point until);
+    enum class ReadMode { Handshake, Service, Datagram };
+    /** @brief Drive DTLS on transfer_io until handshake completion, a service record or a complete datagram. */
+    asio::awaitable<asio::const_buffer> read(Socket &socket, ReadMode mode, Clock::time_point until = Clock::time_point::max());
     /** @brief Encrypt and submit one bounded record before processing another. */
     asio::awaitable<bool> write_record(Socket &socket, Bytes record, Packet &packet);
 
