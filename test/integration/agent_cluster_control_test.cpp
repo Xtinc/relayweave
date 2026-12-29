@@ -300,7 +300,7 @@ asio::awaitable<void> verify_late_udp(RelayAgent &agent, std::uint16_t forward_p
         const auto location = locations.find({"late-udp", RelayProtocol::Udp});
         if (location != locations.end() && !location->second.node.empty())
         {
-            co_await asio::co_spawn(test_access::RelayAgent_forwarder_(agent).executor(),
+            co_await asio::co_spawn(test_access::RelayAgent_datagrams_(agent).executor(),
                 []() -> asio::awaitable<void> { co_return; }, asio::use_awaitable);
             break;
         }
@@ -442,12 +442,12 @@ int main()
             {
                 producer_config.services.push_back({"late-udp", "127.0.0.1", udp_echo.local_endpoint().port(), RelayProtocol::Udp});
             }
-            agents.emplace_back(control_io, transfer_io, client_context, std::move(producer_config));
+            agents.emplace_back(control_io, transfer_io, udp_io, client_context, std::move(producer_config));
             forwards.push_back(unused_port(transfer_io, used));
             consumer_config.forwards.push_back({service, "127.0.0.1", forwards.back(), RelayProtocol::Tcp});
         }
         consumer_config.forwards.push_back({"late-udp", "127.0.0.1", udp_forward, RelayProtocol::Udp});
-        agents.emplace_back(control_io, transfer_io, client_context, std::move(consumer_config));
+        agents.emplace_back(control_io, transfer_io, udp_io, client_context, std::move(consumer_config));
         for (std::size_t i = 0; i + 1 < nodes.size(); ++i)
         {
             nodes[i].start();

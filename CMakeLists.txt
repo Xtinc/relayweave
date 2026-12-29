@@ -1,11 +1,12 @@
 cmake_minimum_required(VERSION 3.22)
-project(relayweave VERSION 1.1.0 LANGUAGES CXX)
+project(relayweave VERSION 1.1.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(GCC_LOW_MEMORY "Trade GCC compile time for lower memory usage" ON)
+option(BUILD_BENCHMARKS "Build manual performance benchmarks" OFF)
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND GCC_LOW_MEMORY)
     add_compile_options(--param=ggc-min-expand=20 --param=ggc-min-heapsize=65535)
 endif()
@@ -114,7 +115,6 @@ if(BUILD_TESTING)
     add_subdirectory(test)
 endif()
 
-option(BUILD_BENCHMARKS "Build manual performance benchmarks" OFF)
 if(BUILD_BENCHMARKS)
     add_subdirectory(benchmark)
 endif()

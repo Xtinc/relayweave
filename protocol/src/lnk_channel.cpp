@@ -1,4 +1,5 @@
 #include "icmp.h"
+#include "udp_receive_buffer.h"
 #include "xfr_channel.h"
 #include "flow_protocol.h"
 #include "tls_channel.h"
@@ -87,6 +88,7 @@ void LnkChannel::start()
     acceptor_.bind(tcp_endpoint);
     acceptor_.listen();
     udp_socket_.open(udp_endpoint.protocol());
+    udp_buffer::configure<udp_buffer::Role::NodeLink>(udp_socket_);
     udp_socket_.bind(udp_endpoint);
     PROXY_INFO_PRINT("Node data listening tcp=%s:%u udp=%s:%u", tcp_address_.c_str(),
                      static_cast<unsigned int>(tcp_port_), udp_address_.c_str(), static_cast<unsigned int>(udp_port_));

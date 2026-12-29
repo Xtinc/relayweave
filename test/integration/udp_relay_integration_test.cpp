@@ -168,6 +168,7 @@ int main(int argc, char **argv)
         asio::io_context server_transfer_tcp_io(1);
         asio::io_context server_transfer_udp_io(1);
         TestClusterDataIO cluster_data;
+        TestClusterDataIO agent_tcp;
         asio::io_context consumer_control_io(1);
         asio::io_context consumer_transfer_io(1);
         asio::io_context producer_control_io(1);
@@ -219,7 +220,7 @@ int main(int argc, char **argv)
             {"udp-echo", "127.0.0.1", second_forward_port, protocol, {}, producer_id},
             {"udp-self", "127.0.0.1", self_forward_port, protocol, {}, is_encrypted(protocol) ? "test-agent" : ""},
         };
-        RelayAgent consumer(consumer_control_io, consumer_transfer_io, consumer_context,
+        RelayAgent consumer(consumer_control_io, agent_tcp.io, consumer_transfer_io, consumer_context,
                                                     std::move(consumer_settings));
         auto consumer_control_work = asio::make_work_guard(consumer_control_io);
         auto consumer_transfer_work = asio::make_work_guard(consumer_transfer_io);
@@ -231,7 +232,7 @@ int main(int argc, char **argv)
         producer_settings.network_label = "lo:host-a";
         producer_settings.services.push_back(
             AgentServiceConfig{"udp-echo", "127.0.0.1", target_port, protocol});
-        RelayAgent producer(producer_control_io, producer_transfer_io, producer_context,
+        RelayAgent producer(producer_control_io, agent_tcp.io, producer_transfer_io, producer_context,
                                                     std::move(producer_settings));
         std::this_thread::sleep_for(200ms);
         auto producer_control_work = asio::make_work_guard(producer_control_io);
@@ -269,8 +270,8 @@ int main(int argc, char **argv)
                 expect_round_trip(probe, data);
             }
         }
-        asio::co_spawn(consumer_transfer_io, test_agent::check_network(consumer, relay_address), asio::use_future).get();
-        asio::co_spawn(producer_transfer_io, test_agent::check_network(producer, relay_address), asio::use_future).get();
+        asio::co_spawn(consumer_transfer_io, test_agent::check_udp_network(consumer, relay_address), asio::use_future).get();
+        asio::co_spawn(producer_transfer_io, test_agent::check_udp_network(producer, relay_address), asio::use_future).get();
 
         const BytesBuf oversized_payload(DatagramHeader::maximum_user_payload + 1, 0x6b);
         expect_drop(probe, oversized_payload);
@@ -302,10 +303,10 @@ int main(int argc, char **argv)
                 co_return test_access::RelayNode_relay_sessions_(server).empty();
             }, asio::use_future).get();
             const auto consumer_empty = asio::co_spawn(consumer_transfer_io, [&]() -> asio::awaitable<bool> {
-                co_return test_access::Forwarder_relays_(test_access::RelayAgent_forwarder_(consumer)).empty();
+                co_return test_access::Forwarder_relays_(test_access::RelayAgent_datagrams_(consumer)).empty();
             }, asio::use_future).get();
             const auto producer_empty = asio::co_spawn(producer_transfer_io, [&]() -> asio::awaitable<bool> {
-                co_return test_access::Forwarder_relays_(test_access::RelayAgent_forwarder_(producer)).empty();
+                co_return test_access::Forwarder_relays_(test_access::RelayAgent_datagrams_(producer)).empty();
             }, asio::use_future).get();
             if (node_empty && consumer_empty && producer_empty)
             {
@@ -346,7 +347,7 @@ int main(int argc, char **argv)
         replacement_settings.network_label = "lo:host-a";
         replacement_settings.services.push_back(
             AgentServiceConfig{"udp-echo", "127.0.0.1", target_port, protocol});
-        RelayAgent replacement(replacement_control_io, replacement_transfer_io,
+        RelayAgent replacement(replacement_control_io, agent_tcp.io, replacement_transfer_io,
                                                        producer_context, std::move(replacement_settings));
         auto replacement_control_work = asio::make_work_guard(replacement_control_io);
         auto replacement_transfer_work = asio::make_work_guard(replacement_transfer_io);
@@ -382,6 +383,7 @@ int main(int argc, char **argv)
         replacement_control_thread.join();
         consumer_transfer_work.reset();
         consumer_transfer_thread.join();
+        agent_tcp.join();
         consumer_control_work.reset();
         consumer_control_thread.join();
         server_transfer_tcp_thread.join();

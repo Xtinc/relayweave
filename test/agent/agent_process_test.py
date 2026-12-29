@@ -58,7 +58,7 @@ def run(binary, data, directory, stop_signal=None, producer_only=False):
                                    stderr=subprocess.STDOUT, text=True)
         try:
             if producer_only:
-                # Leave the TLS handshake pending with no local listeners to keep transfer_io alive.
+                # Keep the TLS handshake pending while neither worker has a listener.
                 peer = sockets.enter_context(occupied.accept()[0])
                 peer.settimeout(5)
                 if not peer.recv(1):
@@ -74,6 +74,20 @@ def run(binary, data, directory, stop_signal=None, producer_only=False):
                             raise RuntimeError("Agent did not open its local listener")
                         time.sleep(0.01)
             if stop_signal is not None:
+                tasks = Path("/proc") / str(process.pid) / "task"
+                if sys.platform.startswith("linux") and tasks.is_dir():
+                    deadline = time.monotonic() + 2
+                    while True:
+                        names = []
+                        for comm in tasks.glob("*/comm"):
+                            with contextlib.suppress(FileNotFoundError):
+                                names.append(comm.read_text().strip())
+                        # Asio's resolver can start a helper that inherits its creator's Linux comm.
+                        if {"agent-control", "agent-tcp", "agent-udp"}.issubset(names):
+                            break
+                        if process.poll() is not None or time.monotonic() >= deadline:
+                            raise RuntimeError(f"Missing Agent worker: {names}")
+                        time.sleep(.01)
                 process.send_signal(stop_signal)
             output, _ = process.communicate(timeout=5)
             expected = 0 if stop_signal is not None else 1

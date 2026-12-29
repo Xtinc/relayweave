@@ -1,4 +1,5 @@
 #include "datagram_mgr.h"
+#include "udp_receive_buffer.h"
 #include "flow_protocol.h"
 #include "message.h"
 #include "random_id.h"
@@ -103,6 +104,7 @@ DatagramMgr::DatagramMgr(asio::any_io_executor executor, RelayIdAllocator &id_al
 void DatagramMgr::start()
 {
     socket_.open(listen_endpoint_.protocol());
+    udp_buffer::configure<udp_buffer::Role::NodeData>(socket_);
     ScopeGuard close_socket([this] {
         asio::error_code ignored;
         socket_.close(ignored);

@@ -21,6 +21,9 @@
 #include <string>
 #include <thread>
 
+TEST_MEMBER(RelayNode, cluster_mgr_)
+TEST_MEMBER(ClusterMgr, running_)
+
 namespace
 {
 using namespace std::chrono_literals;
@@ -105,7 +108,7 @@ asio::awaitable<void> require_socket_closed(tcp::socket &socket, std::string mes
     }
 }
 
-asio::awaitable<void> verify_incomplete_relay_lifecycle(asio::ssl::context &producer_context,
+asio::awaitable<void> verify_incomplete_relay_lifecycle(RelayNode &server, asio::ssl::context &producer_context,
                                                         asio::ssl::context &consumer_context,
                                                         asio::ssl::context &dashboard,
                                                         std::uint16_t control_port, std::uint16_t transfer_port)
@@ -155,10 +158,27 @@ asio::awaitable<void> verify_incomplete_relay_lifecycle(asio::ssl::context &prod
     }
     require(initial_stats.at("accessors").empty(), "New service reported an active accessor");
 
+    {
+        // A running master accepts unknown destinations into its outbound queue.
+        // Simulate the local submission failure on its owning control executor.
+        auto &running = test_access::ClusterMgr_running_(test_access::RelayNode_cluster_mgr_(server));
+        running = false;
+        ScopeGuard restore([&running] { running = true; });
+        consumer->send(CtrlMessage{"relay.open", njson{{"request_id", 7U}, {"node_id", "absent-entry"},
+                                                      {"service", "lifecycle"}, {"protocol", "dtls"}}});
+        const auto unavailable = co_await receive_command(consumer, "relay.error", 1s);
+        require(params_of(unavailable).at("protocol") == "dtls" &&
+                    params_of(unavailable).at("node_id") == "absent-entry" &&
+                    params_of(unavailable).at("request_id") == 7U &&
+                    params_of(unavailable).at("reason") == "entry unavailable",
+                "Direct entry failure lost the original protocol or identity");
+    }
+
     consumer->send(CtrlMessage{
         "relay.open", njson{{"request_id", 8U}, {"service", "lifecycle"}, {"protocol", "udp"}}});
     const auto protocol_mismatch = co_await receive_command(consumer, "relay.error");
-    require(params_of(protocol_mismatch).at("reason") == "service protocol mismatch",
+    require(params_of(protocol_mismatch).at("protocol") == "udp" &&
+                params_of(protocol_mismatch).at("reason") == "service protocol mismatch",
             "Service protocol mismatch was not rejected");
 
     const auto full = njson::array({test_service::item("extra", "tcp"), test_service::item("lifecycle", "tcp"),
@@ -177,11 +197,13 @@ asio::awaitable<void> verify_incomplete_relay_lifecycle(asio::ssl::context &prod
     const auto self_opened = co_await receive_command(producer, "relay.opened", 1s);
     const auto self_offer = co_await receive_command(producer, "relay.offer", 1s);
     const auto self_uuid = params_of(self_offer).at("uuid").get<std::uint64_t>();
-    require(params_of(self_opened).at("uuid") == self_uuid, "Self-relay assigned different endpoint IDs");
+    require(params_of(self_opened).at("protocol") == "tcp" && params_of(self_offer).at("protocol") == "tcp" &&
+                params_of(self_opened).at("uuid") == self_uuid, "Self-relay assigned different endpoint IDs");
     producer->send(CtrlMessage{"relay.reject", njson{{"uuid", self_uuid}}});
     const auto self_error = co_await receive_command(producer, "relay.error", 1s);
     const auto self_closed = co_await receive_command(producer, "relay.closed", 1s);
-    require(params_of(self_error).at("request_id") == 9U && !params_of(self_error).contains("uuid") &&
+    require(params_of(self_error).at("protocol") == "tcp" && params_of(self_closed).at("protocol") == "tcp" &&
+                params_of(self_error).at("request_id") == 9U && !params_of(self_error).contains("uuid") &&
                 params_of(self_closed).at("uuid") == self_uuid && !params_of(self_closed).contains("request_id"),
             "Self-relay failed to notify both roles independently");
 
@@ -200,7 +222,7 @@ asio::awaitable<void> verify_incomplete_relay_lifecycle(asio::ssl::context &prod
     const auto first_opened = co_await receive_command(consumer, "relay.opened");
     const auto first_offer = co_await receive_command(producer, "relay.offer");
     const auto first_uuid = params_of(first_opened).at("uuid").get<uint64_t>();
-    require(!params_of(first_opened).contains("service") && !params_of(first_opened).contains("protocol"),
+    require(!params_of(first_opened).contains("service") && params_of(first_opened).at("protocol") == "tcp",
             "Consumer response repeated its service descriptor");
     consumer->send(CtrlMessage{
         "relay.open", njson{{"request_id", 10U}, {"service", "lifecycle"}, {"protocol", "tcp"}}});
@@ -554,7 +576,7 @@ int main()
         std::thread transfer_udp_thread([&transfer_udp_io]() { transfer_udp_io.run(); });
         auto lifecycle_result = asio::co_spawn(
             control_io,
-            verify_incomplete_relay_lifecycle(producer_context, consumer_context, dashboard, control_port, transfer_port),
+            verify_incomplete_relay_lifecycle(server, producer_context, consumer_context, dashboard, control_port, transfer_port),
             asio::use_future);
         try
         {
@@ -584,14 +606,14 @@ int main()
         producer_config.network_label = "lo:host-a";
         producer_config.services.push_back(
             AgentServiceConfig{"echo", "127.0.0.1", target_port, RelayProtocol::Tls});
-        RelayAgent producer(control_io, transfer_tcp_io, producer_context, std::move(producer_config));
+        RelayAgent producer(control_io, transfer_tcp_io, transfer_udp_io, producer_context, std::move(producer_config));
 
         auto consumer_config = make_test_agent_config(control_port);
         consumer_config.network_label = "vpc-a";
         consumer_config.relay_open_timeout = 2s;
         consumer_config.forwards.push_back(
             AgentForwardConfig{"echo", "127.0.0.1", forward_port, RelayProtocol::Tls, {}, "test-agent"});
-        RelayAgent consumer(control_io, transfer_tcp_io, consumer_context, std::move(consumer_config));
+        RelayAgent consumer(control_io, transfer_tcp_io, transfer_udp_io, consumer_context, std::move(consumer_config));
 
         producer.start();
         consumer.start();

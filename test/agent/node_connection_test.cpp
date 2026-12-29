@@ -244,7 +244,7 @@ asio::awaitable<void> verify_registration(Peer &peer, AgentControl &control)
 
 // Become a real primary, then trigger a local protocol error and withhold the TLS close reply.
 asio::awaitable<void> retire_primary(Peer &primary, TLSStream &peer, NodeConnection &connection,
-                                     std::weak_ptr<TLSChannel> &retired)
+                                     std::weak_ptr<TLSChannel> &retired, njson invalid_params)
 {
     co_await primary.acceptor.async_accept(peer.next_layer(), asio::use_awaitable);
     configure_tls_server(peer);
@@ -260,8 +260,7 @@ asio::awaitable<void> retire_primary(Peer &primary, TLSStream &peer, NodeConnect
     require(batch.type() == CtrlCommand::ServiceRegister && connection.ready(), "Old primary was never ready");
     retired = connection.route().channel;
 
-    // relay.ready requires node_id. The Agent must retire this connection before retrying.
-    const auto invalid = WireMessage::pack(CtrlMessage{CtrlCommand::RelayReady, njson::object()});
+    const auto invalid = WireMessage::pack(CtrlMessage{CtrlCommand::RelayReady, std::move(invalid_params)});
     co_await asio::async_write(peer, asio::buffer(invalid), asio::use_awaitable);
     std::array<char, 512> buffer{};
     for (;;)
@@ -388,7 +387,8 @@ int main()
             config.services.push_back({name, "127.0.0.1", 1, RelayProtocol::Tcp});
         }
         asio::io_context transfer(1);
-        RelayAgent agent(io, transfer, client, config);
+        asio::io_context udp(1);
+        RelayAgent agent(io, transfer, udp, client, config);
         auto &connection = test_access::RelayAgent_connection_(agent);
         agent.start();
         auto entry_done = asio::co_spawn(io, entry.run(), asio::use_future);
@@ -401,12 +401,23 @@ int main()
                 io.run_for(5ms);
                 transfer.restart();
                 transfer.poll();
+                udp.restart();
+                udp.poll();
             }
             result.get();
         };
         TLSStream old_peer(io, server);
         std::weak_ptr<TLSChannel> retired;
-        pump(asio::co_spawn(io, retire_primary(primary, old_peer, connection, retired), asio::use_future));
+        for (auto bad : {njson{{"node_id", "retiring-primary"}, {"uuid", 1U}},
+                         njson{{"node_id", "retiring-primary"}, {"uuid", 1U}, {"protocol", "bad"}}})
+        {
+            TLSStream malformed(io, server);
+            pump(asio::co_spawn(io, retire_primary(primary, malformed, connection, retired, std::move(bad)),
+                                asio::use_future));
+            pump(asio::co_spawn(io, malformed.async_shutdown(asio::use_awaitable), asio::use_future));
+        }
+        pump(asio::co_spawn(io, retire_primary(primary, old_peer, connection, retired,
+                                                njson{{"protocol", "tcp"}, {"uuid", 1U}}), asio::use_future));
         // Force the replacement's registration retry through the reserved zero ID.
         test_access::AgentControl_next_request_id_(test_access::RelayAgent_control_(agent)) = UINT64_MAX;
         auto primary_done = asio::co_spawn(io, primary.run(), asio::use_future);
@@ -418,6 +429,8 @@ int main()
         entry.stop();
         transfer.restart();
         transfer.run();
+        udp.restart();
+        udp.run();
         io.restart();
         io.run();
         primary_done.get();

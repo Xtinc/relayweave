@@ -66,9 +66,16 @@ asio::awaitable<void> NodeConnection::run(AgentControl &control)
                     const auto identified_node = config::required_string(reply, "node_id", "server.identified");
                     address_ = NodeAddress::from_params(reply, "server.identified").address_for(config_.network_label);
                     stage = "sync revocations";
+                    if (generation_ == UINT64_MAX)
+                    {
+                        throw std::overflow_error("control generation exhausted");
+                    }
+                    ++generation_;
                     co_await control.apply_revocations(reply.at("revocations"));
                     if (!running_)
+                    {
                         throw asio::system_error(asio::error::operation_aborted);
+                    }
                     node_id_ = identified_node;
                 }
                 connected_ = true;
@@ -86,9 +93,13 @@ asio::awaitable<void> NodeConnection::run(AgentControl &control)
                     }
                     const auto command = message.type();
                     if (command == CtrlCommand::RevocationSnapshot)
+                    {
                         co_await control.apply_revocations(config::message_params(message).at("policy"));
+                    }
                     else
+                    {
                         control.handle_control_message(command, std::move(message));
+                    }
                 }
             }
             catch (const asio::system_error &exception)
@@ -193,7 +204,7 @@ const std::string &NodeConnection::node_id() const noexcept
     return node_id_;
 }
 
-ServerRoute NodeConnection::route() const
+ServerRoute NodeConnection::route(std::string node) const
 {
-    return ServerRoute{channel_, node_id_};
+    return ServerRoute{channel_, std::move(node), generation_};
 }

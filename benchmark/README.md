@@ -6,6 +6,8 @@
 
 | 文件 / 可执行目标 | 测量问题 | 关键指标 |
 |---|---|---|
+| [`service_scale.py`](#多服务注册发现与并发接入) | 多服务、多消费端同时发现，以及突发或分批接入 | 注册拒绝、发现耗时、控制断线、首响与复用 RTT、各进程 RSS / FD、线程 CPU |
+| [`run_cloud_mix.sh`](#云端混合负载) | 双核单节点或双节点的 SOCKS5、HTTP CONNECT、UDP 混合负载 | 代理并发、新建连接、有效带宽、丢包位置、单向时延、CPU、RSS 和 socket 内存 |
 | `business_benchmark.cpp` / `benchmark_business` | 应用经 Consumer Agent、单个 Node、Producer Agent 访问目标 | 首次往返、TCP/TLS 双向吞吐和应用 EOF、UDP 往返分位数 |
 | `tcp_relay_benchmark.cpp` / `benchmark_tcp_relay` | TCP relay 相对直连的转发成本；1400 B / 32 KiB 块 | 双向业务吞吐、块/秒、CPU 时间；直连使用相同生成与校验逻辑 |
 | `tls_relay_benchmark.cpp` / `benchmark_tls_relay` | 两端生产 `relay_tls` 的 TCP ↔ TLS 1.3 X.509 ↔ TCP 成本 | 双向业务吞吐、CPU 时间；握手单独计时，记录协商版本和密码套件 |
@@ -39,6 +41,32 @@ python3 benchmark/run_benchmarks.py --build-dir build-flow-perf --cases tcp_rela
 runner 为每次运行创建独立目录，默认位于 `<build-dir>/benchmark/results/<UTC 时间戳>/`，记录环境、构建参数、源码摘要、Git 状态、实际命令和日志。`relays.csv` 保存业务和通道各项中位数，包括各轮 UDP RTT 分位数的中位数、发包率与丢包率，`phases.csv` 保存 Flow/拥塞各阶段统计，`报告.md` 与 `flow-report.md` 便于查阅。失败或超时返回非零，原始记录仍保留。`--output DIRECTORY` 可指定新的运行目录，`--timeout-seconds` 默认 120 秒。
 
 业务和三个 Relay 入口均支持 `--iterations N --repeats N --output FILE.json`。TCP/TLS 的 iterations 表示每个方向的业务块数，UDP 表示往返次数和饱和实验每方向的发包数；JSON 的 operations 分别为完成的方向块数、握手数、往返数或成功转发报文数。默认业务为 1024，TCP/TLS 微基准为 4096，UDP 微基准为 65536。默认重复三次。
+
+## 多服务注册、发现与并发接入
+
+Linux 和 Python 3.11+。从仓库根目录运行，使用真实 Node、发布 Agent 和消费 Agent 进程、仓库测试证书及 IPv4 回环临时端口。各服务共用一个回显目标。每组实验须使用新的输出目录。
+
+```sh
+cmake --build build-flow-perf --target relayweave_node relayweave_agent --parallel 2
+run_service_scale() { python3 benchmark/service_scale.py --build-dir build-flow-perf "$@"; }
+
+# 先测二进制默认值，再单独提高每个发布会话的注册上限。
+run_service_scale --services 16 17 256 --output benchmark/results/registration
+run_service_scale --per-session 256 --services 99 100 101 256 --output benchmark/results/discovery
+
+# 8 个消费端各自查找全部服务。单消费端时可继续发业务流量。
+run_service_scale --per-session 256 --agent-queue 512 --node-queue 512 --consumers 8 \
+  --services 16 256 --output benchmark/results/fanout
+run_service_scale --per-session 256 --agent-queue 512 --node-queue 512 --services 1 64 256 \
+  --protocol tcp tls udp dtls --connections 256 --batch 32 --rounds 10 --repeats 3 --echo-rcvbuf 4194304 \
+  --output benchmark/results/echo
+```
+
+默认保留二进制的注册和队列配置，UDP 中继上限显式设为 1024，收发不限速。注册未全部成功时跳过发现，发现阶段连续两次断开时记录失败。未指定 `--connections` 时只测控制面。接入按顺序轮转各服务，默认一次发起全部连接，`--batch` 设定每批大小，上一批完成首响后才启动下一批，成功的连接保持到复用阶段。每条连接再串行回显 `--rounds` 次，每次 `--size` 字节（默认 64）。每次回显默认等待 3 秒，失败后该连接退出本轮。
+
+UDP / DTLS 每个客户端只发一次首包。分阶段的 `udp_drops` 记录 Linux 对 Node 和回显目标两个共享 socket 的丢包计数增量。`--echo-rcvbuf` 只设置压测回显目标的 `SO_RCVBUF`，默认沿用系统设置，`echo_rcvbuf` 保存内核返回的有效值。
+
+`args.json` 和每轮目录保留参数、配置和日志。`results.jsonl` 每行一轮，容量拒绝、断线与请求失败属于实验结果。发布和发现时间从启动对应进程算到观测到全部日志，含进程启动、mTLS 和约 1 ms 轮询误差。`first` 和 `steady` 分别统计首次往返、复用往返的成功数、错误和成功样本分位数。线程 CPU 来自 Linux `/proc`，`driver` 含压测客户端和回显目标，若接近占满一核，测得的请求速率也受压测端限制。RSS 不含内核 socket 缓冲。
 
 ## 单节点业务流程
 
@@ -115,3 +143,76 @@ CLI 的 Mbps 是每方向聚合目标，0 表示不限速；双向实验的汇�
 - 单在途 UDP 只用于观察往返。饱和实验双向独立收发，注入结束后继续接收 200 ms，计时截止点取最后一次注入与最后一次有效交付中较晚者。空等时间剔除，丢包按实际接收量记录。重复序号、数据损坏或任一方向无进展均为失败。
 - Flow 采样检查每方向信用窗口。排空并释放端点和协议持有者后，通过一次执行器交接让末尾回调退出，再以弱引用检查池最终销毁，结果写入 `pool_resources_released_after_cleanup`。旧字段 `payloads_released_after_stop` 仅表示在用载荷已归还。RSS 不含内核 socket 和整形队列。
 - 四个通道基准均采用单进程、单 io_context、单线程。多跳 Flow 测量不包含 Agent、控制面建路或 TLS 接入。单节点业务和多跳 Flow 的结果不能直接相加推算多跳业务性能。
+
+## 云端混合负载
+
+[`run_cloud_mix.sh`](run_cloud_mix.sh) 在临时 Linux 用户和网络命名空间中运行 [`cloud_mix.py`](cloud_mix.py)，只启用 MTU 1500 的回环网卡，使测试进程能够执行项目自带的 ICMP 探测。需要 Python 3.11+、`unshare`、`taskset`、`ip`、`ss` 和 Linux `/proc`。双 Node 实验还使用 OpenSSL CLI 创建一次性测试证书，限速实验需要 `tc` 和 netem。
+
+```sh
+cmake --build build-flow-perf --target relayweave_node relayweave_agent relayweave_proxy --parallel 2
+run_cloud_workload() { benchmark/run_cloud_mix.sh --build-dir build-flow-perf "$@"; }
+
+# 200 个服务，两个热点代理各 50 条 TLS 隧道，一个 UDP 服务有 2 个关联。
+run_cloud_workload --services 200 --connections 100 --flows 2 --loads 0+0 40+60 100+100 \
+  --seconds 5 --output benchmark/results/cloud-shared
+# 复用上述默认服务和连接数，比较 TLS 短连接对同一 Agent 上 UDP 的影响。
+run_cloud_workload --opens 20 --loads 40+60 --output benchmark/results/cloud-churn
+run_cloud_workload --opens 20 --split-udp --loads 40+60 --output benchmark/results/cloud-split
+# 由两个真实 Node 组成指定路径。
+run_cloud_workload --layout dual --loads 40+60 --output benchmark/results/cloud-dual
+# 整形参数必须在命令开头。只对 Node 发出的 TCP/UDP 业务流量共用一个队列。
+benchmark/run_cloud_mix.sh --egress-mbps 100 --build-dir build-flow-perf \
+  --loads 30+40 40+50 40+60 --output benchmark/results/cloud-shaped
+```
+
+- 默认把 Node、发布 Agent、Proxy 绑在 `--cloud 2,3`，消费 Agent 和驱动绑在 `--peer 0,1`。根据测试机允许的 CPU 列表调整。`--layout node` 只把 Node 放到服务端核组，`--layout dual` 在对侧核组再放一个入口 Node。`--split-udp` 在两端分别拆出承载 UDP 的 Agent。绑核不施加内存硬限制。
+- `--loads` 每项为代理合计 Mbps 加 UDP 合计 Mbps，业务从目标向消费端发送。每个代理客户端执行 SOCKS5 CONNECT 或 HTTP CONNECT，再校验隧道对应关系。代理载荷为 16 KiB，UDP 默认 1400 B，可改 `--packet` 或选 `--datagram dtls`。其余服务仅发布和发现。单会话服务上限设为 256，控制队列默认 512。指定 `--example-rates` 时采用 Node 完整示例中每方向每中继 2 MB/s 的限速。
+- 常驻连接每批 16 个。`--opens` 以每秒五批额外创建短隧道，记录实际完成数和成功首响分位数。`--slow-mib` 在常规阶段结束后向前 `--slow-clients` 条不再读取的连接各发送指定 MiB，检查积压。这会额外占用内存，按测试环境选择负载。
+- 输出目录须为新目录。`args.json` 保存参数，`results.jsonl` 每行一个阶段。`cpu_pct` 中 100 表示一核，`memory` 为阶段结束快照，`socket_bytes` 按测试进程的 socket inode 汇总 `ss -m` 的 r、w、f、o 字段，用于估算队列占用。流量阶段的时延为同机单向应用交付时间。`goodput_mbps` 只算阶段内收到的有效载荷，成功计数包含末尾排空，UDP 丢失在额外等待后统计。生成端、接收端和同机调度都会影响结果。
+
+
+### Agent 1.1.1 传输线程对照
+
+`relayweave-agent` 的三个执行器各由一个线程运行。`benchmark_business` 也分别启动 TCP 和 UDP 工作线程，分别在所属执行器核对服务发现与会话排空。`BUILD_BENCHMARKS=ON` 允许混合压测启用 Agent 定时器采样。普通构建不包含该采样器。
+
+```sh
+benchmark/run_cloud_mix.sh --build-dir build-service-scale --output benchmark/results/agent-tls60 \
+  --loads 40+60 --seconds 6 --opens 60 --worker-delay
+benchmark/run_cloud_mix.sh --build-dir build-service-scale --output benchmark/results/agent-dtls16 \
+  --loads 40+60 --seconds 6 --datagram dtls --dtls-opens 16 --worker-delay
+```
+
+- `--opens` 每秒分五批新建代理隧道。`--dtls-opens N` 每秒在独立 DTLS 服务上同时创建 N 条关联，可叠加于 UDP 或 DTLS 常驻流量。新建模式保留各批客户端 socket，避免端口复用。加 `--dtls-reuse` 时，消费端空闲超时改为 350 ms，下批复用同一组源端口。该模式应保持常驻流持续发包。两类突发互斥，每个 DTLS 突发实验只测一个负载档，全部关联数受测试 Node 的 128 条上限约束。
+- `--uplink` 仅反转 UDP 流量方向。`--producer-binary` 和 `--consumer-binary` 可为某一端替换同协议的 Agent 二进制，方便单独验证接收缓冲。原始 1.1.0 与当前 1.1.1 必须分别使用完整配套的 Node 和 Agent。
+- 每轮使用新目录。`results.jsonl` 内 `traffic.churn` 分开报告计划、实际发起、窗口内完成、晚到和失败数。短隧道在完成代理握手并收到校验回复时记为成功。TLS 批次如遇协议错误或超时，整轮以非零状态退出，不应当作成功样本。
+- `--worker-delay` 在每个工作线程设置 5 ms 单次定时器，回调后重新计时。`*.delay` 记录单调时钟的回调时刻和延误，单位均为微秒。`worker_delay` 只汇总负载窗口内完成的回调，`p100_ms` 是最大值。旧版无探针时输出空表。
+- `socket_drops` 以 inode 关联负载前后可见的 IPv4 UDP socket，`udp_rx_sampled_peak_bytes` 每 50 ms 采样一次，有可能错过更短的积压。`closed_udp_inodes` 标记已消失的 socket，不能据此还原其生命周期丢包。`ss` 在部分隔离网络中没有 UDP 内存数据，此时从 `/proc/net/udp` 获取队列和丢包，`receive_limit` 留空，以进程日志中的 `SO_RCVBUF` 回读为准。`mem_available_kib` 为负载结束时整台测试机的可用内存。进程 PSS、FD 和内核队列为快照，不能替代长期内存峰值。
+
+参见 [1.1.1 本地对照记录](../docs/Agent传输线程拆分实测.md)。
+
+### 离线汇总与归档
+
+原始数据单独归档，Git 检出不包含 ZIP。请从 1.1.1 交付材料中取得 `agent-1.1.1-raw.zip` 并放在 `benchmark/results/`。如保留了本机原始实验目录，也可用本节末尾的打包命令生成归档。
+
+只需 Python 3.11 和标准库。解压原始 ZIP 后运行随包的 [summarize.py](summarize.py)，无需构建程序、访问网络或创建 `done` 文件。以下命令从项目根目录执行，使用新的临时目录。
+
+```sh
+raw_dir=$(mktemp -d)
+python3 -m zipfile -e benchmark/results/agent-1.1.1-raw.zip "$raw_dir"
+python3 "$raw_dir/summarize.py" "$raw_dir" --expect-runs 84 --csv "$raw_dir/rebuilt.csv"
+cmp "$raw_dir/rebuilt.csv" "$raw_dir/docs/Agent传输线程拆分实测.csv"
+```
+
+汇总器按目录名排序，每个 `traffic` 窗口输出一行。原始输入为各轮的 `args.json` 和 `results.jsonl`。按 `ready.affinity` 选择绑定在服务端核组的进程，从 `cpu_pct` 逐轮求和得到 `cloud_cpu`，再按组统计中位数和最差轮。进程列 `proc_*_cpu` 已包含对应的 `thread_*_cpu` 线程值。缺少服务端进程测量、两侧核组重叠或窗口不完整会报错。未启用的独立 UDP 进程及未采集的线程列留空。
+
+以下命令用于维护 1.1.1 的原始工作目录。该目录另含两轮冒烟测试，应从正式数据中排除。新实验可自行指定根目录、轮数和排除项。
+
+```sh
+python3 benchmark/summarize.py build/cloud-v111 --exclude smoke --exclude dtls-smoke --expect-runs 84 \
+  --csv docs/Agent传输线程拆分实测.csv
+python3 benchmark/package_cloud_results.py build/cloud-v111 --exclude smoke --exclude dtls-smoke --expect-runs 84 \
+  --report docs/Agent传输线程拆分实测.md --output benchmark/results/agent-1.1.1-raw.zip
+python3 -B test/tools/cloud_summary_test.py
+```
+
+[打包脚本](package_cloud_results.py)会核对报告同名 CSV 与原始记录重算结果是否一致。Markdown 正文需人工核对。归档保留原始记录、去除本机绝对路径的参数、定时器采样、缓冲日志摘录及离线工具，不包含证书、进程配置或完整运行日志。

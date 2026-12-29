@@ -202,6 +202,8 @@ class NodeSession
      */
     void send_agent(const AgentPeer &route, CtrlMessage message) const;
 
+    njson endpoint_params() const;
+
     /** @brief Validate a retry before replaying an already published endpoint. */
     bool can_replay(const RelayRequest &request, bool same_path) const;
     /** @brief Record activation and start the paired lifetime log on control_io. */

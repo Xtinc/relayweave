@@ -22,7 +22,8 @@
 #include "member_access.h"
 TEST_MEMBER(RelayAgent, control_)
 TEST_MEMBER(RelayAgent, routing_)
-TEST_MEMBER(RelayAgent, forwarder_)
+TEST_MEMBER(RelayAgent, streams_)
+TEST_MEMBER(RelayAgent, datagrams_)
 TEST_MEMBER(AgentControl, service_locations_)
 TEST_MEMBER(RelayAgent, connection_)
 TEST_MEMBER(ProbeSet, refreshing_)
@@ -88,8 +89,11 @@ struct RelayAgentTestAccess
                     throw std::runtime_error("Valid measured path missed the automatic cache");
                 }
                 // Sync service availability on transfer_io before the application connects.
-                co_await asio::co_spawn(test_access::RelayAgent_forwarder_(agent).executor(),
-                    [&forwarder = test_access::RelayAgent_forwarder_(agent), service, node = path.back()]()
+                Forwarder &forwarder = is_datagram(service.protocol)
+                    ? static_cast<Forwarder &>(test_access::RelayAgent_datagrams_(agent))
+                    : static_cast<Forwarder &>(test_access::RelayAgent_streams_(agent));
+                co_await asio::co_spawn(forwarder.executor(),
+                    [&forwarder, service, node = path.back()]()
                         -> asio::awaitable<void> {
                         forwarder.set_service(service, node);
                         co_return;
@@ -347,7 +351,8 @@ asio::awaitable<void> exercise(const std::shared_ptr<TLSChannel> &consumer, cons
             NodeAddress::from_params(last, "last") == exit.cluster.network_ports &&
             first.at("node_id") == entry.cluster.node_id && last.at("node_id") == exit.cluster.node_id,
             "Relay did not publish the actual data endpoint");
-    require(!first.contains("service") && !first.contains("protocol") &&
+    require(!first.contains("service") && first.at("protocol") == relay_protocol_name(protocol) &&
+            last.at("protocol") == relay_protocol_name(protocol) &&
             !first.contains("agent_session_id") && !last.contains("agent_session_id") &&
             !first.contains("source") && !last.contains("source") &&
             !first.contains("consumer_session_id") && !last.contains("consumer_session_id") &&
@@ -425,8 +430,8 @@ asio::awaitable<void> exercise(const std::shared_ptr<TLSChannel> &consumer, cons
     }
     const auto consumer_ready = co_await receive(consumer, CtrlCommand::RelayReady);
     const auto producer_ready = co_await receive(producer, CtrlCommand::RelayReady);
-    require(*consumer_ready.params == njson{{"node_id", first.at("node_id")}, {"uuid", first.at("uuid")}} &&
-            *producer_ready.params == njson{{"node_id", last.at("node_id")}, {"uuid", last.at("uuid")}},
+    require(*consumer_ready.params == njson{{"protocol", relay_protocol_name(protocol)}, {"node_id", first.at("node_id")}, {"uuid", first.at("uuid")}} &&
+            *producer_ready.params == njson{{"protocol", relay_protocol_name(protocol)}, {"node_id", last.at("node_id")}, {"uuid", last.at("uuid")}},
             "Ready notification included unrelated fields");
     if (protocol == RelayProtocol::Tls)
     {
@@ -595,7 +600,7 @@ asio::awaitable<void> exercise(const std::shared_ptr<TLSChannel> &consumer, cons
     for (const auto *closed : {&consumer_closed, &producer_closed})
     {
         const auto &p = *closed->params;
-        require(p.size() == 4 && p.contains("uuid") && p.contains("node_id") && p.contains("stage") &&
+        require(p.size() == 5 && p.at("protocol") == relay_protocol_name(protocol) && p.contains("uuid") && p.contains("node_id") && p.contains("stage") &&
                     p.contains("reason"), "Terminal message leaked setup fields");
     }
     co_await verify_flow_reports(monitor, path.front(), path.back(), epoch,
@@ -618,12 +623,14 @@ void integration()
     asio::io_context client(1);
     asio::io_context agent_control(1);
     asio::io_context agent_transfer(1);
+    asio::io_context agent_udp(1);
     auto cw = asio::make_work_guard(control);
     auto tw = asio::make_work_guard(transfer);
     auto uw = asio::make_work_guard(udp_io);
     auto dw = asio::make_work_guard(data);
     auto aw = asio::make_work_guard(agent_control);
     auto atw = asio::make_work_guard(agent_transfer);
+    auto auw = asio::make_work_guard(agent_udp);
     auto client_work = asio::make_work_guard(client);
     const auto files = test_data::directory();
     asio::ssl::context server_ssl(asio::ssl::context::tls_server);
@@ -677,10 +684,6 @@ void integration()
         config.channel.disconnect_timeout = 100ms;
         auto &node = nodes.emplace_back(control, transfer, udp_io, data, server_ssl, config);
         node.start();
-        // Two parallel boundary checks can queue four full-size datagrams, including rejected inputs.
-        // Reserve fixture capacity for this burst so kernel overflow does not mask protocol validation.
-        test_access::DatagramMgr_socket_(test_access::RelayNode_datagram_mgr_(node)).set_option(
-            asio::socket_base::receive_buffer_size(4 * DatagramHeader::maximum_wire_payload));
         configs.push_back(config);
     }
     AgentConfig agent_config;
@@ -699,7 +702,7 @@ void integration()
             is_datagram(protocol) ? udp_target.local_endpoint().port() : target.local_endpoint().port(), protocol});
     }
     agent_config.services.push_back({"auto-bad", "127.0.0.1", tcp_port(client), RelayProtocol::Tcp});
-    RelayAgent agent(agent_control, agent_transfer, client_ssl, agent_config);
+    RelayAgent agent(agent_control, agent_transfer, agent_udp, client_ssl, agent_config);
     agent.start();
     std::thread c([&] { control.run(); });
     std::thread t([&] { transfer.run(); });
@@ -707,22 +710,29 @@ void integration()
     std::thread d([&] { data.run(); });
     std::thread ac([&] { agent_control.run(); });
     std::thread at([&] { agent_transfer.run(); });
+    std::thread au([&] { agent_udp.run(); });
     std::thread client_thread([&] { client.run(); });
     std::vector<std::shared_ptr<TLSChannel>> channels;
     std::vector<tcp::socket> live_sockets;
-    // Start each late Agent before either of its executors is running.
+    // Start each late Agent before any of its executors is running.
     asio::io_context late_control(1);
     asio::io_context late_transfer(1);
+    asio::io_context late_udp(1);
     std::thread late_control_thread;
     std::thread late_transfer_thread;
+    std::thread late_udp_thread;
     std::optional<RelayAgent> late_agent;
-    std::optional<decltype(aw)> late_control_work, late_transfer_work;
+    std::optional<decltype(aw)> late_control_work;
+    std::optional<decltype(aw)> late_transfer_work;
+    std::optional<decltype(aw)> late_udp_work;
     const auto start_agent = [&](const AgentConfig &config) {
         late_control.restart();
         late_transfer.restart();
-        late_agent.emplace(late_control, late_transfer, client_ssl, config);
+        late_udp.restart();
+        late_agent.emplace(late_control, late_transfer, late_udp, client_ssl, config);
         late_control_work.emplace(late_control.get_executor());
         late_transfer_work.emplace(late_transfer.get_executor());
+        late_udp_work.emplace(late_udp.get_executor());
         std::exception_ptr startup;
         try
         {
@@ -734,6 +744,7 @@ void integration()
         }
         late_control_thread = std::thread([&] { late_control.run(); });
         late_transfer_thread = std::thread([&] { late_transfer.run(); });
+        late_udp_thread = std::thread([&] { late_udp.run(); });
         if (startup)
         {
             late_agent->stop();
@@ -745,7 +756,9 @@ void integration()
         {
             late_agent->stop();
             late_transfer_work.reset();
+            late_udp_work.reset();
             late_transfer_thread.join();
+            late_udp_thread.join();
             late_control_work.reset();
             late_control_thread.join();
             late_agent.reset();
@@ -791,7 +804,8 @@ void integration()
                         njson{{"request_id", 8}, {"service", "manual-" + std::string(relay_protocol_name(protocol))},
                               {"protocol", relay_protocol_name(protocol)}, {"path", path}, {"epoch", epoch}}));
                     const auto error = co_await receive(channels[ingress], CtrlCommand::RelayError);
-                    require(error.params->at("request_id") == 8 && error.params->size() == 4 &&
+                    require(error.params->at("request_id") == 8 && error.params->size() == 5 &&
+                            error.params->at("protocol") == relay_protocol_name(protocol) &&
                             error.params->at("node_id") == configs[ingress].cluster.node_id &&
                             error.params->at("stage") == "open" && error.params->at("reason") == "path node offline" &&
                             !error.params->contains("uuid") && !error.params->contains("flow_id") &&
@@ -1484,7 +1498,9 @@ void integration()
     uw.reset();
     dw.reset();
     atw.reset();
+    auw.reset();
     at.join();
+    au.join();
     aw.reset();
     ac.join();
     client_work.reset();

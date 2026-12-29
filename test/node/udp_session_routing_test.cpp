@@ -3,6 +3,8 @@
 #include "relay_control.h"
 #include "node_test_config.h"
 #include "relay_node.h"
+#include "member_access.h"
+#include "udp_buffer_check.h"
 
 #include <algorithm>
 #include <array>
@@ -12,6 +14,11 @@
 #include <openssl/ssl.h>
 #include <stdexcept>
 #include <thread>
+
+TEST_MEMBER(RelayNode, datagram_mgr_)
+TEST_MEMBER(RelayNode, nodelink_mgr_)
+TEST_MEMBER(DatagramMgr, socket_)
+TEST_MEMBER(LnkChannel, udp_socket_)
 
 namespace
 {
@@ -139,6 +146,8 @@ asio::awaitable<void> verify_routing(asio::ssl::context &producer_context, asio:
                            udp_attach(RelayAttach::Consumer, udp_uuid, consumer_ticket));
 
     const auto offered = co_await receive_command(producer, "relay.offer");
+    require(params_of(opened).at("protocol") == "udp" && params_of(offered).at("protocol") == "udp" &&
+                params_of(tcp_opened).at("protocol") == "tcp", "Attachment protocol changed");
     const auto &producer_params = params_of(offered);
     const auto producer_id = producer_params.at("session_id").get<std::uint64_t>();
     const auto producer_ticket = producer_params.at("ticket").get<std::uint64_t>();
@@ -162,7 +171,7 @@ asio::awaitable<void> verify_routing(asio::ssl::context &producer_context, asio:
 
     consumer->send(CtrlMessage{"relay.cancel", njson{{"uuid", tcp_uuid}}});
     const auto tcp_cancelled = co_await receive_command(consumer, "relay.error");
-    require(params_of(tcp_cancelled) == njson{{"request_id", 10U}, {"node_id", params_of(tcp_opened).at("node_id")},
+    require(params_of(tcp_cancelled) == njson{{"protocol", "tcp"}, {"request_id", 10U}, {"node_id", params_of(tcp_opened).at("node_id")},
                                               {"reason", "relay cancelled"}}, "TCP cancellation reached the wrong manager");
     co_await receive_command(producer, "relay.closed");
     consumer->send(CtrlMessage{
@@ -193,7 +202,7 @@ asio::awaitable<void> verify_routing(asio::ssl::context &producer_context, asio:
                            udp_attach(RelayAttach::Producer, udp_uuid, producer_ticket));
     co_await send_datagram(consumer_socket, server,
                            udp_attach(RelayAttach::Consumer, udp_uuid, consumer_ticket));
-    co_await receive_command(producer, "relay.ready");
+    require(params_of(co_await receive_command(producer, "relay.ready")).at("protocol") == "udp", "Ready protocol missing");
     co_await receive_command(consumer, "relay.ready");
 
     const BytesBuf hijack_payload{'h', 'i', 'j', 'a', 'c', 'k'};
@@ -255,6 +264,7 @@ asio::awaitable<void> verify_routing(asio::ssl::context &producer_context, asio:
 
     producer->disconnect();
     const auto closed = co_await receive_command(consumer, "relay.closed");
+    require(params_of(closed).at("protocol") == "udp", "Close protocol missing");
     require(params_of(closed).at("uuid") == udp_uuid && !params_of(closed).contains("request_id"),
             "UDP close notification did not identify only the endpoint");
     co_await send_datagram(consumer_socket, server, udp_datagram(consumer_id, early_payload));
@@ -369,6 +379,9 @@ int main()
         RelayNode server(control_io, transfer_tcp_io, transfer_udp_io, cluster_data.io, server_context,
                          std::move(config));
         server.start();
+        check_udp_buffer(test_access::DatagramMgr_socket_(test_access::RelayNode_datagram_mgr_(server)), 2 * 1024 * 1024);
+        auto &links = test_access::RelayNode_nodelink_mgr_(server).protocol().links();
+        check_udp_buffer(test_access::LnkChannel_udp_socket_(links), 2 * 1024 * 1024);
 
         auto control_work = asio::make_work_guard(control_io);
         std::thread control_thread([&control_io]() { control_io.run(); });

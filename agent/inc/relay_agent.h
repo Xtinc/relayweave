@@ -4,15 +4,18 @@
 #include "agent_config.h"
 #include "agent_control.h"
 #include "agent_routing.h"
-#include "forwarder.h"
+#include "stream_forwarder.h"
+#include "datagram_forwarder.h"
 #include "node_connection.h"
+#include <atomic>
+#include <exception>
 
 /**
  * @brief Own Agent modules and coordinate startup, executor crossing, and shutdown.
- * @details Configuration outlives its borrowers. Control modules run on control_io; Forwarder and
- * business sockets run on transfer_io. Both executors and the external TLS context must outlive
+ * @details Configuration outlives its borrowers. Control modules run on control_io; the stream and
+ * datagram forwarders own separate workers. All three executors and the external TLS context must outlive
  * stop() and all worker threads. Control borrows the earlier-declared connection owner, routing, and
- * Forwarder. The external owner keeps the Agent alive through stop() and worker joins.
+ * forwarders. The external owner keeps the Agent alive through stop() and worker joins.
  */
 class RelayAgent
 {
@@ -20,13 +23,14 @@ class RelayAgent
     /**
      * @brief Construct modules without starting the control connection or local listeners.
      * @param control_io Single-threaded control execution domain.
-     * @param transfer_io Distinct single-threaded business execution domain.
+     * @param tcp_io Stream worker.
+     * @param udp_io Datagram worker.
      * @param ssl_context Borrowed client TLS context, valid through shutdown.
      * @param config Validated configuration, owned by value.
      * @throws std::invalid_argument If execution domains overlap.
      */
-    RelayAgent(asio::io_context &control_io, asio::io_context &transfer_io, asio::ssl::context &ssl_context,
-               AgentConfig config);
+    RelayAgent(asio::io_context &control_io, asio::io_context &tcp_io, asio::io_context &udp_io,
+               asio::ssl::context &ssl_context, AgentConfig config);
     RelayAgent(const RelayAgent &) = delete;
     RelayAgent &operator=(const RelayAgent &) = delete;
     RelayAgent(RelayAgent &&) = delete;
@@ -40,11 +44,18 @@ class RelayAgent
     /**
      * @brief Stop admission and reconnects, cancel sessions and routing probes.
      * @pre Called sequentially by the owner outside Agent executors, without overlapping start();
-     * after a start attempt both executors must remain running throughout stop().
-     * @details Release transfer work and join its worker before releasing control work.
-     * Keep the Agent alive until both workers have exited, including on partial startup.
+     * after a start attempt all executors must remain running throughout stop().
+     * @details Release transfer work and join both workers before releasing control work.
+     * Keep the Agent alive until all workers have exited, including on partial startup.
+     * @throws Re-throws the first error after joining all submitted stop tasks. The owner can retry before joining workers.
      */
     void stop();
+    /**
+     * @brief Stop for process exit while all workers are live, retrying at most once.
+     * @param failure Preserve the first startup, signal or shutdown exception.
+     * @return True if workers can drain normally, false if both stop attempts failed.
+     */
+    [[nodiscard]] bool stop_for_exit(std::exception_ptr &failure) noexcept;
     /**
      * @brief Select an entrance on control_io and return to the caller's executor.
      * @param service Service name and transport identifying the discovered service.
@@ -63,13 +74,23 @@ class RelayAgent
     {
         Created,
         Running,
+        StopFailed,
         Stopped,
     };
     asio::io_context::executor_type control_executor_;
     const AgentConfig config_;
     AgentRouting routing_;
     NodeConnection connection_;
-    Forwarder forwarder_;
+    friend class Forwarder;
+    friend class AgentSession;
+    void recheck_service(std::uint64_t generation, ServiceKey service, std::string destination);
+    void service_failed(std::uint64_t generation, ServiceKey service, std::string destination, std::string reason);
+    /** @brief Allocate a nonzero request ID shared across transports, failing on exhaustion. */
+    std::uint64_t allocate_relay_request();
+    std::atomic<std::uint64_t> next_relay_request_{1};
+    std::shared_ptr<const Revocations> revocations_;
+    StreamForwarder streams_;
+    DatagramForwarder datagrams_;
     AgentControl control_;
     State state_ = State::Created;
 };

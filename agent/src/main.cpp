@@ -2,11 +2,16 @@
 #include "relay_agent.h"
 #include "relayweave_version.h"
 #include "xfr_channel.h"
+#ifdef RELAYWEAVE_BENCHMARKS
+#include "worker_delay.h"
+#endif
 #include <csignal>
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <future>
 #include <iostream>
+#include <latch>
 #include <thread>
 
 int main(int argc, char *argv[])
@@ -63,45 +68,70 @@ int main(int argc, char *argv[])
         }
         PROXY_INFO_PRINT("Agent device=%s role=%s version=%s", identity.id.c_str(), peer_role_name(identity.role),
                          RELAYWEAVE_VERSION);
+#ifdef RELAYWEAVE_BENCHMARKS
+        std::atomic_bool sampling{true};
+#endif
         asio::io_context control_io(1);
-        asio::io_context transfer_io(1);
+        asio::io_context tcp_io(1);
+        asio::io_context udp_io(1);
         asio::io_context signal_io(1);
-        RelayAgent agent(control_io, transfer_io, ssl_context, std::move(config));
+        RelayAgent agent(control_io, tcp_io, udp_io, ssl_context, std::move(config));
         failure_status = 1;
         asio::signal_set signals(signal_io, SIGINT, SIGTERM);
         auto signal = signals.async_wait(asio::use_future);
         std::exception_ptr failure;
         auto control_work = asio::make_work_guard(control_io);
-        auto transfer_work = asio::make_work_guard(transfer_io);
-        // Startup runs before workers, but even partial startup must drain with both workers live.
-        try
-        {
-            agent.start();
-        }
-        catch (...)
-        {
-            failure = std::current_exception();
-        }
-        std::thread control_worker([&] {
-            set_current_thread_name("agent-control");
-            control_io.run();
-        });
-        std::thread transfer_worker;
+        auto tcp_work = asio::make_work_guard(tcp_io);
+        auto udp_work = asio::make_work_guard(udp_io);
+        std::latch initialized(1);
+        std::thread control_worker;
+        std::thread tcp_worker;
+        std::thread udp_worker;
         ScopeGuard join_workers([&] {
-            transfer_work.reset();
-            if (transfer_worker.joinable())
-                transfer_worker.join();
-            else
-                control_io.stop();
-            // Sessions can still submit control messages while transfer_io drains.
+#ifdef RELAYWEAVE_BENCHMARKS
+            sampling = false;
+#endif
+            tcp_work.reset();
+            udp_work.reset();
+            if (tcp_worker.joinable())
+            {
+                tcp_worker.join();
+            }
+            if (udp_worker.joinable())
+            {
+                udp_worker.join();
+            }
             control_work.reset();
-            control_worker.join();
+            if (control_worker.joinable())
+            {
+                control_worker.join();
+            }
             PROXY_INFO_PRINT("Agent stopped");
         });
-        transfer_worker = std::thread([&] {
-            set_current_thread_name("agent-transfer");
-            transfer_io.run();
-        });
+        {
+            ScopeGuard release([&] { initialized.count_down(); });
+            const auto worker = [&](asio::io_context &io, const char *name) {
+#ifdef RELAYWEAVE_BENCHMARKS
+                WorkerDelay::start(io, name, sampling);
+#endif
+                return std::thread([&io, &initialized, name] {
+                    set_current_thread_name(name);
+                    initialized.wait();
+                    io.run();
+                });
+            };
+            control_worker = worker(control_io, "agent-control");
+            tcp_worker = worker(tcp_io, "agent-tcp");
+            udp_worker = worker(udp_io, "agent-udp");
+            try
+            {
+                agent.start();
+            }
+            catch (...)
+            {
+                failure = std::current_exception();
+            }
+        }
 
         try
         {
@@ -115,16 +145,12 @@ int main(int argc, char *argv[])
         {
             failure = std::current_exception();
         }
-        try
+        if (!agent.stop_for_exit(failure))
         {
-            agent.stop();
-        }
-        catch (...)
-        {
-            if (!failure)
-            {
-                failure = std::current_exception();
-            }
+            // A live operation may still borrow Agent state. Neither joining an
+            // undrained worker nor destroying its owner is safe at this point.
+            std::cerr << "[FAIL] Agent stop failed twice, first failure: " << exception_description(failure) << std::endl;
+            std::_Exit(failure_status);
         }
         if (failure)
         {

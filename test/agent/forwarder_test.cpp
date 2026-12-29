@@ -1,9 +1,10 @@
 #include "node_address_fixture.h"
 #include "tls_test_config.h"
-#include "agent_session.h"
+#include "datagram_session.h"
 #include "relay_agent.h"
 #include "message.h"
 #include "member_access.h"
+#include "udp_buffer_check.h"
 #include "test_data.h"
 #include <algorithm>
 #include <array>
@@ -12,17 +13,21 @@
 
 TEST_MEMBER(RelayAgent, connection_)
 TEST_MEMBER(RelayAgent, control_)
-TEST_MEMBER(RelayAgent, forwarder_)
+TEST_MEMBER(RelayAgent, datagrams_)
 TEST_MEMBER(NodeConnection, connected_)
 TEST_MEMBER(NodeConnection, channel_)
 TEST_MEMBER(NodeConnection, node_id_)
 TEST_MEMBER(NodeConnection, address_)
 TEST_MEMBER(AgentControl, running_)
 TEST_MEMBER(AgentControl, service_locations_)
-TEST_MEMBER(Forwarder, datagram_forwards_)
+TEST_MEMBER(DatagramForwarder, datagram_forwards_)
 TEST_MEMBER(Forwarder, relays_)
-TEST_MEMBER(Forwarder, udp_opening_)
-TEST_MEMBER(AgentSession, data)
+TEST_MEMBER(Forwarder, start_relay)
+TEST_MEMBER(Forwarder, prepare_consumer)
+TEST_MEMBER(DatagramSession, forward)
+TEST_MEMBER(Forwarder, live_sessions_)
+TEST_MEMBER(DatagramForwarder, udp_opening_)
+TEST_MEMBER(DatagramSession, sockets)
 TEST_MEMBER(AgentSession, reason)
 TEST_MEMBER(AgentSession, changed)
 
@@ -91,7 +96,7 @@ asio::awaitable<Attached> attach(Forwarder &owner, TLSChannel &peer, const Serve
                    {"data_port", node.local_endpoint().port()}};
     if (multi)
         endpoint["flow_id"] = uuid + 3;
-    owner.relay_message(route, CtrlCommand::RelayOpened, endpoint);
+    owner.relay_message(route, CtrlCommand::RelayOpened, RelayProtocol::Udp, endpoint);
     std::array<std::uint8_t, 2048> buffer;
     udp::endpoint source;
     const auto size = co_await node.async_receive_from(asio::buffer(buffer), source,
@@ -124,7 +129,7 @@ asio::awaitable<void> reply(udp::socket &node, const Attached &session, const By
 
 void ready(Forwarder &owner, const ServerRoute &route, const Attached &session)
 {
-    owner.relay_message(route, CtrlCommand::RelayReady, njson{{"uuid", session.uuid}});
+    owner.relay_message(route, CtrlCommand::RelayReady, RelayProtocol::Udp, njson{{"uuid", session.uuid}});
 }
 
 asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asio::io_context &transfer,
@@ -138,7 +143,7 @@ asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asi
                                             TLSChannelRole::S, test_tls::defaults);
     auto channel = std::make_shared<TLSChannel>(std::move(socket), client_ssl, TLSChannelRole::C, test_tls::defaults);
     co_await await_transfers(peer->start({}), channel->start("localhost"));
-    auto &owner = test_access::RelayAgent_forwarder_(agent);
+    auto &owner = test_access::RelayAgent_datagrams_(agent);
     auto &connection = test_access::RelayAgent_connection_(agent);
     test_access::NodeConnection_connected_(connection) = true;
     test_access::NodeConnection_channel_(connection) = channel;
@@ -151,13 +156,17 @@ asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asi
     const ServerRoute route{channel, "node"};
     owner.start();
     owner.set_service(service, "node");
-    auto &forwards = test_access::Forwarder_datagram_forwards_(owner);
+    auto &forwards = test_access::DatagramForwarder_datagram_forwards_(owner);
     auto &sessions = test_access::Forwarder_relays_(owner);
     require(sessions.empty(), "Service discovery proactively opened a UDP session");
     udp::socket node(transfer, {asio::ip::address_v4::loopback(), 0});
     udp::socket a(transfer, {asio::ip::address_v4::loopback(), 0});
     udp::socket b(transfer, {asio::ip::address_v4::loopback(), 0});
     udp::socket c(transfer, {asio::ip::make_address(alternate_udp_client), 0});
+    for (auto &forward : forwards)
+    {
+        check_udp_buffer(forward.listener_socket, 512 * 1024);
+    }
     a.connect(forwards[0].listener_socket.local_endpoint());
     b.connect(a.remote_endpoint());
     c.connect(a.remote_endpoint());
@@ -169,6 +178,28 @@ asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asi
     const auto request = pending.params->at("request_id").get<std::uint64_t>();
     require(sessions.at(request).use_count() == 1, "Pending relay retained outside the session registry");
     auto waiting = sessions.at(request);
+    const auto &live = test_access::Forwarder_live_sessions_(owner);
+    {
+        require(live == 1, "First UDP request did not reserve a slot");
+        auto start = test_access::Forwarder_prepare_consumer(owner, service);
+        require(start.has_value(), "Second UDP reservation failed");
+        auto duplicate = std::make_shared<DatagramSession>(owner, std::move(*start));
+        test_access::DatagramSession_forward(*duplicate) = 0;
+        test_access::DatagramSession_sockets(*duplicate).local_peer = a.local_endpoint();
+        bool rejected = false;
+        try
+        {
+            test_access::Forwarder_start_relay(owner, std::move(duplicate), std::vector<std::string>{});
+        }
+        catch (const std::logic_error &)
+        {
+            rejected = true;
+        }
+        require(rejected && sessions.size() == 1 && live == 1 &&
+                    forwards[0].clients.at(a.local_endpoint()) == waiting.get() &&
+                    test_access::DatagramForwarder_udp_opening_(owner) == 1,
+                "UDP index rollback removed an existing client or leaked quota");
+    }
     auto &changed = test_access::AgentSession_changed(*waiting);
     const auto deadline = changed.expiry();
     require(changed.cancel() == 1, "Consumer was not awaiting relay.opened");
@@ -185,27 +216,32 @@ asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asi
                 cancelled.params->at("reason") == "cancel during open",
             "Cancellation before relay.opened lost its identity or cause");
     require(!sessions.contains(request) && forwards[0].clients.empty() &&
-                test_access::Forwarder_udp_opening_(owner) == 0, "Cancelled opening retained a client or setup slot");
+                test_access::DatagramForwarder_udp_opening_(owner) == 0, "Cancelled opening retained a client or setup slot");
+    require(live == 1, "A retained UDP session released its slot before the last reference drained");
+    waiting.reset();
+    require(live == 0, "A drained UDP session retained its slot");
 
     co_await a.async_send(asio::buffer(first), asio::use_awaitable);
     const auto sa = co_await attach(owner, *peer, route, node, 100);
     auto held = sessions.at(sa.request);
+    auto &held_sockets = test_access::DatagramSession_sockets(dynamic_cast<DatagramSession &>(*held));
+    check_udp_buffer(held_sockets.transfer, 512 * 1024);
     for (int i = 0; i < 3; ++i)
         co_await a.async_send(asio::buffer(dropped), asio::use_awaitable);
     co_await pause(10ms);
-    require(std::get<1>(test_access::AgentSession_data(*held)).first_packet == first,
+    require(held_sockets.first_packet == first,
             "Opening datagrams replaced the first packet");
     ready(owner, route, sa);
     co_await forwarded(node, sa, first);
     co_await no_packet(node);
-    require(!std::get<1>(test_access::AgentSession_data(*held)).first_packet,
+    require(!held_sockets.first_packet,
             "First packet was retained after successful forwarding");
 
     // Empty first packet and an independent client both create their own associations.
     const BytesBuf empty;
     co_await b.async_send(asio::buffer(empty), asio::use_awaitable);
     const auto sb = co_await attach(owner, *peer, route, node, 200);
-    owner.relay_message(route, CtrlCommand::RelayError,
+    owner.relay_message(route, CtrlCommand::RelayError, RelayProtocol::Udp,
                         njson{{"request_id", 99999U}, {"uuid", sb.uuid}, {"reason", "unrelated"}});
     ready(owner, route, sb);
     co_await forwarded(node, sb, empty);
@@ -246,18 +282,24 @@ asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asi
     co_await oversized.async_send(asio::buffer(first), asio::use_awaitable);
     co_await forwarded(node, se, first);
 
-    // Shared capacity rejects new clients without disturbing an existing association.
-    for (std::uint64_t id = 10000; sessions.size() < 1000; ++id)
-        sessions.emplace(id, held); // Represent capacity already owned by other business tasks.
+    // Fill the UDP worker without disturbing existing associations.
+    const auto previous = sessions.size();
+    std::vector<std::shared_ptr<DatagramSession>> held_slots;
+    for (std::size_t i = live; i < 250; ++i)
+    {
+        auto start = test_access::Forwarder_prepare_consumer(owner, service);
+        require(start.has_value(), "UDP capacity exhausted before 250 sessions");
+        held_slots.push_back(std::make_shared<DatagramSession>(owner, std::move(*start)));
+    }
     udp::socket full(transfer, udp::v4());
     full.connect(a.remote_endpoint());
     co_await full.async_send(asio::buffer(first), asio::use_awaitable);
     co_await pause(10ms);
-    require(sessions.size() == 1000 && !forwards[1].clients.contains(full.local_endpoint()),
+    require(sessions.size() == previous && !forwards[1].clients.contains(full.local_endpoint()),
             "Capacity exhaustion allocated a new UDP association");
     co_await a.async_send(asio::buffer(dropped), asio::use_awaitable);
     co_await forwarded(node, sd, dropped);
-    std::erase_if(sessions, [](const auto &entry) { return entry.first >= 10000; });
+    held_slots.clear();
 
     // A shared setup capacity gates new clients across forwards; ready sessions do not consume it.
     udp::socket opening(transfer, udp::v4());
@@ -265,7 +307,7 @@ asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asi
     co_await opening.async_send(asio::buffer(first), asio::use_awaitable);
     const auto sf = co_await attach(owner, *peer, route, node, 600);
     // Represent 99 other opening business tasks; together with sf this fills the fixed 100 slots.
-    auto &opening_count = test_access::Forwarder_udp_opening_(owner);
+    auto &opening_count = test_access::DatagramForwarder_udp_opening_(owner);
     require(opening_count == 1, "Ready sessions consumed opening capacity");
     opening_count += 99;
     udp::socket limited(transfer, udp::v4());
@@ -276,10 +318,10 @@ asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asi
     co_await a.async_send(asio::buffer(dropped), asio::use_awaitable);
     co_await forwarded(node, sd, dropped);
     auto failed = sessions.at(sf.request);
-    owner.relay_message(route, CtrlCommand::RelayError, njson{{"request_id", sf.request}, {"reason", "test failure"}});
+    owner.relay_message(route, CtrlCommand::RelayError, RelayProtocol::Udp, njson{{"request_id", sf.request}, {"reason", "test failure"}});
     co_await pause(10ms);
     require(!sessions.contains(sf.request) && !forwards[1].clients.contains(opening.local_endpoint()) &&
-                !std::get<1>(test_access::AgentSession_data(*failed)).first_packet,
+                !test_access::DatagramSession_sockets(dynamic_cast<DatagramSession &>(*failed)).first_packet,
             "Failed establishment retained its first packet or association");
     ready(owner, route, sf); // Late readiness must not restore the old association.
     require(!sessions.contains(sf.request), "Late ready revived a failed association");
@@ -346,12 +388,12 @@ asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asi
         co_await limited.async_send(asio::buffer(dropped), asio::use_awaitable);
     }
     co_await pause(100ms);
-    require(!sessions.contains(timeout.request) && !std::get<1>(test_access::AgentSession_data(*timed)).first_packet &&
+    require(!sessions.contains(timeout.request) && !test_access::DatagramSession_sockets(dynamic_cast<DatagramSession &>(*timed)).first_packet &&
                 !test_access::AgentSession_reason(*timed).empty(), "Local packets renewed the establishment deadline");
     owner.set_service(service, "other-node");
     for (const auto &[id, session] : sessions)
         require(!test_access::AgentSession_reason(*session).empty(), "Service migration left old sessions alive");
-    owner.control_disconnected();
+    owner.control_disconnected(route.generation);
     owner.stop();
     owner.stop();
     for (;;)
@@ -388,13 +430,15 @@ int main()
         client_ssl.load_verify_file((data / "tls_channel_test_ca.pem").string());
         client_ssl.use_certificate_chain_file((data / "tls_channel_test_client.pem").string());
         client_ssl.use_private_key_file((data / "tls_channel_test_client.key").string(), asio::ssl::context::pem);
-        asio::io_context control(1), transfer(1);
+        asio::io_context control(1);
+        asio::io_context tcp_io(1);
+        asio::io_context transfer(1);
         AgentConfig config;
         config.udp_idle_timeout = 400ms;
         config.relay_open_timeout = 300ms;
         config.forwards = {{"udp-test", "127.0.0.1", 0, RelayProtocol::Udp},
                            {"udp-test", "127.0.0.1", 0, RelayProtocol::Udp}};
-        RelayAgent agent(control, transfer, client_ssl, config);
+        RelayAgent agent(control, tcp_io, transfer, client_ssl, config);
         auto result = asio::co_spawn(transfer, exercise(agent, control, transfer, server_ssl, client_ssl), asio::use_future);
         const auto deadline = std::chrono::steady_clock::now() + 8s;
         while (result.wait_for(0ms) != std::future_status::ready)
@@ -408,14 +452,15 @@ int main()
         result.get();
         transfer.restart();
         transfer.run();
-        auto &owner = test_access::RelayAgent_forwarder_(agent);
-        const auto &forwards = test_access::Forwarder_datagram_forwards_(owner);
-        require(test_access::Forwarder_relays_(owner).empty() && forwards[0].clients.empty() && forwards[1].clients.empty(),
+        auto &owner = test_access::RelayAgent_datagrams_(agent);
+        const auto &forwards = test_access::DatagramForwarder_datagram_forwards_(owner);
+        require(test_access::Forwarder_relays_(owner).empty() && test_access::Forwarder_live_sessions_(owner) == 0 &&
+                    forwards[0].clients.empty() && forwards[1].clients.empty(),
                 "Shutdown did not drain UDP resources");
 
         // Stop before the expiry coroutine starts must also drain without waiting for its timer.
         config.udp_idle_timeout = 60s;
-        Forwarder second(agent, transfer.get_executor(), client_ssl, config);
+        DatagramForwarder second(agent, transfer.get_executor(), client_ssl, config);
         transfer.restart();
         second.start();
         second.stop();

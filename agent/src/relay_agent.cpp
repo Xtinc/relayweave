@@ -1,7 +1,9 @@
 #include "relay_agent.h"
 #include "config_check.h"
 #include <algorithm>
+#include <exception>
 #include <future>
+#include <stdexcept>
 #include <unordered_set>
 #include <utility>
 
@@ -191,18 +193,33 @@ AgentConfig load_agent_config(const std::filesystem::path &path)
     return result;
 }
 
-RelayAgent::RelayAgent(asio::io_context &control_io, asio::io_context &transfer_io, asio::ssl::context &ssl_context,
-                       AgentConfig config)
+RelayAgent::RelayAgent(asio::io_context &control_io, asio::io_context &tcp_io, asio::io_context &udp_io,
+                       asio::ssl::context &ssl_context, AgentConfig config)
     : control_executor_(control_io.get_executor()), config_(std::move(config)),
       routing_(control_io, config_),
       connection_(control_executor_, ssl_context, config_),
-      forwarder_(*this, transfer_io.get_executor(), ssl_context, config_),
-      control_(control_executor_, config_, connection_, routing_, forwarder_)
+      revocations_(std::make_shared<Revocations>(config_.revoked_file, config_.implicit_cache)),
+      streams_(*this, tcp_io.get_executor(), ssl_context, config_),
+      datagrams_(*this, udp_io.get_executor(), ssl_context, config_),
+      control_(control_executor_, config_, connection_, routing_, streams_, datagrams_, revocations_)
 {
-    if (&control_io == &transfer_io)
+    if (&control_io == &tcp_io || &control_io == &udp_io || &tcp_io == &udp_io)
     {
         throw std::invalid_argument("Control and transfer channels require distinct io_context instances");
     }
+}
+
+std::uint64_t RelayAgent::allocate_relay_request()
+{
+    auto id = next_relay_request_.load(std::memory_order_relaxed);
+    while (id != 0)
+    {
+        if (next_relay_request_.compare_exchange_weak(id, id + 1, std::memory_order_relaxed))
+        {
+            return id;
+        }
+    }
+    throw std::overflow_error("Agent relay request IDs exhausted");
 }
 
 void RelayAgent::start()
@@ -213,27 +230,76 @@ void RelayAgent::start()
         return;
     }
     state_ = State::Running;
-    forwarder_.start();
+    streams_.start();
+    datagrams_.start();
     connection_.start(control_);
     control_.start();
 }
 
+namespace
+{
+void try_cleanup(std::exception_ptr &failure, auto &&action) noexcept
+{
+    try
+    {
+        action();
+    }
+    catch (...)
+    {
+        if (!failure)
+            failure = std::current_exception();
+    }
+}
+} // namespace
+
 void RelayAgent::stop()
 {
-    if (state_ != State::Running)
+    if (state_ == State::Created || state_ == State::Stopped)
     {
         state_ = State::Stopped;
         return;
     }
     PROXY_INFO_PRINT("Agent stopping");
-    auto control_stop = asio::post(control_executor_, asio::use_future([this] {
-        control_.stop();
-        connection_.stop();
-        routing_.stop();
-    }));
-    asio::post(forwarder_.executor(), asio::use_future([this] { forwarder_.stop(); })).get();
-    control_stop.get();
+    std::exception_ptr failure;
+    std::future<void> control_stop;
+    std::future<void> tcp_stop;
+    std::future<void> udp_stop;
+    try_cleanup(failure, [&] {
+        control_stop = asio::post(control_executor_, asio::use_future([this] {
+            std::exception_ptr error;
+            try_cleanup(error, [&] { control_.stop(); });
+            try_cleanup(error, [&] { connection_.stop(); });
+            try_cleanup(error, [&] { routing_.stop(); });
+            if (error)
+                std::rethrow_exception(error);
+        }));
+    });
+    try_cleanup(failure, [&] { tcp_stop = asio::post(streams_.executor(), asio::use_future([this] { streams_.stop(); })); });
+    try_cleanup(failure, [&] { udp_stop = asio::post(datagrams_.executor(), asio::use_future([this] { datagrams_.stop(); })); });
+    for (auto *task : {&tcp_stop, &udp_stop, &control_stop})
+    {
+        if (task->valid())
+        {
+            try_cleanup(failure, [task] { task->get(); });
+        }
+    }
+    if (failure)
+    {
+        state_ = State::StopFailed;
+        std::rethrow_exception(failure);
+    }
     state_ = State::Stopped;
+}
+
+bool RelayAgent::stop_for_exit(std::exception_ptr &failure) noexcept
+{
+    for (int attempt = 0; attempt < 2; ++attempt)
+    {
+        try_cleanup(failure, [this] { stop(); });
+        if (state_ == State::Stopped)
+            return true;
+    }
+    return false;
 }
 
 asio::awaitable<RelaySelection> RelayAgent::select_relay(ServiceKey service, std::string destination,
@@ -243,4 +309,19 @@ asio::awaitable<RelaySelection> RelayAgent::select_relay(ServiceKey service, std
     return asio::co_spawn(control_executor_,
                           control_.select_relay(std::move(service), std::move(destination), deadline, std::move(path)),
                           asio::use_awaitable);
+}
+
+void RelayAgent::recheck_service(std::uint64_t generation, ServiceKey service, std::string destination)
+{
+    asio::post(control_executor_, [this, generation, service = std::move(service), destination = std::move(destination)] {
+        control_.recheck_service(generation, service, destination);
+    });
+}
+
+void RelayAgent::service_failed(std::uint64_t generation, ServiceKey service, std::string destination, std::string reason)
+{
+    asio::post(control_executor_, [this, generation, service = std::move(service),
+                                   destination = std::move(destination), reason = std::move(reason)] {
+        control_.service_failed(generation, service, destination, reason);
+    });
 }

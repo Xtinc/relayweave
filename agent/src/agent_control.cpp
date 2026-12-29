@@ -2,12 +2,16 @@
 #include "agent_routing.h"
 #include "forwarder.h"
 #include "node_connection.h"
+#include <asio/experimental/parallel_group.hpp>
+#include <limits>
 
 static constexpr auto maintenance_interval = std::chrono::seconds(5);
 
 AgentControl::AgentControl(asio::any_io_executor control_executor, const AgentConfig &config,
-                           NodeConnection &connection, AgentRouting &routing, Forwarder &forwarder)
-    : control_executor_(std::move(control_executor)), config_(config), routing_(routing), forwarder_(forwarder),
+                           NodeConnection &connection, AgentRouting &routing, Forwarder &streams,
+                           Forwarder &datagrams, std::shared_ptr<const Revocations> &policy)
+    : control_executor_(std::move(control_executor)), config_(config), routing_(routing), streams_(streams),
+      datagrams_(datagrams), policy_(policy),
       connection_(connection), discovery_timer_(control_executor_),
       registration_timer_(control_executor_, Clock::time_point::max())
 {
@@ -41,14 +45,21 @@ void AgentControl::stop()
 
 asio::awaitable<void> AgentControl::discovery_loop()
 {
-    auto next_poll = Clock::now() + maintenance_interval;
+    auto next_topology = Clock::now() + maintenance_interval;
+    auto next_poll = next_topology;
     while (running_)
     {
         const auto now = Clock::now();
         if (now >= next_poll)
         {
-            next_poll = now + maintenance_interval;
-            poll_discovery();
+            // A lookup just before maintenance must keep its full reply window.
+            const bool query_topology = now >= next_topology;
+            const auto next_lookup = poll_discovery(query_topology);
+            if (query_topology)
+            {
+                next_topology = Clock::now() + maintenance_interval;
+            }
+            next_poll = std::min(next_topology, next_lookup);
         }
 
         // Producers sample only the primary. Only consumers query topology and services.
@@ -73,24 +84,32 @@ asio::awaitable<void> AgentControl::discovery_loop()
     }
 }
 
-void AgentControl::poll_discovery()
+AgentControl::Clock::time_point AgentControl::poll_discovery(bool query_topology)
 {
+    auto next_lookup = Clock::time_point::max();
     if (config_.forwards.empty() || !connection_.ready())
-        return;
+        return next_lookup;
 
+    const auto now = Clock::now();
     for (auto &[service, location] : service_locations_)
     {
-        if (location.node.empty())
-            request_location(service, location);
+        if ((location.node.empty() || location.request) && now >= location.recheck_after)
+        {
+            request_location(service, location, now);
+        }
+        if (location.request)
+        {
+            next_lookup = std::min(next_lookup, location.recheck_after);
+        }
     }
 
-    const auto now = AgentRouting::Clock::now();
-    if (!routing_.request_pending(now))
+    if (query_topology && !routing_.request_pending(now))
     {
         const auto request = allocate_request_id(next_request_id_);
         routing_.begin_request(request, now);
         connection_.send(CtrlMessage{CtrlCommand::TopologyQuery, njson{{"request_id", request}}});
     }
+    return next_lookup;
 }
 
 void AgentControl::update_probe_targets()
@@ -231,7 +250,39 @@ void AgentControl::registration_result(const njson &params, Clock::time_point no
 
 asio::awaitable<void> AgentControl::apply_revocations(const njson &policy)
 {
-    return asio::co_spawn(forwarder_.executor(), forwarder_.apply_revocations(policy), asio::use_awaitable);
+    const auto generation = connection_.generation();
+    auto next = std::make_shared<Revocations>(*policy_);
+    if (next->apply(policy, config_.revoked_file))
+    {
+        policy_ = std::move(next);
+    }
+
+    const auto [order, tcp_error, tcp_version, udp_error, udp_version] =
+        co_await asio::experimental::make_parallel_group(
+            asio::co_spawn(streams_.executor(), streams_.apply_revocations(generation, policy_), asio::deferred),
+            asio::co_spawn(datagrams_.executor(), datagrams_.apply_revocations(generation, policy_), asio::deferred))
+            .async_wait(asio::experimental::wait_for_all(), asio::use_awaitable);
+    if (!running_ || generation != connection_.generation())
+    {
+        throw asio::system_error(asio::error::operation_aborted);
+    }
+    if (tcp_error)
+    {
+        std::rethrow_exception(tcp_error);
+    }
+    if (udp_error)
+    {
+        std::rethrow_exception(udp_error);
+    }
+    if (tcp_version != policy_->version() || udp_version != policy_->version())
+    {
+        throw std::runtime_error("incomplete revocation update");
+    }
+}
+
+Forwarder &AgentControl::transport(RelayProtocol protocol) const
+{
+    return is_datagram(protocol) ? datagrams_ : streams_;
 }
 
 void AgentControl::connection_ready()
@@ -240,13 +291,17 @@ void AgentControl::connection_ready()
         registrations_.emplace(ServiceKey{service.name, service.protocol}, Clock::time_point::max());
     send_registration(Clock::now());
     update_probe_targets();
-    poll_discovery();
+    poll_discovery(true);
 }
 
 void AgentControl::connection_closed()
 {
     clear_registration();
-    asio::post(forwarder_.executor(), [&forwarder = forwarder_] { forwarder.control_disconnected(); });
+    const auto generation = connection_.generation();
+    for (auto *forwarder : {&streams_, &datagrams_})
+    {
+        asio::post(forwarder->executor(), [forwarder, generation] { forwarder->control_disconnected(generation); });
+    }
     routing_.invalidate_snapshot();
     discovery_timer_.cancel();
     for (auto &[service, location] : service_locations_)
@@ -255,14 +310,71 @@ void AgentControl::connection_closed()
     }
 }
 
-void AgentControl::request_location(const ServiceKey &service, ServiceLocation &location)
+void AgentControl::request_location(const ServiceKey &service, ServiceLocation &location, Clock::time_point now)
 {
-    location = {};
+    location.recheck_after = now + maintenance_interval;
     location.request = allocate_request_id(next_request_id_);
     connection_.send(CtrlMessage{CtrlCommand::ServiceLookup,
                                  njson{{"request_id", location.request},
                                        {"service", service.service},
                                        {"protocol", relay_protocol_name(service.protocol)}}});
+}
+
+AgentControl::ServiceLocation *AgentControl::current_location(std::uint64_t generation, const ServiceKey &service,
+                                                             const std::string &destination)
+{
+    if (!running_ || !connection_.ready() || generation != connection_.generation() || destination.empty())
+    {
+        return nullptr;
+    }
+    const auto found = service_locations_.find(service);
+    return found != service_locations_.end() && found->second.node == destination ? &found->second : nullptr;
+}
+
+void AgentControl::recheck_service(std::uint64_t generation, const ServiceKey &service, const std::string &destination)
+{
+    auto *location = current_location(generation, service, destination);
+    if (!location || location->request || Clock::now() < location->recheck_after)
+    {
+        return;
+    }
+    request_location(service, *location);
+}
+
+bool AgentControl::update_service_address(ServiceLocation &location, std::uint64_t request, const std::string &address)
+{
+    // A newly located service can join a Node whose other lookup completed first.
+    // Request IDs are allocated in send order on control_io and skip zero on wrap.
+    if (!location.address_request)
+    {
+        for (const auto &[_, other] : service_locations_)
+        {
+            if (other.node == location.node && other.address_request)
+            {
+                location.address = other.address;
+                location.address_request = other.address_request;
+                break;
+            }
+        }
+    }
+    if (location.address_request && request - location.address_request > std::numeric_limits<std::uint64_t>::max() / 2)
+    {
+        return false;
+    }
+
+    // Advance the ordering even if the address is unchanged. Leave each service's
+    // pending request and cooldown intact, including those of the other transport.
+    const bool changed = location.address != address;
+    for (auto &[_, other] : service_locations_)
+    {
+        if (other.node == location.node)
+        {
+            other.address_request = request;
+            if (changed)
+                other.address = address;
+        }
+    }
+    return changed;
 }
 
 void AgentControl::locate_service(const njson &params)
@@ -276,15 +388,55 @@ void AgentControl::locate_service(const njson &params)
     }
     auto node = config::required_string(params, "node_id", "service.located");
     auto addresses = NodeAddress::from_params(params, "service.located");
-    desired->second = ServiceLocation{0, node, addresses.address_for(config_.network_label)};
+    auto &location = desired->second;
+    const auto &address = addresses.address_for(config_.network_label);
+    const bool moved = location.node != node;
+    if (moved)
+    {
+        location = ServiceLocation{0, node, {}};
+    }
+    location.request = 0;
+    const bool address_changed = update_service_address(location, request, address);
+    if (!moved)
+    {
+        if (address_changed)
+        {
+            update_probe_targets();
+        }
+        return;
+    }
     PROXY_INFO_PRINT("Service located service=%s/%s -> %s@%s", service.service.c_str(),
                      relay_protocol_name(service.protocol).data(), node.c_str(),
-                     desired->second.address.c_str());
+                     location.address.c_str());
     update_probe_targets();
-    asio::post(forwarder_.executor(),
-               [&forwarder = forwarder_, service = std::move(service), node = std::move(node)]() mutable {
-                   forwarder.set_service(std::move(service), std::move(node));
-               });
+    auto &forwarder = transport(service.protocol);
+    asio::post(forwarder.executor(), [&forwarder, generation = connection_.generation(),
+                                      service = std::move(service), node = std::move(node)]() mutable {
+        if (generation == forwarder.generation())
+        {
+            forwarder.set_service(std::move(service), std::move(node));
+        }
+    });
+}
+
+void AgentControl::service_failed(std::uint64_t generation, const ServiceKey &service,
+                                  const std::string &destination, const std::string &reason)
+{
+    auto *location = current_location(generation, service, destination);
+    if (!location)
+    {
+        return;
+    }
+    *location = {};
+    request_location(service, *location);
+    update_probe_targets();
+    auto &forwarder = transport(service.protocol);
+    asio::post(forwarder.executor(), [&forwarder, generation, service, reason] {
+        if (generation == forwarder.generation())
+        {
+            forwarder.clear_service(service, reason);
+        }
+    });
 }
 
 void AgentControl::handle_control_message(CtrlCommand command, CtrlMessage message)
@@ -292,35 +444,18 @@ void AgentControl::handle_control_message(CtrlCommand command, CtrlMessage messa
     const auto &params = config::message_params(message);
     switch (command)
     {
-    case CtrlCommand::RelayError: {
-        const auto reason = config::optional_string(params, "reason", "relay failed");
-        if (reason == relay_service_unavailable || reason == relay_protocol_mismatch)
-        {
-            const ServiceKey service{config::message_service(params), config::message_protocol(params)};
-            const auto destination = service_locations_.find(service);
-            const auto failed_destination =
-                config::optional_string(params, "destination", params.at("node_id").get<std::string>());
-            if (destination != service_locations_.end() && destination->second.node == failed_destination)
-            {
-                request_location(service, destination->second);
-                update_probe_targets();
-                asio::post(forwarder_.executor(), [&forwarder = forwarder_, service, reason] {
-                    forwarder.clear_service(service, reason);
-                });
-            }
-        }
-        [[fallthrough]];
-    }
+    case CtrlCommand::RelayError:
     case CtrlCommand::RelayOffer:
     case CtrlCommand::RelayOpened:
     case CtrlCommand::RelayReady:
     case CtrlCommand::RelayClosed: {
-        auto route = connection_.route();
-        route.node = params.at("node_id").get<std::string>();
-        asio::post(forwarder_.executor(),
-                   [&forwarder = forwarder_, route = std::move(route), command, params = std::move(*message.params)] {
-                       forwarder.relay_message(route, command, params);
-                   });
+        auto route = connection_.route(config::required_string(params, "node_id", message.command));
+        const auto protocol = config::required_protocol(params, message.command);
+        auto &forwarder = transport(protocol);
+        asio::post(forwarder.executor(), [&forwarder, route = std::move(route), command, protocol,
+                                          params = std::move(*message.params)] {
+            forwarder.relay_message(route, command, protocol, params);
+        });
         return;
     }
 
@@ -329,23 +464,36 @@ void AgentControl::handle_control_message(CtrlCommand command, CtrlMessage messa
         {
             const auto actions = routing_.accept_snapshot(params, AgentRouting::Clock::now(), connection_.node_id());
             if (!actions)
+            {
                 return;
+            }
             if (actions->refresh_probes)
+            {
                 discovery_timer_.cancel();
+            }
             if (actions->revalidate_sessions)
             {
                 auto nodes = routing_.members();
+                const auto now = Clock::now();
                 for (auto &[service, location] : service_locations_)
                 {
                     if (!location.node.empty() && !nodes.contains(location.node))
                     {
-                        request_location(service, location);
+                        location = {};
+                        request_location(service, location, now);
                     }
                 }
-                asio::post(forwarder_.executor(),
-                           [&forwarder = forwarder_, nodes = std::move(nodes), epoch = routing_.epoch()] {
-                               forwarder.retain_nodes(nodes, epoch);
-                           });
+                auto members = std::make_shared<const std::unordered_set<std::string>>(std::move(nodes));
+                const auto generation = connection_.generation();
+                for (auto *forwarder : {&streams_, &datagrams_})
+                {
+                    asio::post(forwarder->executor(), [forwarder, members, generation, epoch = routing_.epoch()] {
+                        if (generation == forwarder->generation())
+                        {
+                            forwarder->retain_nodes(*members, epoch);
+                        }
+                    });
+                }
             }
         }
         catch (const std::exception &exception)
@@ -389,7 +537,6 @@ asio::awaitable<RelaySelection> AgentControl::select_relay(ServiceKey service, s
         throw std::runtime_error("primary control unavailable");
     }
     auto path = routing_.select_path(service, destination, configured_path);
-    auto route = primary.route();
-    route.node = path.size() > 1 ? path.front() : destination;
+    auto route = primary.route(path.size() > 1 ? path.front() : std::move(destination));
     co_return RelaySelection{std::move(route), std::move(path), routing_.epoch()};
 }

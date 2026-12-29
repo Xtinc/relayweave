@@ -42,10 +42,13 @@ class NodeConnection
      * @return Borrowed Node ID, possibly empty before primary identification.
      */
     const std::string &node_id() const noexcept;
+    std::uint64_t generation() const noexcept { return generation_; }
     /** @brief Copy the primary control route on control_io.
      * @return Identified Node and weak primary control channel.
      */
-    ServerRoute route() const;
+    ServerRoute route() const { return route(node_id_); }
+    /** @brief Address the given business Node through the current primary. */
+    ServerRoute route(std::string node) const;
     /** @brief Borrow the primary Node address selected for this Agent's label on control_io.
      * @return Selected address while ready(); valid until the next identification. */
     const std::string &address() const noexcept { return address_; }
@@ -67,6 +70,7 @@ class NodeConnection
     asio::ip::tcp::resolver resolver_;
     asio::ip::tcp::socket socket_;
     asio::steady_timer retry_;
+    std::uint64_t generation_ = 0;
     bool running_ = true;
     bool connected_ = false;
 };

@@ -62,6 +62,11 @@ void NodeSession::cancel(std::string stage, std::string reason)
     cancellation_.emit(asio::cancellation_type::all);
 }
 
+njson NodeSession::endpoint_params() const
+{
+    return njson{{"uuid", uuid()}, {"protocol", relay_protocol_name(protocol_)}};
+}
+
 RelayProtocol NodeSession::protocol() const noexcept
 {
     return protocol_;
@@ -161,7 +166,6 @@ asio::awaitable<void> SingleSession::run()
             notify_consumer();
             auto offer = endpoint_.producer.to_params(protocol_);
             offer["service"] = service_;
-            offer["protocol"] = relay_protocol_name(protocol_);
             send_agent(producer_, CtrlMessage(CtrlCommand::RelayOffer, std::move(offer)));
             stage_ = "prepare";
             udp_limits_ = co_await transfer_.prepared();
@@ -261,7 +265,7 @@ void SingleSession::notify_consumer() const
 
 void SingleSession::ready_agents() const
 {
-    njson values{{"uuid", uuid()}};
+    auto values = endpoint_params();
     udp_limits_.write(values);
     send_agent(consumer_, CtrlMessage(CtrlCommand::RelayReady, values));
     if (producer_ != consumer_)
@@ -284,7 +288,8 @@ void SingleSession::close_agents() const
     {
         return;
     }
-    njson values{{"uuid", uuid()}, {"reason", *close_reason_}};
+    auto values = endpoint_params();
+    values["reason"] = *close_reason_;
     if (progress_ == Progress::Ready && consumer_)
     {
         node_.send_relay(consumer_, CtrlMessage(CtrlCommand::RelayClosed, values));
@@ -558,14 +563,13 @@ void MultiSession::notify_agents() const
     else
     {
         values["service"] = service_;
-        values["protocol"] = relay_protocol_name(protocol_);
     }
     send_agent(agent_, CtrlMessage(ingress_ ? CtrlCommand::RelayOpened : CtrlCommand::RelayOffer, std::move(values)));
 }
 
 void MultiSession::ready_agents() const
 {
-    njson values{{"uuid", uuid()}};
+    auto values = endpoint_params();
     udp_limits_.write(values);
     send_agent(agent_, CtrlMessage(CtrlCommand::RelayReady, std::move(values)));
 }
@@ -581,8 +585,10 @@ void MultiSession::close_agents() const
         node_.send_relay_error(agent_, request_id_, service_, protocol_, *close_reason_, stage_, path_.back());
         return;
     }
-    node_.send_relay(agent_, CtrlMessage(CtrlCommand::RelayClosed,
-                                        njson{{"uuid", uuid()}, {"stage", stage_}, {"reason", *close_reason_}}));
+    auto values = endpoint_params();
+    values["stage"] = stage_;
+    values["reason"] = *close_reason_;
+    node_.send_relay(agent_, CtrlMessage(CtrlCommand::RelayClosed, std::move(values)));
 }
 
 void MultiSession::send_peer(CtrlCommand command, njson params) const

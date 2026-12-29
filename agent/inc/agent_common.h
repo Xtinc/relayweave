@@ -6,12 +6,18 @@
 #include <functional>
 #include <type_traits>
 
-/** @brief Allocate a nonzero request ID from the calling executor's own sequence. */
+/**
+ * @brief Allocate a nonzero request ID for control-plane registration or discovery.
+ * @param next Next ID owned by the control executor.
+ * @return Current ID, skipping zero at wraparound.
+ */
 inline std::uint64_t allocate_request_id(std::uint64_t &next)
 {
     const auto id = next++;
     if (next == 0)
+    {
         next = 1;
+    }
     return id;
 }
 
@@ -41,6 +47,7 @@ struct ServerRoute
 {
     std::weak_ptr<TLSChannel> channel;
     std::string node;
+    std::uint64_t generation = 0;
 };
 
 /** @brief Carry one selected path, epoch, and primary reply route into a consumer session. */

@@ -37,9 +37,9 @@ relayweave-dashboard_<upstream-version>-<debian-release>_all.deb
 例如：
 
 ```text
-relayweave-node_1.1.0-3_arm64.deb
-relayweave-agent_1.1.0-3_arm64.deb
-relayweave-proxy_1.1.0-3_arm64.deb
+relayweave-node_1.1.1-3_arm64.deb
+relayweave-agent_1.1.1-3_arm64.deb
+relayweave-proxy_1.1.1-3_arm64.deb
 ```
 
 版本来源只有两处：
@@ -132,14 +132,14 @@ Linux 上 GCC 的 `libstdc++` 和 `libgcc` 也被静态链接，glibc 等其他�
 
 | 文件示例 | 单层组件目录内的文件（动态模式另含两个 OpenSSL DLL） |
 |---|---|
-| `relayweave-node_1.1.0_windows_amd64.zip` | `relayweave-node.exe`、`node.json`、`node.slave.example.json`、`revoked.example.json`、空 `certs/` |
-| `relayweave-agent_1.1.0_windows_amd64.zip` | `relayweave-agent.exe`、`agent.json`、三份角色示例、`revoked.example.json`、`start-agent.ps1`、空 `certs/` |
-| `relayweave-proxy_1.1.0_windows_amd64.zip` | `relayweave-proxy.exe`、`proxy.json` |
+| `relayweave-node_1.1.1_windows_amd64.zip` | `relayweave-node.exe`、`node.json`、`node.slave.example.json`、`revoked.example.json`、空 `certs/` |
+| `relayweave-agent_1.1.1_windows_amd64.zip` | `relayweave-agent.exe`、`agent.json`、三份角色示例、`revoked.example.json`、`start-agent.ps1`、空 `certs/` |
+| `relayweave-proxy_1.1.1_windows_amd64.zip` | `relayweave-proxy.exe`、`proxy.json` |
 
 Dashboard 保留 Python 源码和 Linux Deb 部署方式。Windows 软件 ZIP 不含证书、私钥或服务注册脚本。下面以 Agent 首次安装为例，先将软件包和签发端的 `deploy/agent-exit-a.zip` 传到本机，仅允许受信任的账户访问含私钥的压缩包和解压目录。
 
 ```powershell
-Expand-Archive .\relayweave-agent_1.1.0_windows_amd64.zip -DestinationPath .
+Expand-Archive .\relayweave-agent_1.1.1_windows_amd64.zip -DestinationPath .
 Expand-Archive .\agent-exit-a.zip -DestinationPath .\relayweave-agent\certs
 notepad .\relayweave-agent\agent.json
 .\relayweave-agent\relayweave-agent.exe .\relayweave-agent\agent.json
@@ -253,9 +253,9 @@ grep 'Max open files' "/proc/$pid/limits"
 使用 `apt` 安装本地包，让它同时解析共享库依赖：
 
 ```console
-sudo apt install ./build-package/packages/relayweave-node_1.1.0-3_arm64.deb
-sudo apt install ./build-package/packages/relayweave-agent_1.1.0-3_arm64.deb
-sudo apt install ./build-package/packages/relayweave-proxy_1.1.0-3_arm64.deb
+sudo apt install ./build-package/packages/relayweave-node_1.1.1-3_arm64.deb
+sudo apt install ./build-package/packages/relayweave-agent_1.1.1-3_arm64.deb
+sudo apt install ./build-package/packages/relayweave-proxy_1.1.1-3_arm64.deb
 ```
 
 只安装当前主机需要的角色；应用代理通常与发布该代理服务的 Agent 安装在同一台远端主机。仅发布 TCP/TLS 入口时可使用 HTTP 和 SOCKS5 CONNECT。UDP ASSOCIATE 的动态端口与来源要求见[代理设计](SOCKS5代理设计.md#使用方式)。
@@ -374,14 +374,34 @@ sudo python3 scripts/configure_tcp.py --restore /var/backups/relayweave/tcp/<备
 
 更换默认拥塞算法后，重新启动 benchmark 或 Node 进程以重建监听 socket 和 TCP 连接；已有连接不会自动切换算法。应用可自行设置 socket 参数，覆盖系统默认值。该脚本由管理员手动执行，安装包不自动修改系统网络参数。
 
+### 5.2 Linux UDP 接收缓冲
+
+首次部署或升级到 1.1.1 时，在 Node 和 Agent 实际运行的环境中检查以下两项。
+
+```sh
+sysctl net.core.rmem_max
+sysctl net.core.rmem_default
+```
+
+| 主机角色 | 建议 `net.core.rmem_max` 下限（B） | 正常的 Linux `SO_RCVBUF` 回读 |
+|---|---:|---|
+| Node，含 Node 与 Agent 同机 | 2097152 | Node 4 MiB，Agent 1 MiB |
+| 仅 Agent | 524288 | Agent 1 MiB |
+
+`rmem_max` 限制每个 socket 可申请的接收缓冲，多个角色同机时取最大申请值。Linux 对获准值加倍记账。若上限为 212992 B，两种申请通常都只能回读 425984 B。`rmem_default` 是未显式设置时的默认值，无需随申请上限一起调大。
+
+程序按角色分别限频记录生效、受限和系统调用错误。`[INF] ... SO_RCVBUF limited` 表示内核截小了请求，程序继续运行，突发时可能更易丢包。`[ERR]` 中的 `set_error` 或 `get_error` 是实际调用错误码。若上限不足，由管理员按内存预算调整，保留已有更高值，重新打开相关 socket 后核对日志。安装包不自动修改宿主机内核参数。512 MiB 可用内存主机还需核算积压时的[内核队列开销](Agent传输线程拆分设计与实施计划.md#23-udp-接收缓冲与内存预算)。
+
 ## 6. 升级
 
-用 `apt install` 安装更高版本或更高 Debian revision 的本地包：
+**1.1.1 升级**　全部 Node 和 Agent 的中继通知都依赖完整的 `protocol` 字段，请成组升级或回退，避免与 1.1.0 混用。Linux 主机先按[第 5.2 节](#52-linux-udp-接收缓冲)检查 UDP 缓冲。
+
+在同一维护窗口先停用相关 Agent 和 Node，在各主机上按角色安装本地包。以下示例采用 1.1.1 默认 Debian revision 3 和 arm64 架构，文件名以实际产物为准。
 
 ```console
-sudo apt install ./relayweave-node_1.1.0-2_arm64.deb
-sudo apt install ./relayweave-agent_1.1.0-2_arm64.deb
-sudo apt install ./relayweave-proxy_1.1.0-2_arm64.deb
+sudo apt install ./relayweave-node_1.1.1-3_arm64.deb
+sudo apt install ./relayweave-agent_1.1.1-3_arm64.deb
+sudo apt install ./relayweave-proxy_1.1.1-3_arm64.deb
 ```
 
 升级行为：
@@ -391,7 +411,7 @@ sudo apt install ./relayweave-proxy_1.1.0-2_arm64.deb
 - 升级或重复安装不重启服务，已有进程继续运行；
 - 原本停止的服务不会因为升级被意外启动；
 - 保留原有开机启动设置，不重新 enable 或 disable 服务；
-- 四个组件是独立包，可以分别升级。
+- 四个组件可分别安装。先确认所有相关 Node 与 Agent 均已切换到配套版本，再启动 Node 和 Agent。回退也按同一范围执行。
 
 软件文件在安装时更新。需要加载新程序和配置时，手动执行 `sudo systemctl restart relayweave-<role>`；也可以等下次开机启动服务，前提是对应服务保持 enabled。`systemctl daemon-reload` 只重新读取 unit 定义，不会重启已有进程。这一策略控制包安装脚本的启停行为，不提供整套文件延迟替换机制。
 
@@ -439,7 +459,7 @@ systemctl --no-pager --full status relayweave-node.service relayweave-agent.serv
 ```console
 sudo relayweave-provision-node --install-certs /secure/relayweave/node-master-1.zip \
   --config /secure/relayweave/config/master-1.json --verify-host proxy.example.com
-sudo apt install ./relayweave-node_1.1.0-3_arm64.deb
+sudo apt install ./relayweave-node_1.1.1-3_arm64.deb
 sudo systemctl restart relayweave-node
 ```
 

@@ -161,10 +161,10 @@ void wait_for_round_trip(asio::io_context &io, std::uint16_t forward_port)
     }
     throw std::runtime_error("Relay did not become ready: " + last_failure);
 }
-} // namespace
-
-int main()
+void exercise_reconnect(bool interrupt_start)
 {
+    struct Interrupted {};
+    TestClusterDataIO agent_udp;
     std::thread control_thread;
     std::thread transfer_thread;
     std::thread server_udp_thread;
@@ -201,25 +201,20 @@ int main()
 
         RelayNode server(control_io, transfer_io, server_udp_io, cluster_data.io, server_context,
                          server_config(control_port, transfer_port));
-        server.start();
         std::optional<RelayNode> replacement;
 
         auto producer_settings = client_config(control_port);
         producer_settings.services.push_back(AgentServiceConfig{"echo", "127.0.0.1", target_port});
-        RelayAgent producer(control_io, transfer_io, producer_context, std::move(producer_settings));
+        RelayAgent producer(control_io, transfer_io, agent_udp.io, producer_context, std::move(producer_settings));
         auto consumer_settings = client_config(control_port);
         consumer_settings.forwards.push_back(AgentForwardConfig{"echo", "127.0.0.1", forward_port});
-        RelayAgent consumer(control_io, transfer_io, consumer_context, std::move(consumer_settings));
-        producer.start();
-        consumer.start();
-
-        control_thread = std::thread([&control_io]() { control_io.run(); });
-        transfer_thread = std::thread([&transfer_io]() { transfer_io.run(); });
-        server_udp_thread = std::thread([&server_udp_io]() { server_udp_io.run(); });
+        RelayAgent consumer(control_io, transfer_io, agent_udp.io, consumer_context, std::move(consumer_settings));
         ScopeGuard thread_cleanup([&]() noexcept {
+            control_io.stop();
             transfer_io.stop();
             server_udp_io.stop();
             cluster_data.io.stop();
+            agent_udp.io.stop();
             if (transfer_thread.joinable())
             {
                 transfer_thread.join();
@@ -229,12 +224,21 @@ int main()
                 server_udp_thread.join();
             }
             cluster_data.join();
-            control_io.stop();
+            agent_udp.join();
             if (control_thread.joinable())
             {
                 control_thread.join();
             }
         });
+        // Simulate partial startup while the fixture's UDP worker is already live.
+        if (interrupt_start)
+            throw Interrupted{};
+        server.start();
+        producer.start();
+        consumer.start();
+        control_thread = std::thread([&control_io]() { control_io.run(); });
+        transfer_thread = std::thread([&transfer_io]() { transfer_io.run(); });
+        server_udp_thread = std::thread([&server_udp_io]() { server_udp_io.run(); });
         wait_for_round_trip(control_io, forward_port);
 
         auto active_relay_result =
@@ -264,9 +268,25 @@ int main()
         server_udp_thread.join();
         transfer_thread.join();
         cluster_data.join();
+        agent_udp.join();
         control_work.reset();
         control_thread.join();
         thread_cleanup.dismiss();
+    }
+    catch (const Interrupted &)
+    {
+        require(agent_udp.io.stopped() && !agent_udp.thread.joinable(),
+                "Exception cleanup left the Agent UDP worker running");
+    }
+}
+} // namespace
+
+int main()
+{
+    try
+    {
+        exercise_reconnect(true);
+        exercise_reconnect(false);
         std::cout << "[PASS] Client forwarding survives control server restart\n";
         return 0;
     }

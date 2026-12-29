@@ -4,7 +4,8 @@
 #include "node_test_config.h"
 #include <thread>
 
-TEST_MEMBER(RelayAgent, forwarder_)
+TEST_MEMBER(RelayAgent, streams_)
+TEST_MEMBER(RelayAgent, datagrams_)
 TEST_MEMBER(Forwarder, service_nodes_)
 TEST_MEMBER(Forwarder, relays_)
 TEST_MEMBER(RelayNode, relay_sessions_)
@@ -200,12 +201,14 @@ struct Business
         Domain packets;
         Domain links;
         Domain producer_control;
-        Domain producer_data;
+        Domain producer_streams;
+        Domain producer_datagrams;
         Domain consumer_control;
-        Domain consumer_data;
+        Domain consumer_streams;
+        Domain consumer_datagrams;
         RelayNode node(master.io, streams.io, packets.io, links.io, server, std::move(config));
-        RelayAgent producer(producer_control.io, producer_data.io, publisher, std::move(publish));
-        RelayAgent consumer(consumer_control.io, consumer_data.io, subscriber, std::move(subscribe));
+        RelayAgent producer(producer_control.io, producer_streams.io, producer_datagrams.io, publisher, std::move(publish));
+        RelayAgent consumer(consumer_control.io, consumer_streams.io, consumer_datagrams.io, subscriber, std::move(subscribe));
         std::exception_ptr failure;
         try
         {
@@ -226,7 +229,8 @@ struct Business
             failure = std::current_exception();
         }
         const std::array controls{&master, &producer_control, &consumer_control};
-        const std::array transfers{&streams, &packets, &links, &producer_data, &consumer_data};
+        const std::array transfers{&streams, &packets, &links, &producer_streams, &producer_datagrams,
+                                   &consumer_streams, &consumer_datagrams};
         std::vector<std::jthread> control_workers;
         ScopeGuard release_control([&] {
             for (auto *domain : controls)
@@ -247,19 +251,27 @@ struct Business
             {
                 std::rethrow_exception(failure);
             }
-            auto &in = test_access::RelayAgent_forwarder_(consumer);
-            auto &out = test_access::RelayAgent_forwarder_(producer);
+            auto &in = test_access::RelayAgent_streams_(consumer);
+            auto &udp_in = test_access::RelayAgent_datagrams_(consumer);
+            auto &out = test_access::RelayAgent_streams_(producer);
+            auto &udp_out = test_access::RelayAgent_datagrams_(producer);
+            const std::array<Forwarder *, 4> managers{&in, &udp_in, &out, &udp_out};
             auto drained = [&]() -> asio::awaitable<void> {
-                co_await asio::co_spawn(consumer_data.io, wait_until([&] { return test_access::Forwarder_relays_(in).empty(); },
-                    "consumer did not drain"), asio::use_awaitable);
-                co_await asio::co_spawn(producer_data.io, wait_until([&] { return test_access::Forwarder_relays_(out).empty(); },
-                    "producer did not drain"), asio::use_awaitable);
+                for (auto *owner : managers)
+                {
+                    co_await asio::co_spawn(owner->executor(), wait_until([owner] {
+                        return test_access::Forwarder_relays_(*owner).empty();
+                    }, "Agent transport did not drain"), asio::use_awaitable);
+                }
                 co_await asio::co_spawn(master.io, wait_until([&] { return test_access::RelayNode_relay_sessions_(node).empty(); },
                     "node did not drain"), asio::use_awaitable);
             };
             auto iteration = [&]() -> asio::awaitable<void> {
-                co_await asio::co_spawn(consumer_data.io, wait_until([&] {
-                    return test_access::Forwarder_service_nodes_(in).size() == 3;
+                co_await asio::co_spawn(consumer_streams.io, wait_until([&] {
+                    return test_access::Forwarder_service_nodes_(in).size() == 2;
+                }, "stream service discovery timed out"), asio::use_awaitable);
+                co_await asio::co_spawn(consumer_datagrams.io, wait_until([&] {
+                    return test_access::Forwarder_service_nodes_(udp_in).size() == 1;
                 }, "service discovery timed out"), asio::use_awaitable);
                 co_await stream("tcp", plain, plain_target);
                 co_await drained();

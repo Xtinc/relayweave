@@ -436,10 +436,12 @@ void RelayNode::handle_control_message(SessionId id, const ControlSessionPtr &se
         {
             auto values = params;
             values["agent_session_id"] = id;
+            std::string_view protocol;
             if (command == CtrlCommand::RelayOpen)
             {
                 // Local opens and lookups validate the service in their handlers.
                 config::message_service(params);
+                protocol = relay_protocol_name(config::message_protocol(params));
                 values["accessor"] = std::string(session->peer());
             }
             if (cluster_mgr_.send(target, CtrlMessage(command, std::move(values))) !=
@@ -448,6 +450,7 @@ void RelayNode::handle_control_message(SessionId id, const ControlSessionPtr &se
             {
                 session->send(CtrlMessage(CtrlCommand::RelayError,
                     njson{{"request_id", config::require_unsigned(params, "request_id", true)},
+                          {"protocol", protocol},
                           {"node_id", target}, {"reason", "entry unavailable"}}));
             }
         }
@@ -811,7 +814,7 @@ void RelayNode::send_relay_error(const AgentPeer &route, std::uint64_t request, 
                                  RelayProtocol protocol, const std::string &reason, std::string_view stage,
                                  std::string_view destination)
 {
-    njson values{{"request_id", request}, {"reason", reason}};
+    njson values{{"request_id", request}, {"protocol", relay_protocol_name(protocol)}, {"reason", reason}};
     if (!stage.empty())
     {
         values["stage"] = stage;
@@ -819,7 +822,6 @@ void RelayNode::send_relay_error(const AgentPeer &route, std::uint64_t request, 
     if (reason == relay_service_unavailable || reason == relay_protocol_mismatch)
     {
         values["service"] = service;
-        values["protocol"] = relay_protocol_name(protocol);
         if (!destination.empty())
         {
             values["destination"] = destination;

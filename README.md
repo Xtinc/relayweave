@@ -11,6 +11,17 @@ RelayWeave 把内网服务发布给持证设备。两端 Agent 主动连接 Node
                                 Master ← 本机 Dashboard（可选）
 ```
 
+**升级到 1.1.1 时，请同步升级所有 Node 和 Agent。** 五种中继通知都要求携带完整的业务协议，不能与 1.1.0 混用。回退时也需要整组回退。详见[控制协议](docs/RelayWeave设计.md#a21-relay-业务控制消息-agent---node)。
+
+**Linux UDP / DTLS 部署**　升级前在各主机核对接收缓冲上限和默认值。
+
+```sh
+sysctl net.core.rmem_max
+sysctl net.core.rmem_default
+```
+
+建议 `net.core.rmem_max` 至少为 2097152 B（Node 或 Node 与 Agent 同机），仅部署 Agent 时至少为 524288 B。保留已有更高值，无需同步调高 `rmem_default`。上限不足时程序继续运行并记录 `[INF] ... SO_RCVBUF limited`。安装包不会自动修改内核参数。详见[打包与安装](docs/RelayWeave打包与安装.md#52-linux-udp-接收缓冲)。
+
 ## 快速开始
 
 准备一台服务器和一台客户机。服务器运行 Master、Producer 和测试网页，客户机运行 Consumer。完成后，在**客户机**访问 `http://127.0.0.1:18080/`，就能看到服务器上的网页。
@@ -325,6 +336,8 @@ TCP 令牌不足时等待。UDP 必须一次扣足整个数据报的令牌，否
 | `reconnect.max_delay_ms` | 可选，`10000` | 1–3600000，连续失败时等待时间逐次翻倍至此上限，连接成功后重置 |
 
 ### 发布与消费
+
+每个 Agent 最多同时保留 **750 条 TCP/TLS 会话**和 **250 条 UDP/DTLS 会话**。发布端和消费端共享所属传输类型的名额，两类名额互不借用。所有 UDP/DTLS 监听器合计最多同时建立 100 条消费端关联，已就绪的关联只占用会话名额。
 
 `services` 和 `forwards` 均为可选对象数组，默认各为 `[]`。发布端和消费端须匹配**服务名和协议**。协议必填，取小写 `tcp`、`tls`、`udp` 或 `dtls`。前两种连接本地 TCP 服务，后两种连接本地 UDP 服务。`tls`、`dtls` 的加密和设备认证在两端 Agent 之间完成。
 

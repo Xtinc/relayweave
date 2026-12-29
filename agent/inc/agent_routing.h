@@ -48,7 +48,7 @@ class AgentRouting
     std::optional<SnapshotActions> accept_snapshot(const nlohmann::json &snapshot, Clock::time_point now,
                                                    std::string_view primary);
     void invalidate_snapshot();
-    /** @brief Copy validated membership for transfer_io without sharing mutable topology state. */
+    /** @brief Copy validated membership for both transport workers without sharing mutable topology state. */
     std::unordered_set<std::string> members() const;
     std::uint64_t epoch() const noexcept
     {

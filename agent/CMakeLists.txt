@@ -5,6 +5,10 @@ add_library(relayweave_agent_lib
     src/node_connection.cpp
     src/forwarder.cpp
     src/agent_session.cpp
+    src/stream_session.cpp
+    src/datagram_session.cpp
+    src/stream_forwarder.cpp
+    src/datagram_forwarder.cpp
 )
 target_link_libraries(relayweave_agent_lib PUBLIC relayweave_protocol relayweave_routing_lib)
 target_include_directories(relayweave_agent_lib PUBLIC inc)
@@ -12,6 +16,10 @@ target_include_directories(relayweave_agent_lib PUBLIC inc)
 add_executable(relayweave_agent src/main.cpp)
 target_link_libraries(relayweave_agent PRIVATE relayweave_agent_lib)
 target_include_directories(relayweave_agent PRIVATE "${PROJECT_BINARY_DIR}/generated")
+if(BUILD_BENCHMARKS)
+    target_compile_definitions(relayweave_agent PRIVATE RELAYWEAVE_BENCHMARKS)
+    target_include_directories(relayweave_agent PRIVATE "${PROJECT_SOURCE_DIR}/benchmark")
+endif()
 set_target_properties(relayweave_agent PROPERTIES OUTPUT_NAME relayweave-agent)
 
 if(NOT WIN32)

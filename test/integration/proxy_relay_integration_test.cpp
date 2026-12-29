@@ -232,7 +232,7 @@ int main()
             {"proxy-http", "127.0.0.1", proxy_http_port, RelayProtocol::Tls, allowed},
             {"proxy-socks5", "127.0.0.1", proxy_socks_port, RelayProtocol::Tls, allowed},
         };
-        RelayAgent producer(control_io, transfer_tcp_io, producer_context, std::move(producer_config));
+        RelayAgent producer(control_io, transfer_tcp_io, transfer_udp_io, producer_context, std::move(producer_config));
 
         auto consumer_config = make_test_agent_config(control_port);
         consumer_config.relay_open_timeout = 2s;
@@ -240,7 +240,7 @@ int main()
             {"proxy-http", "127.0.0.1", local_http_port, RelayProtocol::Tls, {}, "test-producer"},
             {"proxy-socks5", "127.0.0.1", local_socks_port, RelayProtocol::Tls, {}, "test-producer"},
         };
-        RelayAgent consumer(control_io, transfer_tcp_io, consumer_context, std::move(consumer_config));
+        RelayAgent consumer(control_io, transfer_tcp_io, transfer_udp_io, consumer_context, std::move(consumer_config));
 
         producer.start();
         consumer.start();

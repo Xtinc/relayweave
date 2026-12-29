@@ -396,7 +396,7 @@ int main()
 
         std::deque<RelayAgent> agents;
         auto add_agent = [&](AgentConfig config) -> RelayAgent & {
-            return agents.emplace_back(control_io, transfer_io, client_context, std::move(config));
+            return agents.emplace_back(control_io, transfer_io, udp_io, client_context, std::move(config));
         };
         add_agent(std::move(producer_a_config)).start();
         auto &producer_b = add_agent(std::move(producer_b_config));
