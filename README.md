@@ -435,7 +435,7 @@ TCP 令牌不足时等待。UDP 必须一次扣足整个数据报的令牌，否
 
 ## 编辑与跨实例检查
 
-VS Code 通过 [.vscode/settings.json](.vscode/settings.json) 为 `node.json`、`agent.json`、`proxy.json`、`dashboard.json` 和对应示例自动关联 [四份 JSON Schema](schemas/)。配置中不要写 `$schema`。Schema 提供字段提示和基本校验，启动前还要用对应组件检查实际文件、跨字段约束和本机证书。
+从 [examples/](examples/) 复制对应的配置模板并按部署环境修改。启动前，用各组件的 `--check-config` 检查配置文件、跨字段约束和本机证书。
 
 ```sh
 relayweave-node --check-config /path/to/node.json

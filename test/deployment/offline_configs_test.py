@@ -1,4 +1,4 @@
-"""Schema associations and offline cross-instance consistency with actual test leaves."""
+"""Offline cross-instance consistency with actual test leaves."""
 import importlib.util
 from copy import deepcopy
 import json
@@ -11,33 +11,6 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 DATA = ROOT / "test/data"
 CHECKER = ROOT / "scripts/check_cluster_configs.py"
-
-
-class SchemaTest(unittest.TestCase):
-    @unittest.skipUnless(importlib.util.find_spec("jsonschema"), "install python3-jsonschema")
-    def test_all_examples(self):
-        from jsonschema import Draft7Validator, FormatChecker
-
-        associations = json.loads((ROOT / ".vscode/settings.json").read_text())["json.schemas"]
-        self.assertTrue({"agent", "node", "dashboard", "proxy"} <= {Path(item["url"]).name.split(".")[0] for item in associations})
-        for item in associations:
-            schema = ROOT / item["url"]
-            role = schema.name.split(".")[0]
-            self.assertIn(f"/**/{role}.json", item["fileMatch"])
-            self.assertIn(f"/**/{role}.*.example.json", item["fileMatch"])
-            definition = json.loads(schema.read_text())
-            Draft7Validator.check_schema(definition)
-            validate = Draft7Validator(definition, format_checker=FormatChecker())
-            examples = list((ROOT / "examples").glob(f"{role}*.example.json"))
-            if role == "dashboard":
-                examples.append(ROOT / "examples/agent.example.json")
-            self.assertTrue(examples)
-            for path in examples:
-                with self.subTest(path=path):
-                    config = json.loads(path.read_text())
-                    self.assertNotIn("$schema", config)
-                    validate.validate(config)
-                    self.assertFalse(validate.is_valid(dict(config, bogus=True)))
 
 
 @unittest.skipUnless(importlib.util.find_spec("cryptography"), "install python3-cryptography")
