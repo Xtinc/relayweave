@@ -176,9 +176,9 @@ benchmark/run_cloud_mix.sh --egress-mbps 100 --build-dir build-flow-perf \
 `relayweave-agent` 的三个执行器各由一个线程运行。`benchmark_business` 也分别启动 TCP 和 UDP 工作线程，分别在所属执行器核对服务发现与会话排空。`BUILD_BENCHMARKS=ON` 允许混合压测启用 Agent 定时器采样。普通构建不包含该采样器。
 
 ```sh
-benchmark/run_cloud_mix.sh --build-dir build-service-scale --output benchmark/results/agent-tls60 \
+benchmark/run_cloud_mix.sh --build-dir build-service-scale --output benchmark/results/mix/agent-tls60 \
   --loads 40+60 --seconds 6 --opens 60 --worker-delay
-benchmark/run_cloud_mix.sh --build-dir build-service-scale --output benchmark/results/agent-dtls16 \
+benchmark/run_cloud_mix.sh --build-dir build-service-scale --output benchmark/results/mix/agent-dtls16 \
   --loads 40+60 --seconds 6 --datagram dtls --dtls-opens 16 --worker-delay
 ```
 
@@ -188,31 +188,27 @@ benchmark/run_cloud_mix.sh --build-dir build-service-scale --output benchmark/re
 - `--worker-delay` 在每个工作线程设置 5 ms 单次定时器，回调后重新计时。`*.delay` 记录单调时钟的回调时刻和延误，单位均为微秒。`worker_delay` 只汇总负载窗口内完成的回调，`p100_ms` 是最大值。旧版无探针时输出空表。
 - `socket_drops` 以 inode 关联负载前后可见的 IPv4 UDP socket，`udp_rx_sampled_peak_bytes` 每 50 ms 采样一次，有可能错过更短的积压。`closed_udp_inodes` 标记已消失的 socket，不能据此还原其生命周期丢包。`ss` 在部分隔离网络中没有 UDP 内存数据，此时从 `/proc/net/udp` 获取队列和丢包，`receive_limit` 留空，以进程日志中的 `SO_RCVBUF` 回读为准。`mem_available_kib` 为负载结束时整台测试机的可用内存。进程 PSS、FD 和内核队列为快照，不能替代长期内存峰值。
 
-参见 [1.1.1 本地对照记录](../docs/Agent传输线程拆分实测.md)。
+**本地验收口径**　仅适用于上面的每秒 60 条 TLS 新建连接场景。使用相同的机器、绑核、证书和构建选项，基线与候选版本交替各跑五轮。每轮 6 秒，100 条常驻隧道、2 条 UDP 关联、1400 B 包，无出口整形。结果见[云端性能评估](../docs/RelayWeave云端性能评估与优化建议.md#36-agent-传输线程隔离)。
+
+- 每轮检查发布端、消费端的 UDP 接收 socket，要求两端各自零丢弃。对照窗口内若有 socket 消失且缺少关闭前计数，不能据此判定零丢弃。按唯一序号计算的应用丢包率须低于 1%，360 条短连接至少 342 条在窗口内完成。
+- 吞吐和时延取各轮指标的中位数，另列最差轮。UDP 交付 p95 低于 15 ms，代理有效吞吐至少为基线的 95%，常驻代理交付和短连接首响的 p95 分别不超过基线的 110%。
+- 功能回归覆盖配额、排空和启动异常。可用 `ctest --test-dir build -R 'datagram_start|forwarder|udp_receive_buffer'` 复核。Linux 的 `udp_receive_buffer` 以当前内核上限验证五类 socket 的首次打开和重建。要复测受限情况，可在一次性虚拟机中分别设定 `rmem_max` 为 128 KiB、1 MiB 和 4 MiB，预期分别有 5、2、0 类记录 `limited`。
 
 ### 离线汇总与归档
 
-原始数据单独归档，Git 检出不包含 ZIP。请从 1.1.1 交付材料中取得 `agent-1.1.1-raw.zip` 并放在 `benchmark/results/`。如保留了本机原始实验目录，也可用本节末尾的打包命令生成归档。
-
-只需 Python 3.11 和标准库。解压原始 ZIP 后运行随包的 [summarize.py](summarize.py)，无需构建程序、访问网络或创建 `done` 文件。以下命令从项目根目录执行，使用新的临时目录。
+每轮用独立子目录保存 `args.json` 和 `results.jsonl`。例如，将上面的两个场景分别输出到 `benchmark/results/mix/agent-tls60` 和 `benchmark/results/mix/agent-dtls16` 后，运行以下命令。多轮对照按实际轮数调整 `--expect-runs`，可用 `--exclude 目录名` 排除冒烟测试。
 
 ```sh
+python3 benchmark/summarize.py benchmark/results/mix --expect-runs 2 --csv benchmark/results/mix.csv
+python3 benchmark/package_cloud_results.py benchmark/results/mix --expect-runs 2 --output benchmark/results/mix.zip
+
 raw_dir=$(mktemp -d)
-python3 -m zipfile -e benchmark/results/agent-1.1.1-raw.zip "$raw_dir"
-python3 "$raw_dir/summarize.py" "$raw_dir" --expect-runs 84 --csv "$raw_dir/rebuilt.csv"
-cmp "$raw_dir/rebuilt.csv" "$raw_dir/docs/Agent传输线程拆分实测.csv"
-```
-
-汇总器按目录名排序，每个 `traffic` 窗口输出一行。原始输入为各轮的 `args.json` 和 `results.jsonl`。按 `ready.affinity` 选择绑定在服务端核组的进程，从 `cpu_pct` 逐轮求和得到 `cloud_cpu`，再按组统计中位数和最差轮。进程列 `proc_*_cpu` 已包含对应的 `thread_*_cpu` 线程值。缺少服务端进程测量、两侧核组重叠或窗口不完整会报错。未启用的独立 UDP 进程及未采集的线程列留空。
-
-以下命令用于维护 1.1.1 的原始工作目录。该目录另含两轮冒烟测试，应从正式数据中排除。新实验可自行指定根目录、轮数和排除项。
-
-```sh
-python3 benchmark/summarize.py build/cloud-v111 --exclude smoke --exclude dtls-smoke --expect-runs 84 \
-  --csv docs/Agent传输线程拆分实测.csv
-python3 benchmark/package_cloud_results.py build/cloud-v111 --exclude smoke --exclude dtls-smoke --expect-runs 84 \
-  --report docs/Agent传输线程拆分实测.md --output benchmark/results/agent-1.1.1-raw.zip
+python3 -m zipfile -e benchmark/results/mix.zip "$raw_dir"
+python3 "$raw_dir/summarize.py" "$raw_dir" --expect-runs 2 --csv "$raw_dir/rebuilt.csv"
+cmp "$raw_dir/rebuilt.csv" "$raw_dir/summary.csv"
 python3 -B test/tools/cloud_summary_test.py
 ```
 
-[打包脚本](package_cloud_results.py)会核对报告同名 CSV 与原始记录重算结果是否一致。Markdown 正文需人工核对。归档保留原始记录、去除本机绝对路径的参数、定时器采样、缓冲日志摘录及离线工具，不包含证书、进程配置或完整运行日志。
+[汇总器](summarize.py)按目录名排序，每个 `traffic` 窗口输出一行。按 `ready.affinity` 选择绑定在服务端核组的进程，从 `cpu_pct` 逐轮求和得到 `cloud_cpu`，再按组统计中位数和最差轮。进程列 `proc_*_cpu` 已包含对应的 `thread_*_cpu` 线程值。缺少服务端进程测量、两侧核组重叠或窗口不完整会报错。未启用的独立 UDP 进程及未采集的线程列留空。
+
+[打包脚本](package_cloud_results.py)保留原始记录、去除本机绝对路径的参数、定时器采样、缓冲日志摘录及离线工具，不包含证书、进程配置或完整运行日志。ZIP 存在本地，Git 检出不包含该文件。离线复算只需 Python 3.11 和标准库。

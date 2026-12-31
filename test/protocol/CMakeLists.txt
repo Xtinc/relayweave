@@ -14,3 +14,8 @@ relayweave_test(tls_channel tls_channel_test.cpp NAME tls_channel_mtls TIMEOUT 1
     LIBRARIES relayweave_protocol LABELS protocol integration)
 relayweave_test(lnk_flow_control lnk_flow_control_test.cpp TIMEOUT 20
     LIBRARIES relayweave_protocol LABELS protocol integration)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    relayweave_test(udp_receive_buffer udp_receive_buffer_test.cpp
+        LIBRARIES relayweave_protocol LABELS protocol integration)
+endif()

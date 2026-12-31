@@ -2,37 +2,15 @@
 #include "flow_protocol.h"
 #include "datagram_mgr.h"
 #include "member_access.h"
-#include <cstdlib>
+#include "allocation_failure.h"
 #include <future>
 #include <iostream>
-#include <new>
 #include <stdexcept>
 
 TEST_MEMBER(DatagramMgr, local_pairs_)
 TEST_MEMBER(DatagramMgr, remote_pairs_)
 TEST_MEMBER(DatagramMgr, bindings_)
 TEST_MEMBER(RelayIdAllocator, active_ids_)
-
-// Fail one C++ allocation during installation, then allow cleanup to run normally.
-static thread_local std::ptrdiff_t allocations_before_failure = -1;
-
-void *operator new(std::size_t bytes)
-{
-    if (allocations_before_failure >= 0 && allocations_before_failure-- == 0)
-    {
-        throw std::bad_alloc();
-    }
-    if (auto *storage = std::malloc(bytes ? bytes : 1))
-    {
-        return storage;
-    }
-    throw std::bad_alloc();
-}
-void *operator new[](std::size_t bytes) { return ::operator new(bytes); }
-void operator delete(void *storage) noexcept { std::free(storage); }
-void operator delete[](void *storage) noexcept { ::operator delete(storage); }
-void operator delete(void *storage, std::size_t) noexcept { ::operator delete(storage); }
-void operator delete[](void *storage, std::size_t) noexcept { ::operator delete(storage); }
 
 namespace
 {

@@ -1,4 +1,4 @@
-foreach(name IN ITEMS agent_lifecycle agent_session forwarder forwarder_messages node_connection)
+foreach(name IN ITEMS agent_lifecycle agent_session datagram_start forwarder forwarder_messages node_connection)
     relayweave_test(${name} ${name}_test.cpp
         LIBRARIES relayweave_agent_lib LABELS agent integration)
 endforeach()

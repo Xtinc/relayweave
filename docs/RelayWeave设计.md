@@ -382,7 +382,15 @@ TLS 复制结束后，`finish_tls()` 用一个 `channel.disconnect_timeout_ms` �
 
 UDP 本地 forward 按 `(forward_id, 客户端 IP, 客户端端口)` 查找独立关联。每个监听器的 `clients` 把客户端 endpoint 映射到 `relays_` 持有的 `DatagramSession` 借用指针。注销时先删除客户端索引，再删除会话条目。监听循环确认关联可用后持有会话的 `shared_ptr`，等待 `send_datagram()` 直接返回的 UDP 或 DTLS 发送操作，成功后更新活动时间。发送期间监听器保留当前报文，发送完成后再收下一包。会话的回包循环通过 `send_to_client()` 取得原监听器的延迟发送操作，将报文发往固定客户端地址。两个方向均复用已有协程。不同客户端分别建立 Node session / Flow，Producer 为每个会话创建独立目标 socket。
 
-Node 的 `DatagramMgr` 和 `LnkChannel` 分别向内核申请 2 MiB 的 UDP 接收缓冲，Agent 的本地监听、传输和目标 socket 分别申请 512 KiB。每次打开后设置并回读 `SO_RCVBUF`，每类 socket 首次生效或受限分别记录 INFO，受限时标记 `limited`。设置失败、回读失败分别限频记录 ERR 和错误码。Linux 正常回读 4 MiB 和 1 MiB，受 `net.core.rmem_max` 限制。该值是接收队列上限，实际内存随积压而变，需在进程 RSS 以外核算。详见[512 MiB 内存预算](Agent传输线程拆分设计与实施计划.md#231-适用的-socket)。
+Node 的 `DatagramMgr` 和 `LnkChannel` 分别向内核申请 2 MiB 的 UDP 接收缓冲，Agent 的本地监听、传输和目标 socket 分别申请 512 KiB。每次打开后设置并回读 `SO_RCVBUF`，每类 socket 首次生效或受限分别记录 INFO，受限时标记 `limited`。设置失败、回读失败分别限频记录 ERR 和错误码。Linux 正常回读 4 MiB 和 1 MiB，受 `net.core.rmem_max` 限制。该值是接收队列上限，实际内存随积压而变，需在进程 RSS 以外核算。
+
+#### UDP 接收队列内存预算
+
+Linux 上限充足时，一个 Node 的两个共享端口合计最多记账约 8 MiB。发布 Agent 的每条 UDP/DTLS 关联各有传输和目标两个 socket。两者同机、消费端在其他机器时，N 条活跃发布关联的接收队列上限合计约为 `(8 + 2 × N) MiB`。若消费 Agent 也在本机，每个监听器、每条消费关联各加 1 MiB。
+
+例如，2 条发布关联对应约 12 MiB，100 条对应约 208 MiB，占 512 MiB 的 40.6%。这些队列按积压量占用内存。容量规划还需计入进程 RSS、TCP 慢读积压和其他内核开销，避免重复计入已采样的 UDP 队列。部署前可按[安装说明](RelayWeave打包与安装.md#52-linux-udp-接收缓冲)核对系统上限和生效日志。
+
+#### UDP 关联与会话额度
 
 首包到来且服务可用、UDP 会话数与同时建流数均未达到上限时，先保存一份实际长度的 `optional<BytesBuf>` 首包并同步安装索引，再异步开始选路和 attach。建立过程中后续报文直接丢弃，不覆盖首包或延长绝对建立期限；零长度首包也会被保存。attach 返回并收到 ready 后按最终路径的载荷上限检查首包，超长则丢弃，否则发送；缓存保持到异步发送完成，随后清空并开放正常本地转发。本地收发保留原始报文边界，中继段按 §5.1.4 协商分片。首包不自动重放，未准入客户端没有额外等待表。没有预建会话池、自动重建或逐客户端重试定时器；新报文可在旧关联排空后重新触发建立。
 
