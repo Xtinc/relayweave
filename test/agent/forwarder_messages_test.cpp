@@ -14,8 +14,6 @@ TEST_MEMBER(AgentRouting, required_targets_)
 TEST_MEMBER(RelayAgent, streams_)
 TEST_MEMBER(RelayAgent, datagrams_)
 TEST_MEMBER(RelayAgent, next_relay_request_)
-TEST_MEMBER(RelayAgent, allocate_relay_request)
-TEST_MEMBER(RelayAgent, recheck_service)
 TEST_MEMBER(NodeConnection, connected_)
 TEST_MEMBER(NodeConnection, generation_)
 TEST_MEMBER(NodeConnection, channel_)
@@ -33,7 +31,6 @@ TEST_MEMBER(Forwarder, prepare_consumer)
 TEST_MEMBER(Forwarder, endpoints_)
 TEST_MEMBER(Forwarder, generation_)
 TEST_MEMBER(AgentSession, reason)
-TEST_MEMBER(AgentSession, server)
 TEST_MEMBER(AgentSession, epoch)
 TEST_MEMBER(AgentSession, multi_hop)
 
@@ -83,7 +80,7 @@ auto fill_sessions(Forwarder &worker, const ServiceKey &service, std::size_t cou
     std::vector<std::shared_ptr<AgentSession>> held;
     for (std::size_t i = 0; i < count; ++i)
     {
-        auto start = test_access::Forwarder_prepare_consumer(worker, service);
+        auto start = test_access::Forwarder_prepare_consumer(worker, service, "");
         require(start.has_value(), "Transport ran out of slots early or leaked a failed setup");
         held.push_back(test_access::Forwarder_make_producer(worker, std::move(*start)));
     }
@@ -254,7 +251,7 @@ asio::awaitable<void> verify_recheck_burst(RelayAgent &agent, AgentControl &cont
     const auto burst = [&] {
         for (unsigned i = 0; i < 256; ++i)
         {
-            test_access::RelayAgent_recheck_service(agent, 1, key, "moved");
+            agent.recheck_service(1, key, "moved");
         }
     };
     burst();
@@ -351,7 +348,8 @@ asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asi
                     "Invalid offer did not promptly reject the original Node identity");
             co_await asio::co_spawn(worker.executor(), verify_drained(worker), asio::use_awaitable);
 
-            co_await asio::co_spawn(worker.executor(), start_consumer(worker, protocol, ++request), asio::use_awaitable);
+            co_await asio::co_spawn(worker.executor(), start_consumer(worker, protocol, ++request),
+                                    asio::use_awaitable);
             const auto opened = co_await peer->async_receive(500ms);
             require(opened.type() == CtrlCommand::RelayOpen && opened.params->at("request_id") == request,
                     "Consumer did not submit its opening request");
@@ -368,7 +366,8 @@ asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asi
     // Cover errors thrown before endpoint parsing and malformed terminal metadata.
     for (const auto field : {"uuid", "ticket", "reason", "stage"})
     {
-        co_await asio::co_spawn(transfer, start_consumer(owner, RelayProtocol::Tcp, ++request), asio::use_awaitable);
+        co_await asio::co_spawn(transfer, start_consumer(owner, RelayProtocol::Tcp, ++request),
+                                asio::use_awaitable);
         require((co_await peer->async_receive(500ms)).type() == CtrlCommand::RelayOpen, "Missing consumer open");
         auto params = endpoint_params(RelayProtocol::Tcp);
         params["request_id"] = request;
@@ -389,7 +388,8 @@ asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asi
     }
 
     // Numeric JSON equality must not treat a floating-point value as a request identity.
-    co_await asio::co_spawn(transfer, start_consumer(owner, RelayProtocol::Tcp, ++request), asio::use_awaitable);
+    co_await asio::co_spawn(transfer, start_consumer(owner, RelayProtocol::Tcp, ++request),
+                            asio::use_awaitable);
     require((co_await peer->async_receive(500ms)).type() == CtrlCommand::RelayOpen, "Missing consumer open");
     auto fractional_request = endpoint_params(RelayProtocol::Tcp);
     fractional_request["request_id"] = static_cast<double>(request);
@@ -404,6 +404,13 @@ asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asi
     co_await asio::co_spawn(udp.executor(), verify_drained(udp), asio::use_awaitable);
     co_await asio::co_spawn(transfer, [&owner, request]() -> asio::awaitable<void> {
         auto &session = *test_access::Forwarder_relays_(owner).at(request);
+        auto reply = endpoint_params(RelayProtocol::Tcp);
+        reply["request_id"] = request;
+        const ServerRoute other{{}, "other", owner.generation()};
+        owner.relay_message(other, CtrlCommand::RelayOpened, RelayProtocol::Tcp, reply);
+        owner.relay_message(other, CtrlCommand::RelayError, RelayProtocol::Tcp, reply);
+        require(!session.endpoint_key() && test_access::AgentSession_reason(session).empty(),
+                "A reply from a different Node changed the pending Consumer");
         owner.retain_nodes({"node"}, 1);
         require(test_access::AgentSession_reason(session).empty(), "First snapshot cancelled a direct opening");
         test_access::AgentSession_multi_hop(session) = true;
@@ -421,7 +428,8 @@ asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asi
 
     // A wrong-worker reply leaves the original deadline unchanged. A late reply must be silent.
     const auto begin = std::chrono::steady_clock::now();
-    co_await asio::co_spawn(transfer, start_consumer(owner, RelayProtocol::Tcp, ++request, 100ms), asio::use_awaitable);
+    co_await asio::co_spawn(transfer, start_consumer(owner, RelayProtocol::Tcp, ++request, 100ms),
+                            asio::use_awaitable);
     require((co_await peer->async_receive(500ms)).type() == CtrlCommand::RelayOpen, "Missing timed open");
     auto wrong = endpoint_params(RelayProtocol::Udp);
     wrong["request_id"] = request;
@@ -451,7 +459,7 @@ asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asi
     const ServiceKey datagram_service{"capacity", RelayProtocol::Udp};
     auto streams = fill_sessions(owner, stream_service, 750);
     const auto after_streams = next.load();
-    require(!test_access::Forwarder_prepare_consumer(owner, stream_service), "Accepted TCP session 751");
+    require(!test_access::Forwarder_prepare_consumer(owner, stream_service, ""), "Accepted TCP session 751");
     deliver(CtrlCommand::RelayOffer, endpoint_params(RelayProtocol::Tls));
     const auto full = co_await peer->async_receive(500ms);
     require(full.type() == CtrlCommand::RelayReject && full.params->at("uuid") == 11U &&
@@ -460,10 +468,10 @@ asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asi
 
     auto datagrams = fill_sessions(udp, datagram_service, 250);
     streams.pop_back();
-    require(test_access::Forwarder_prepare_consumer(owner, stream_service).has_value(),
+    require(test_access::Forwarder_prepare_consumer(owner, stream_service, "").has_value(),
             "Full UDP worker blocked reuse of a TCP slot");
     const auto after_datagrams = next.load();
-    require(!test_access::Forwarder_prepare_consumer(udp, datagram_service), "Accepted UDP session 251");
+    require(!test_access::Forwarder_prepare_consumer(udp, datagram_service, ""), "Accepted UDP session 251");
     deliver(CtrlCommand::RelayOffer, endpoint_params(RelayProtocol::Dtls));
     const auto udp_full = co_await peer->async_receive(500ms);
     require(udp_full.type() == CtrlCommand::RelayReject && udp_full.params->at("reason") == "relay capacity reached"
@@ -509,7 +517,8 @@ asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asi
             if (test_access::AgentSession_reason(*relay).empty())
             {
                 ++live;
-                require(test_access::AgentSession_server(*relay).node == "node", "Wrong endpoint closed");
+                const auto key = std::tuple{current.generation, std::string_view(current.node), std::uint64_t{11}};
+                require(relay->endpoint_key() == key, "Wrong endpoint closed");
             }
         }
         require(live == 1 && generation == 2, "Stale disconnect or wrong protocol closed the new session");
@@ -517,10 +526,10 @@ asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asi
         co_return;
     }, asio::use_awaitable);
     next.store(UINT64_MAX);
-    require(test_access::RelayAgent_allocate_relay_request(agent) == UINT64_MAX, "Lost last valid relay request");
+    require(agent.allocate_relay_request() == UINT64_MAX, "Lost last valid relay request");
     try
     {
-        test_access::RelayAgent_allocate_relay_request(agent);
+        agent.allocate_relay_request();
         throw std::runtime_error("Exhausted relay request sequence wrapped to a previous ID");
     }
     catch (const std::overflow_error &)

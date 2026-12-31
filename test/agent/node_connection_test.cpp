@@ -258,7 +258,7 @@ asio::awaitable<void> retire_primary(Peer &primary, TLSStream &peer, NodeConnect
     co_await asio::async_write(peer, asio::buffer(reply), asio::use_awaitable);
     const auto batch = co_await read_ctrl_frame(peer, Clock::now() + 2s);
     require(batch.type() == CtrlCommand::ServiceRegister && connection.ready(), "Old primary was never ready");
-    retired = connection.route().channel;
+    retired = connection.route(connection.node_id()).channel;
 
     const auto invalid = WireMessage::pack(CtrlMessage{CtrlCommand::RelayReady, std::move(invalid_params)});
     co_await asio::async_write(peer, asio::buffer(invalid), asio::use_awaitable);
@@ -288,7 +288,7 @@ asio::awaitable<void> exercise(NodeConnection &connection, Peer &primary, Peer &
     pending.clear();
     primary.identify_node();
     co_await wait_for([&] { return connection.ready(); });
-    const auto replacement = connection.route().channel;
+    const auto replacement = connection.route(connection.node_id()).channel;
     {
         auto old = retired.lock();
         require(old && old != replacement.lock(), "Reconnect waited for TLS shutdown or reused the old channel");
@@ -296,13 +296,13 @@ asio::awaitable<void> exercise(NodeConnection &connection, Peer &primary, Peer &
     }
     co_await old_peer.async_shutdown(asio::cancel_after(1s, asio::use_awaitable));
     co_await wait_for([&] { return retired.expired(); });
-    require(connection.ready() && connection.route().channel.lock() == replacement.lock() &&
+    require(connection.ready() && connection.route(connection.node_id()).channel.lock() == replacement.lock() &&
                 connection.node_id() == primary.node, "Late TLS close affected the new primary");
     const auto &targets = test_access::AgentRouting_required_targets_(test_access::RelayAgent_routing_(agent));
     require(targets.size() == 1 && targets.at(primary.node) == "127.0.0.1",
             "Producer did not select its primary as its only probe target");
     co_await verify_registration(primary, control);
-    const auto original = connection.route();
+    const auto original = connection.route(connection.node_id());
     const ServiceKey service{"ready-entry", RelayProtocol::Tcp};
     const auto request = test_access::AgentControl_next_request_id_(control);
     for (unsigned i = 0; i < 10; ++i)

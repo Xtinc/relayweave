@@ -127,7 +127,7 @@ struct RelayAgentTestAccess
         for (unsigned i = 0; i < 10; ++i)
         {
             const auto selected = co_await agent.select_relay(service, "master", deadline, {});
-            if (selected.server.channel.lock() != primary.route().channel.lock())
+            if (selected.server.channel.lock() != primary.route(primary.node_id()).channel.lock())
             {
                 throw std::runtime_error("Routed selections did not retain the sole primary control");
             }

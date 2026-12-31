@@ -7,7 +7,10 @@
 #include <array>
 #include <future>
 #include <iostream>
+#include <span>
 #include <string_view>
+#include <tuple>
+#include <type_traits>
 
 #include "member_access.h"
 TEST_MEMBER(RelayAgent, streams_)
@@ -18,43 +21,56 @@ TEST_MEMBER(RelayAgent, connection_)
 TEST_MEMBER(NodeConnection, generation_)
 TEST_MEMBER(Forwarder, revocations_)
 TEST_MEMBER(Forwarder, relays_)
+TEST_MEMBER(AgentSession, cancelled)
 TEST_MEMBER(AgentSession, authorize)
-TEST_MEMBER(AgentSession, expected_peer)
 TEST_MEMBER(AgentSession, expiry)
-TEST_MEMBER(AgentSession, target)
-TEST_MEMBER(AgentSession, server)
 TEST_MEMBER(AgentSession, endpoint)
 TEST_MEMBER(StreamSession, sockets)
 TEST_MEMBER(DatagramSession, sockets)
 TEST_MEMBER(AgentSession, phase)
 TEST_MEMBER(AgentSession, node_closed)
 TEST_MEMBER(AgentSession, reason)
-TEST_MEMBER(AgentSession, handle)
 
 namespace
 {
+// Both Producer and Consumer constructors must reject the other worker before any owner downcast.
+static_assert(!std::is_constructible_v<StreamSession, DatagramForwarder &, AgentSession::Start>);
+static_assert(!std::is_constructible_v<StreamSession, DatagramForwarder &, AgentSession::Start, asio::ip::tcp::socket>);
+static_assert(!std::is_constructible_v<DatagramSession, StreamForwarder &, AgentSession::Start>);
+static_assert(!std::is_constructible_v<DatagramSession, StreamForwarder &, AgentSession::Start, std::size_t,
+                                       const asio::ip::udp::endpoint &, std::span<const std::uint8_t>>);
+
 struct AgentSessionTestAccess
 {
     static std::shared_ptr<AgentSession> producer(StreamForwarder &owner, const AgentServiceConfig &service,
-                                                 std::uint16_t entry_port)
+                                                  std::uint16_t entry_port, const ServerRoute &route)
     {
-        auto session = std::make_shared<StreamSession>(owner, AgentSession::Start{7, ServiceKey{"drain-test", RelayProtocol::Tcp},
-                                                     std::string{}, std::chrono::steady_clock::now() + std::chrono::seconds(2)});
-        test_access::AgentSession_target(*session) = &service;
-        test_access::AgentSession_handle(*session, CtrlCommand::RelayOpened,
-            njson{{"network_ports", test_node_address("127.0.0.1").to_params().at("network_ports")}, {"uuid", std::uint64_t{1}}, {"ticket", std::uint64_t{2}},
-                  {"flow_id", std::uint64_t{3}}, {"data_port", entry_port}});
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        AgentSession::Start start{7, {service.name, service.protocol}, {}, deadline};
+        auto session = std::make_shared<StreamSession>(owner, std::move(start));
+        const njson offer{{"network_ports", test_node_address("127.0.0.1").to_params().at("network_ports")},
+                          {"uuid", 1U}, {"ticket", 2U}, {"flow_id", 3U}, {"data_port", entry_port}};
+        session->accept_offer(service, route, offer, 1);
+        const auto key = std::tuple{route.generation, std::string_view(route.node), std::uint64_t{1}};
+        if (session->request != 7 || !session->producer() || session->matches_request(route) ||
+            session->endpoint_key() != key)
+        {
+            throw std::runtime_error("Producer offer lost its route or endpoint identity");
+        }
         return session;
     }
 
     static void ready(AgentSession &session)
     {
-        test_access::AgentSession_handle(session, CtrlCommand::RelayReady, njson::object());
+        if (session.deliver(CtrlCommand::RelayReady, RelayProtocol::Tcp, njson::object()))
+        {
+            throw std::runtime_error("Readiness requested a second endpoint index entry");
+        }
     }
 
     static void closed(AgentSession &session)
     {
-        test_access::AgentSession_handle(session, CtrlCommand::RelayClosed, njson{{"reason", "stream complete"}});
+        session.deliver(CtrlCommand::RelayClosed, RelayProtocol::Tcp, njson{{"reason", "stream complete"}});
     }
 
     static void check_terminal(AgentSession &session, auto &socket, RelayProtocol protocol,
@@ -69,56 +85,61 @@ struct AgentSessionTestAccess
         bool rejected = false;
         try
         {
-            test_access::AgentSession_handle(session, command, invalid);
+            session.deliver(command, protocol, invalid);
         }
         catch (const std::invalid_argument &)
         {
             rejected = true;
         }
-        if (!rejected || test_access::AgentSession_node_closed(session) || !test_access::AgentSession_reason(session).empty() || !socket.is_open())
+        if (!rejected || test_access::AgentSession_node_closed(session) ||
+            test_access::AgentSession_cancelled(session) || !socket.is_open())
         {
             throw std::runtime_error("Invalid terminal metadata changed the session or closed its socket");
         }
 
-        test_access::AgentSession_handle(session, command, valid);
+        if (session.deliver(command, protocol, valid))
+        {
+            throw std::runtime_error("A terminal notification requested endpoint indexing");
+        }
         if (!test_access::AgentSession_node_closed(session))
         {
             throw std::runtime_error("Invalid metadata prevented a later valid terminal notification");
         }
         if (command == CtrlCommand::RelayClosed && protocol == RelayProtocol::Tcp)
         {
-            if (!test_access::AgentSession_reason(session).empty() || !socket.is_open())
+            if (test_access::AgentSession_cancelled(session) || !socket.is_open())
             {
                 throw std::runtime_error("Normal stream completion stopped local data draining");
             }
         }
-        else if (test_access::AgentSession_reason(session) != "transfer: stream complete" || socket.is_open())
+        else if (!test_access::AgentSession_cancelled(session) ||
+                 test_access::AgentSession_reason(session) != "transfer: stream complete" || socket.is_open())
         {
             throw std::runtime_error("UDP closure or relay error did not cancel the session and close I/O");
         }
     }
 
-    static void validate_close_messages(RelayAgent &agent)
+    static void validate_close_messages(StreamForwarder &streams, DatagramForwarder &datagrams)
     {
         for (const auto command : {CtrlCommand::RelayClosed, CtrlCommand::RelayError})
         {
             for (const auto field : {"reason", "stage"})
             {
                 const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-                StreamSession stream(test_access::RelayAgent_streams_(agent), {7, {"close-test", RelayProtocol::Tcp}, {}, deadline});
+                StreamSession stream(streams, {7, {"close-test", RelayProtocol::Tcp}, {}, deadline});
                 auto &tcp = test_access::StreamSession_sockets(stream).transfer;
                 tcp.open(asio::ip::tcp::v4());
                 check_terminal(stream, tcp, RelayProtocol::Tcp, command, field);
 
-                DatagramSession datagram(test_access::RelayAgent_datagrams_(agent), {8, {"close-test", RelayProtocol::Udp}, {}, deadline});
+                DatagramSession datagram(datagrams, {8, {"close-test", RelayProtocol::Udp}, {}, deadline});
                 auto &udp = test_access::DatagramSession_sockets(datagram).transfer;
                 udp.open(asio::ip::udp::v4());
                 check_terminal(datagram, udp, RelayProtocol::Udp, command, field);
             }
 
-            StreamSession cancelled(test_access::RelayAgent_streams_(agent), {9, {"cancelled", RelayProtocol::Tcp}, {}, {}});
+            StreamSession cancelled(streams, {9, {"cancelled", RelayProtocol::Tcp}, {}, {}});
             cancelled.cancel("local cancellation");
-            test_access::AgentSession_handle(cancelled, command, njson::object());
+            cancelled.deliver(command, RelayProtocol::Tcp, njson::object());
             if (!test_access::AgentSession_node_closed(cancelled) ||
                 test_access::AgentSession_reason(cancelled) != "local cancellation")
             {
@@ -129,21 +150,44 @@ struct AgentSessionTestAccess
 
     static void validate_endpoint(StreamForwarder &owner)
     {
-        auto session = std::make_shared<StreamSession>(owner, AgentSession::Start{7, ServiceKey{"endpoint-test", RelayProtocol::Tcp},
-                                                     std::string{}, std::chrono::steady_clock::now()});
+        StreamSession session(owner, {7, {"endpoint-test", RelayProtocol::Tcp}, "node",
+                                      std::chrono::steady_clock::now()});
+        const ServerRoute route{{}, {}, owner.generation()};
+        njson params{{"network_ports", test_node_address("127.0.0.1").to_params().at("network_ports")},
+                     {"uuid", 1U}, {"ticket", 2U}, {"data_port", 0U}};
+        const auto opened = [&] {
+            return session.deliver(CtrlCommand::RelayOpened, RelayProtocol::Tcp, params);
+        };
         bool rejected = false;
         try
         {
-            test_access::AgentSession_handle(*session, CtrlCommand::RelayOpened,
-                njson{{"network_ports", test_node_address("127.0.0.1").to_params().at("network_ports")}, {"uuid", 1U}, {"ticket", 2U}, {"data_port", 0U}});
+            opened();
         }
         catch (const std::invalid_argument &error)
         {
             rejected = std::string_view(error.what()) == "data_port is outside the valid range";
         }
-        if (!rejected || test_access::AgentSession_endpoint(*session))
+        if (!rejected || session.endpoint_key())
         {
             throw std::runtime_error("Invalid attachment changed endpoint state or hid its original error");
+        }
+
+        params["data_port"] = 1234U;
+        if (!session.matches_request(route) ||
+            session.matches_request(ServerRoute{{}, "other", route.generation}) ||
+            session.matches_request(ServerRoute{{}, {}, route.generation + 1}))
+        {
+            throw std::runtime_error("Consumer request matched the wrong Node or primary");
+        }
+        const auto key = std::tuple{route.generation, std::string_view(route.node), std::uint64_t{1}};
+        if (opened() != key || session.endpoint_key() != key)
+        {
+            throw std::runtime_error("The first valid opening did not publish a Consumer endpoint");
+        }
+        params["uuid"] = 2U;
+        if (opened() || session.endpoint_key() != key)
+        {
+            throw std::runtime_error("A duplicate opening republished or replaced the Consumer endpoint");
         }
     }
 
@@ -185,9 +229,8 @@ void peer_revocation(asio::ssl::context &ssl)
         {
             const auto request = relays.size() + 1;
             auto relay = std::make_shared<Session>(owner, AgentSession::Start{request, {"echo", protocol},
-                                                   "node", std::chrono::steady_clock::now() + 1s});
+                                                   "node", std::chrono::steady_clock::now() + 1s, "producer"});
             relays.emplace(request, relay);
-            test_access::AgentSession_expected_peer(*relay) = "producer";
             test_access::AgentSession_authorize(*relay, PeerIdentity{PeerRole::Producer, "producer",
                 std::string(64, key), std::chrono::system_clock::now() + 1h});
         }
@@ -263,11 +306,9 @@ void certificate_expiry(asio::ssl::context &ssl)
     asio::io_context udp_io(1);
     RelayAgent agent(control, transfer, udp_io, ssl, {});
     auto &owner = test_access::RelayAgent_streams_(agent);
-    const auto make_session = [&] {
-        auto relay = std::make_shared<StreamSession>(owner, AgentSession::Start{7, ServiceKey{"echo", RelayProtocol::Tls},
-                                                    "node", std::chrono::steady_clock::now() + 1s});
-        test_access::AgentSession_expected_peer(*relay) = "producer";
-        return relay;
+    const auto make_session = [&owner] {
+        return std::make_shared<StreamSession>(owner, AgentSession::Start{
+            7, {"echo", RelayProtocol::Tls}, "node", std::chrono::steady_clock::now() + 1s, "producer"});
     };
 
     // Both waits become ready together. Dispatch only one before retiring the other session.
@@ -312,8 +353,8 @@ enum class End
     CancelEmpty,
 };
 
-asio::awaitable<void> exchange(AgentSession &session, tcp::acceptor &target, tcp::acceptor &entry, End end,
-                               const bool &session_finished, const std::shared_ptr<TLSChannel> &control,
+asio::awaitable<void> exchange(AgentSession &session, tcp::acceptor &target, tcp::acceptor &entry,
+                               End end, const bool &session_finished, const std::shared_ptr<TLSChannel> &control,
                                std::shared_ptr<TLSChannel> &channel)
 {
     auto application = co_await target.async_accept(asio::cancel_after(1s, asio::use_awaitable));
@@ -335,10 +376,10 @@ asio::awaitable<void> exchange(AgentSession &session, tcp::acceptor &target, tcp
     if (end == End::ControlClosed)
     {
         // Withhold relay.ready while the old primary is drained and released.
+        const std::weak_ptr<TLSChannel> retired = channel;
         channel->disconnect();
         control->disconnect();
         channel.reset();
-        const auto &retired = test_access::AgentSession_server(session).channel;
         const auto deadline = std::chrono::steady_clock::now() + 1s;
         asio::steady_timer timer(co_await asio::this_coro::executor);
         while (!retired.expired() && !session_finished && std::chrono::steady_clock::now() < deadline)
@@ -427,13 +468,12 @@ asio::awaitable<void> exercise(asio::io_context &control, asio::io_context &tran
     owner.start();
     if (end == End::Normal)
     {
-        AgentSessionTestAccess::validate_close_messages(agent);
+        AgentSessionTestAccess::validate_close_messages(owner, test_access::RelayAgent_datagrams_(agent));
         AgentSessionTestAccess::validate_endpoint(owner);
     }
     tcp::acceptor target(transfer, {asio::ip::address_v4::loopback(), 0});
     tcp::acceptor entry(transfer, {asio::ip::address_v4::loopback(), 0});
     const AgentServiceConfig service{"drain-test", "127.0.0.1", target.local_endpoint().port()};
-    auto session = AgentSessionTestAccess::producer(owner, service, entry.local_endpoint().port());
     asio::ssl::context server_ssl(asio::ssl::context::tls);
     const auto files = test_data::directory();
     server_ssl.use_certificate_chain_file((files / "tls_channel_test_server.pem").string());
@@ -446,13 +486,15 @@ asio::awaitable<void> exercise(asio::io_context &control, asio::io_context &tran
                                            server_ssl, TLSChannelRole::S, test_tls::defaults);
     auto channel = std::make_shared<TLSChannel>(std::move(control_socket), ssl, TLSChannelRole::C, test_tls::defaults);
     co_await await_transfers(peer->start({}), channel->start("localhost"));
-    test_access::AgentSession_server(*session) = ServerRoute{channel, "test-node"};
+    auto session = AgentSessionTestAccess::producer(owner, service, entry.local_endpoint().port(),
+                                                    ServerRoute{channel, "test-node"});
     bool session_finished = false;
     const auto run_session = [&]() -> asio::awaitable<void> {
         co_await session->run({});
         session_finished = true;
     };
-    co_await await_transfers(run_session(), exchange(*session, target, entry, end, session_finished, peer, channel));
+    co_await await_transfers(run_session(),
+                             exchange(*session, target, entry, end, session_finished, peer, channel));
     if (end != End::Normal && end != End::LateNodeClose && end != End::SlowGreeting)
     {
         session->cancel("late cancellation");

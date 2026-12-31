@@ -2,6 +2,7 @@
 #include "udp_receive_buffer.h"
 #include "datagram_session.h"
 #include <algorithm>
+#include <cassert>
 
 using udp = asio::ip::udp;
 using Clock = std::chrono::steady_clock;
@@ -12,8 +13,8 @@ DatagramForwarder::DatagramForward::DatagramForward(asio::any_io_executor execut
 }
 
 DatagramForwarder::DatagramForwarder(RelayAgent &agent, asio::any_io_executor executor, asio::ssl::context &identity,
-                                     const AgentConfig &config)
-    : Forwarder(agent, std::move(executor), config, datagram_capacity), udp_idle_timer_(executor_)
+                                     const AgentConfig &config, std::shared_ptr<const Revocations> policy)
+    : Forwarder(agent, std::move(executor), config, datagram_capacity, std::move(policy)), udp_idle_timer_(executor_)
 {
     configure(identity, true, dtls_context_, datagram_forwards_);
 }
@@ -37,8 +38,10 @@ void DatagramForwarder::start()
 
     for (DatagramForwardId id = 0; id < datagram_forwards_.size(); ++id)
     {
-        const auto &forward = datagram_forwards_[id];
-        log_listener(forward.config);
+        const auto &config = datagram_forwards_[id].config;
+        PROXY_INFO_PRINT("Forward listening %s %s:%u -> service=%s",
+                         relay_protocol_name(config.protocol).data(), config.listen_address.c_str(),
+                         static_cast<unsigned int>(config.listen_port), config.service.c_str());
         spawn_task(receive_local_datagrams(id), "Local UDP receive loop");
     }
     if (!datagram_forwards_.empty())
@@ -55,6 +58,37 @@ void DatagramForwarder::close_listeners()
         asio::error_code ignored;
         forward.listener_socket.close(ignored);
     }
+}
+
+void DatagramForwarder::register_client(DatagramForwardId id, const udp::endpoint &peer, DatagramSession &session)
+{
+    if (!datagram_forwards_[id].clients.emplace(peer, &session).second)
+    {
+        throw std::logic_error("duplicate UDP client");
+    }
+    ++udp_opening_;
+}
+
+void DatagramForwarder::release_opening() noexcept
+{
+    assert(udp_opening_ > 0);
+    --udp_opening_;
+}
+
+void DatagramForwarder::unregister_client(DatagramForwardId id, const udp::endpoint &peer, DatagramSession &session,
+                                          bool opening) noexcept
+{
+    auto &clients = datagram_forwards_[id].clients;
+    const auto client = clients.find(peer);
+    if (client == clients.end() || client->second != &session)
+    {
+        return;
+    }
+    if (opening)
+    {
+        release_opening();
+    }
+    clients.erase(client);
 }
 
 asio::awaitable<void> DatagramForwarder::receive_local_datagrams(DatagramForwardId forward_id)
@@ -97,16 +131,13 @@ asio::awaitable<void> DatagramForwarder::receive_local_datagrams(DatagramForward
             }
             try
             {
-                auto start = prepare_consumer(service);
+                auto start = prepare_consumer(service, forward.config.peer_id);
                 if (!start)
                 {
                     continue;
                 }
-                auto relay = std::make_shared<DatagramSession>(*this, std::move(*start));
-                relay->expected_peer = forward.config.peer_id;
-                relay->forward = forward_id;
-                relay->sockets.local_peer = source;
-                relay->sockets.first_packet.emplace(payload.begin(), payload.begin() + size);
+                auto relay = std::make_shared<DatagramSession>(*this, std::move(*start), forward_id, source,
+                                                               std::span(payload).first(size));
                 start_relay(std::move(relay), forward.config.path);
             }
             catch (const std::exception &error)
@@ -125,9 +156,9 @@ asio::awaitable<void> DatagramForwarder::receive_local_datagrams(DatagramForward
         const auto keep_alive = relay->shared_from_this();
         try
         {
-            if (co_await relay->sockets.send(std::span(payload).first(size)))
+            if (co_await relay->send_datagram(std::span(payload).first(size)))
             {
-                relay->sockets.last_activity = Clock::now();
+                relay->record_activity();
             }
         }
         catch (const std::exception &failure)
@@ -139,7 +170,7 @@ asio::awaitable<void> DatagramForwarder::receive_local_datagrams(DatagramForward
 
 asio::awaitable<void> DatagramForwarder::expire_datagrams()
 {
-    const auto interval = std::min(config_.udp_idle_timeout, Clock::duration(std::chrono::seconds(1)));
+    const auto interval = std::min(config.udp_idle_timeout, Clock::duration(std::chrono::seconds(1)));
     while (running_)
     {
         udp_idle_timer_.expires_after(interval);
@@ -152,7 +183,7 @@ asio::awaitable<void> DatagramForwarder::expire_datagrams()
         {
             throw asio::system_error(error);
         }
-        const auto cutoff = Clock::now() - config_.udp_idle_timeout;
+        const auto cutoff = Clock::now() - config.udp_idle_timeout;
         for (const auto &forward : datagram_forwards_)
         {
             for (const auto &[peer, session] : forward.clients)

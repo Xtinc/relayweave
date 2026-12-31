@@ -13,7 +13,6 @@
 TEST_MEMBER(RelayAgent, streams_)
 TEST_MEMBER(RelayAgent, datagrams_)
 TEST_MEMBER(RelayAgent, state_)
-TEST_MEMBER(RelayAgent, allocate_relay_request)
 TEST_MEMBER(Forwarder, relays_)
 
 namespace
@@ -63,7 +62,7 @@ void verify_concurrent_requests(asio::ssl::context &ssl)
     auto allocate = [&](std::size_t first, std::size_t end) {
         gate.arrive_and_wait();
         for (auto i = first; i < end; ++i)
-            ids[i] = test_access::RelayAgent_allocate_relay_request(agent);
+            ids[i] = agent.allocate_relay_request();
     };
     std::thread tcp_worker(allocate, 0, 750);
     std::thread udp_worker(allocate, 750, ids.size());

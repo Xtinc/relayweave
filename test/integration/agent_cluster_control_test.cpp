@@ -187,7 +187,7 @@ asio::awaitable<void> verify_entries(RelayAgent &consumer, std::deque<RelayNode>
 asio::awaitable<void> verify_primary_reconnect(RelayAgent &consumer, std::vector<tcp::socket> &clients)
 {
     const auto &connection = test_access::RelayAgent_connection_(consumer);
-    const auto original = connection.route().channel;
+    const auto original = connection.route(connection.node_id()).channel;
     original.lock()->disconnect();
     for (auto &client : clients)
     {

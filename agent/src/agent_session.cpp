@@ -1,4 +1,5 @@
 #include "agent_session.h"
+#include "forwarder.h"
 #include "relay_agent.h"
 #include <algorithm>
 #include <cassert>
@@ -9,7 +10,7 @@ void AgentSession::install_endpoint(const njson &p, std::uint64_t uuid)
 {
     RelayEndpoint parsed;
     const auto addresses = NodeAddress::from_params(p, "relay endpoint");
-    const auto &selected = addresses.select(owner.config_.network_label);
+    const auto &selected = addresses.select(owner.config.network_label);
     parsed.address = selected.address;
     PROXY_DEBUG_PRINT("Relay address selecting label=%s address=%s", selected.label.c_str(), parsed.address.c_str());
     parsed.port = config::message_data_port(p);
@@ -21,23 +22,89 @@ void AgentSession::install_endpoint(const njson &p, std::uint64_t uuid)
 }
 
 AgentSession::AgentSession(Forwarder &owner, Start start)
-    : owner(owner), generation(owner.generation()), request(start.request),
-      service(std::move(start.service)), destination(std::move(start.destination)), deadline(start.deadline),
-      changed(owner.executor(), deadline), expiry(owner.executor())
+    : request(start.request), owner(owner), service(std::move(start.service)), deadline(start.deadline),
+      changed(owner.executor(), deadline), server{{}, {}, owner.generation()},
+      destination(std::move(start.destination)), expiry(owner.executor()), expected_peer(start.expected_peer)
 {
-    assert(!owner.at_capacity());
-    ++owner.live_sessions_;
+    owner.acquire_session();
 }
 
 AgentSession::~AgentSession()
 {
-    assert(owner.live_sessions_ > 0);
-    --owner.live_sessions_;
+    owner.release_session();
+}
+
+bool AgentSession::send_control(CtrlMessage message)
+{
+    return owner.send_control(server, std::move(message));
+}
+
+std::optional<AgentSession::EndpointKey> AgentSession::endpoint_key() const noexcept
+{
+    if (!endpoint)
+    {
+        return std::nullopt;
+    }
+    return EndpointKey{server.generation, server.node, endpoint->uuid};
+}
+
+void AgentSession::accept_offer(const AgentServiceConfig &service_config, ServerRoute route, const njson &params,
+                                std::uint64_t uuid)
+{
+    assert(!endpoint && destination.empty() && route.generation == server.generation);
+    install_endpoint(params, uuid);
+    server = std::move(route);
+    target = &service_config;
+}
+
+void AgentSession::recheck_peer()
+{
+    if (peer && owner.denied(*peer))
+    {
+        cancel("peer revoked");
+    }
+}
+
+bool AgentSession::depends_on_service() const
+{
+    return !producer() && (!ready() || is_datagram(service.protocol));
+}
+
+void AgentSession::service_removed(const ServiceKey &key, const std::string &cause)
+{
+    if (depends_on_service() && service == key)
+    {
+        cancel(cause);
+    }
+}
+
+void AgentSession::control_disconnected(std::uint64_t retired)
+{
+    if (server.generation == retired)
+    {
+        cancel("primary control disconnected");
+    }
+}
+
+void AgentSession::retain_nodes(const std::unordered_set<std::string> &nodes, std::uint64_t current_epoch)
+{
+    if (!producer() && !ready() && multi_hop && epoch != current_epoch)
+    {
+        cancel("topology epoch changed");
+    }
+    else if (!server.node.empty() && !nodes.contains(server.node))
+    {
+        cancel("business node unavailable");
+    }
+    else if (depends_on_service() && !nodes.contains(destination))
+    {
+        cancel("service node unavailable");
+    }
 }
 
 bool AgentSession::cancel(std::string cause)
 {
-    const bool first = reason.empty();
+    const bool first = !cancelled();
     if (first)
     {
         reason = cause.empty() ? "relay cancelled" : std::move(cause);
@@ -62,7 +129,6 @@ void AgentSession::fail(std::string cause)
 
 void AgentSession::close_io()
 {
-    // Preserve the first reason even if shutdown needs another attempt.
     if (io_closed)
     {
         return;
@@ -73,21 +139,27 @@ void AgentSession::close_io()
     io_closed = true;
 }
 
-void AgentSession::handle(CtrlCommand command, const njson &p)
+std::optional<AgentSession::EndpointKey> AgentSession::deliver(CtrlCommand command, RelayProtocol protocol,
+                                                               const njson &p)
 {
+    if (service.protocol != protocol)
+    {
+        PROXY_ERROR_PRINT("Relay protocol mismatch command=%s node=%s", ctrl_command_name(command).data(),
+                          server.node.c_str());
+        return std::nullopt;
+    }
     if (node_closed)
     {
-        return;
+        return std::nullopt;
     }
-
     if (command == CtrlCommand::RelayError || command == CtrlCommand::RelayClosed)
     {
         handle_terminal(command, p);
-        return;
+        return std::nullopt;
     }
-    if (!reason.empty())
+    if (cancelled())
     {
-        return;
+        return std::nullopt;
     }
 
     if (command == CtrlCommand::RelayOpened && !endpoint)
@@ -98,13 +170,15 @@ void AgentSession::handle(CtrlCommand command, const njson &p)
         }
         install_endpoint(p, config::require_unsigned(p, "uuid", true));
         changed.cancel();
+        return endpoint_key();
     }
-    else if (command == CtrlCommand::RelayReady && !tunnel_ready())
+    if (command == CtrlCommand::RelayReady && !tunnel_ready())
     {
         activate(p);
         phase = Phase::TunnelReady;
         changed.cancel();
     }
+    return std::nullopt;
 }
 
 void AgentSession::handle_terminal(CtrlCommand command, const njson &p)
@@ -117,7 +191,6 @@ void AgentSession::handle_terminal(CtrlCommand command, const njson &p)
         throw std::invalid_argument("stage must be a string");
     }
 
-    // Validate all failure metadata before invalidating the service or acknowledging closure.
     if (error && (cause == relay_service_unavailable || cause == relay_protocol_mismatch))
     {
         if (config::message_service(p) != service.service)
@@ -126,12 +199,12 @@ void AgentSession::handle_terminal(CtrlCommand command, const njson &p)
         }
         if (config::optional_string(p, "destination", server.node) == destination)
         {
-            owner.agent_.service_failed(generation, service, destination, cause);
+            owner.agent.service_failed(server.generation, service, destination, cause);
         }
     }
 
     node_closed = true;
-    if (!reason.empty() || (!error && tunnel_ready() && !is_datagram(service.protocol) && cause == relay_stream_complete))
+    if (cancelled() || (!error && tunnel_ready() && !is_datagram(service.protocol) && cause == relay_stream_complete))
     {
         return;
     }
@@ -155,7 +228,7 @@ void AgentSession::handle_terminal(CtrlCommand command, const njson &p)
 
 void AgentSession::throw_if_cancelled() const
 {
-    if (!reason.empty())
+    if (cancelled())
     {
         throw asio::system_error(asio::error::operation_aborted);
     }
@@ -171,9 +244,10 @@ asio::awaitable<void> AgentSession::run(std::vector<std::string> configured_path
         {
             throw_if_cancelled();
             {
-                auto selected = co_await owner.agent_.select_relay(service, destination, deadline, std::move(configured_path));
+                auto selected = co_await owner.agent.select_relay(service, destination, deadline,
+                                                                  std::move(configured_path));
                 throw_if_cancelled();
-                if (selected.server.generation != generation)
+                if (selected.server.generation != server.generation)
                 {
                     throw std::runtime_error("primary changed during selection");
                 }
@@ -194,21 +268,21 @@ asio::awaitable<void> AgentSession::run(std::vector<std::string> configured_path
                     values["path"] = selected.path;
                     values["epoch"] = epoch;
                 }
-                if (!owner.send_control(server, CtrlMessage(CtrlCommand::RelayOpen, std::move(values))))
+                if (!send_control(CtrlMessage(CtrlCommand::RelayOpen, std::move(values))))
                 {
                     throw std::runtime_error("primary control unavailable");
                 }
             }
 
             submitted = true;
-            while (!endpoint && reason.empty())
+            while (!endpoint && !cancelled())
             {
                 co_await changed.async_wait(use_nothrow_awaitable);
                 if (Clock::now() >= deadline)
                 {
-                    if (!endpoint && reason.empty())
+                    if (!endpoint && !cancelled())
                     {
-                        owner.agent_.recheck_service(generation, service, destination);
+                        owner.agent.recheck_service(server.generation, service, destination);
                     }
                     throw std::runtime_error("relay establishment timed out");
                 }
@@ -218,6 +292,7 @@ asio::awaitable<void> AgentSession::run(std::vector<std::string> configured_path
         throw_if_cancelled();
         stage = "attach";
         co_await attach();
+        throw_if_cancelled();
         if (is_encrypted(service.protocol))
         {
             stage = is_datagram(service.protocol) ? "end-to-end DTLS" : "end-to-end TLS";
@@ -228,11 +303,11 @@ asio::awaitable<void> AgentSession::run(std::vector<std::string> configured_path
         {
             throw std::runtime_error("relay establishment timed out");
         }
-        on_ready();
         phase = Phase::Ready;
-        PROXY_INFO_PRINT("Relay [+] %s %s service=%s device=%s uuid=%llu", relay_protocol_name(service.protocol).data(),
-                         producer() ? "producer" : "consumer", service.service.c_str(), peer ? peer->id.c_str() : "-",
-                         static_cast<unsigned long long>(endpoint->uuid));
+        on_ready();
+        PROXY_INFO_PRINT("Relay [+] %s %s service=%s uuid=%llu device=%s", relay_protocol_name(service.protocol).data(),
+                         producer() ? "producer" : "consumer", service.service.c_str(),
+                         static_cast<unsigned long long>(endpoint->uuid), peer ? peer->id.c_str() : "-");
         stage = "transfer";
         co_await transfer_data(stage);
     }
@@ -251,19 +326,19 @@ asio::awaitable<void> AgentSession::run(std::vector<std::string> configured_path
     }
 
     const auto uuid = endpoint ? endpoint->uuid : 0;
-    if (!reason.empty() && !node_closed && (submitted || producer()))
+    if (cancelled() && !node_closed && (submitted || producer()))
     {
         const auto *public_reason = is_encrypted(service.protocol) && !ready() ? "business setup failed" : reason.c_str();
         njson values{{uuid ? "uuid" : "request_id", uuid ? uuid : request}, {"reason", public_reason}};
-        owner.send_control(server, CtrlMessage(producer() && !tunnel_ready() ? CtrlCommand::RelayReject
-                                                                                       : CtrlCommand::RelayCancel,
-                                                         std::move(values)));
+        const auto command = producer() && !tunnel_ready() ? CtrlCommand::RelayReject : CtrlCommand::RelayCancel;
+        send_control(CtrlMessage(command, std::move(values)));
     }
     if (ready())
     {
-        PROXY_INFO_PRINT("Relay [x] %s %s service=%s device=%s uuid=%llu reason=%s", relay_protocol_name(service.protocol).data(),
-                         producer() ? "producer" : "consumer", service.service.c_str(), peer ? peer->id.c_str() : "-",
-                         static_cast<unsigned long long>(uuid), reason.empty() ? relay_stream_complete : reason.c_str());
+        PROXY_INFO_PRINT("Relay [x] %s %s service=%s uuid=%llu device=%s reason=%s",
+                         relay_protocol_name(service.protocol).data(), producer() ? "producer" : "consumer",
+                         service.service.c_str(), static_cast<unsigned long long>(uuid), peer ? peer->id.c_str() : "-",
+                         !cancelled() ? relay_stream_complete : reason.c_str());
     }
 
     close_io();
@@ -271,30 +346,13 @@ asio::awaitable<void> AgentSession::run(std::vector<std::string> configured_path
 
 asio::awaitable<void> AgentSession::attach()
 {
-    asio::any_io_executor probes;
+    const auto control = server.channel.lock();
+    if (!control)
     {
-        const auto control = server.channel.lock();
-        if (!control)
-        {
-            throw std::runtime_error("primary control unavailable for attachment");
-        }
-        probes = control->executor();
+        throw std::runtime_error("primary control unavailable for attachment");
     }
-    RelayAttach attachment{producer() ? RelayAttach::Producer : RelayAttach::Consumer,
-                           endpoint->uuid, endpoint->ticket, {}};
-    co_await attach_transport(attachment, std::move(probes));
-
-    while (!tunnel_ready() && reason.empty())
-    {
-        if (Clock::now() >= deadline)
-        {
-            throw std::runtime_error("relay.ready timed out");
-        }
-        changed.expires_at(deadline);
-        co_await changed.async_wait(use_nothrow_awaitable);
-    }
-
-    throw_if_cancelled();
+    return attach_transport({producer() ? RelayAttach::Producer : RelayAttach::Consumer,
+                             endpoint->uuid, endpoint->ticket, {}}, control->executor());
 }
 
 Clock::duration AgentSession::remaining(Clock::duration timeout) const
@@ -311,7 +369,7 @@ Clock::duration AgentSession::remaining(Clock::duration timeout) const
 void AgentSession::authorize(PeerIdentity identity)
 {
     throw_if_cancelled();
-    if (owner.revocations_->denied(identity))
+    if (owner.denied(identity))
     {
         throw std::runtime_error("peer revoked or expired device=" + identity.id);
     }

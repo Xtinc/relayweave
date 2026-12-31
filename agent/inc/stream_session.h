@@ -16,8 +16,15 @@ class StreamSession final : public AgentSession
      */
     StreamSession(StreamForwarder &owner, Start start);
 
+    /**
+     * @brief Create a Consumer on tcp_io with its accepted connection.
+     * @param owner Stream worker that outlives the session.
+     * @param start Request, deadline and borrowed peer ID from the worker.
+     * @param local Accepted socket moved into the session.
+     */
+    StreamSession(StreamForwarder &owner, Start start, asio::ip::tcp::socket local);
+
   private:
-    friend class StreamForwarder;
     void close_transport() override;
     asio::awaitable<void> attach_transport(RelayAttach attachment, asio::any_io_executor probes) override;
     asio::awaitable<void> establish() override;
@@ -25,8 +32,6 @@ class StreamSession final : public AgentSession
     asio::awaitable<void> finish_tls();
     asio::awaitable<void> connect_target();
 
-    StreamForwarder &stream_;
-    /** @brief Keep transport resources alive until all socket operations complete. */
     struct StreamData
     {
         explicit StreamData(asio::any_io_executor executor) : resolver(executor), local(executor), transfer(executor)

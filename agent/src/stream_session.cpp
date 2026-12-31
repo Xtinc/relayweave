@@ -5,8 +5,14 @@
 using Clock = std::chrono::steady_clock;
 
 StreamSession::StreamSession(StreamForwarder &owner, Start start)
-    : AgentSession(owner, std::move(start)), stream_(owner), sockets(owner.executor())
+    : AgentSession(owner, std::move(start)), sockets(owner.executor())
 {
+}
+
+StreamSession::StreamSession(StreamForwarder &owner, Start start, asio::ip::tcp::socket local)
+    : StreamSession(owner, std::move(start))
+{
+    sockets.local = std::move(local);
 }
 
 void StreamSession::close_transport()
@@ -26,28 +32,38 @@ void StreamSession::close_transport()
 
 asio::awaitable<void> StreamSession::attach_transport(RelayAttach attachment, asio::any_io_executor probes)
 {
-    const auto timeout = stream_.config_.connect_timeout;
+    const auto timeout = owner.config.connect_timeout;
     if (target && service.protocol != RelayProtocol::Tls)
     {
         co_await connect_target();
     }
-    auto endpoints = co_await sockets.resolver.async_resolve(
-        asio::ip::tcp::v4(), endpoint->address, std::to_string(endpoint->port),
-        asio::cancel_after(remaining(timeout), asio::use_awaitable));
-    co_await connect_relay(sockets.transfer, endpoints, remaining(timeout), probes);
+    {
+        const auto endpoints = co_await sockets.resolver.async_resolve(
+            asio::ip::tcp::v4(), endpoint->address, std::to_string(endpoint->port),
+            asio::cancel_after(remaining(timeout), asio::use_awaitable));
+        co_await connect_relay(sockets.transfer, endpoints, remaining(timeout), probes);
+    }
     attachment.connection_id.emplace();
     co_await asio::async_read(sockets.transfer, asio::buffer(*attachment.connection_id),
                               asio::cancel_at(deadline, asio::use_awaitable));
     throw_if_cancelled();
-    if (!stream_.send_control(server, RelayAttach::to_msg(attachment)))
+    if (!send_control(RelayAttach::to_msg(attachment)))
     {
         throw std::runtime_error("primary control unavailable for attachment");
+    }
+    while (!tunnel_ready() && !cancelled())
+    {
+        if (Clock::now() >= deadline)
+        {
+            throw std::runtime_error("relay.ready timed out");
+        }
+        co_await changed.async_wait(use_nothrow_awaitable);
     }
 }
 
 asio::awaitable<void> StreamSession::connect_target()
 {
-    const auto timeout = stream_.config_.connect_timeout;
+    const auto timeout = owner.config.connect_timeout;
     const auto endpoints =
         co_await sockets.resolver.async_resolve(target->target_host, std::to_string(target->target_port),
                                                 asio::cancel_after(remaining(timeout), asio::use_awaitable));
@@ -56,11 +72,12 @@ asio::awaitable<void> StreamSession::connect_target()
 
 asio::awaitable<void> StreamSession::establish()
 {
-    sockets.tls.emplace(std::move(sockets.transfer), *stream_.tls_context_);
+    sockets.tls.emplace(std::move(sockets.transfer), static_cast<StreamForwarder &>(owner).tls_context());
     auto &tls = *sockets.tls;
     tls.next_layer().set_option(asio::ip::tcp::no_delay(true));
+    const auto timeout = remaining(owner.config.channel.handshake_timeout);
     co_await tls.async_handshake(producer() ? asio::ssl::stream_base::server : asio::ssl::stream_base::client,
-                                 asio::cancel_after(remaining(stream_.config_.channel.handshake_timeout), asio::use_awaitable));
+                                 asio::cancel_after(timeout, asio::use_awaitable));
     authorize(peer_identity(tls.native_handle()));
     std::array<std::uint8_t, 4> header;
     std::array<std::uint8_t, 1> confirmation{1};
@@ -97,7 +114,7 @@ asio::awaitable<void> StreamSession::establish()
 asio::awaitable<void> StreamSession::finish_tls()
 {
     auto &tls = *sockets.tls;
-    const auto finish_deadline = Clock::now() + stream_.config_.channel.disconnect_timeout;
+    const auto finish_deadline = Clock::now() + owner.config.channel.disconnect_timeout;
     co_await tls.async_shutdown(asio::cancel_at(finish_deadline, asio::use_awaitable));
     tls.next_layer().shutdown(asio::ip::tcp::socket::shutdown_send);
     std::array<std::uint8_t, 1> tail;

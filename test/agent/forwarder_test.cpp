@@ -24,7 +24,6 @@ TEST_MEMBER(DatagramForwarder, datagram_forwards_)
 TEST_MEMBER(Forwarder, relays_)
 TEST_MEMBER(Forwarder, start_relay)
 TEST_MEMBER(Forwarder, prepare_consumer)
-TEST_MEMBER(DatagramSession, forward)
 TEST_MEMBER(Forwarder, live_sessions_)
 TEST_MEMBER(DatagramForwarder, udp_opening_)
 TEST_MEMBER(DatagramSession, sockets)
@@ -181,11 +180,9 @@ asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asi
     const auto &live = test_access::Forwarder_live_sessions_(owner);
     {
         require(live == 1, "First UDP request did not reserve a slot");
-        auto start = test_access::Forwarder_prepare_consumer(owner, service);
+        auto start = test_access::Forwarder_prepare_consumer(owner, service, "");
         require(start.has_value(), "Second UDP reservation failed");
-        auto duplicate = std::make_shared<DatagramSession>(owner, std::move(*start));
-        test_access::DatagramSession_forward(*duplicate) = 0;
-        test_access::DatagramSession_sockets(*duplicate).local_peer = a.local_endpoint();
+        auto duplicate = std::make_shared<DatagramSession>(owner, std::move(*start), 0, a.local_endpoint(), first);
         bool rejected = false;
         try
         {
@@ -224,18 +221,22 @@ asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asi
     co_await a.async_send(asio::buffer(first), asio::use_awaitable);
     const auto sa = co_await attach(owner, *peer, route, node, 100);
     auto held = sessions.at(sa.request);
-    auto &held_sockets = test_access::DatagramSession_sockets(dynamic_cast<DatagramSession &>(*held));
+    auto &association = dynamic_cast<DatagramSession &>(*held);
+    auto &held_sockets = test_access::DatagramSession_sockets(association);
+    require(!association.active_datagram(), "A pending UDP association accepted subsequent packets");
     check_udp_buffer(held_sockets.transfer, 512 * 1024);
     for (int i = 0; i < 3; ++i)
+    {
         co_await a.async_send(asio::buffer(dropped), asio::use_awaitable);
+    }
     co_await pause(10ms);
     require(held_sockets.first_packet == first,
             "Opening datagrams replaced the first packet");
     ready(owner, route, sa);
     co_await forwarded(node, sa, first);
     co_await no_packet(node);
-    require(!held_sockets.first_packet,
-            "First packet was retained after successful forwarding");
+    require(association.active_datagram() && !held_sockets.first_packet,
+            "The UDP association did not open for subsequent packets after the first send");
 
     // Empty first packet and an independent client both create their own associations.
     const BytesBuf empty;
@@ -287,7 +288,7 @@ asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asi
     std::vector<std::shared_ptr<DatagramSession>> held_slots;
     for (std::size_t i = live; i < 250; ++i)
     {
-        auto start = test_access::Forwarder_prepare_consumer(owner, service);
+        auto start = test_access::Forwarder_prepare_consumer(owner, service, "");
         require(start.has_value(), "UDP capacity exhausted before 250 sessions");
         held_slots.push_back(std::make_shared<DatagramSession>(owner, std::move(*start)));
     }
@@ -368,6 +369,11 @@ asio::awaitable<void> exercise(RelayAgent &agent, asio::io_context &control, asi
     }
     require(sessions.empty() && forwards[0].clients.empty() && forwards[1].clients.empty(),
             "Idle expiry retained sessions or client indexes");
+    require(!association.active_datagram(), "An expired UDP association still accepts datagrams");
+    const auto retained = live;
+    require(retained > 0 && held.use_count() == 1, "The retired association lost its independent reference");
+    held.reset();
+    require(live == retained - 1, "The last UDP reference did not release exactly one slot");
     co_await reply(node, sd, dropped);
     co_await no_packet(a);
     // Late replies to expired associations may leave ICMP port-unreachable errors on the mock socket.
@@ -460,7 +466,8 @@ int main()
 
         // Stop before the expiry coroutine starts must also drain without waiting for its timer.
         config.udp_idle_timeout = 60s;
-        DatagramForwarder second(agent, transfer.get_executor(), client_ssl, config);
+        DatagramForwarder second(agent, transfer.get_executor(), client_ssl, config,
+                                std::make_shared<Revocations>(config.revoked_file));
         transfer.restart();
         second.start();
         second.stop();

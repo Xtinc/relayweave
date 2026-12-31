@@ -117,5 +117,5 @@
 
 - [多服务注册、发现与接入测试](../benchmark/README.md#多服务注册发现与并发接入) · [混合负载场景与复现方法](../benchmark/README.md#云端混合负载)
 - [Node 配置与双向限速](../README.md#node) · [基线 93b283d 的 Agent 中继容量](https://github.com/Xtinc/relayweave/blob/93b283d7f51888f59073e897d346ab4cfaa4d120/agent/inc/forwarder.h#L126) · [Proxy 共享连接检查](https://github.com/Xtinc/relayweave/blob/93b283d7f51888f59073e897d346ab4cfaa4d120/proxy/src/proxy_server.cpp#L106)
-- [1.1.1 传输线程对照与资源开销](Agent传输线程拆分实测.md) · [当前 Agent 的分协议会话上限](../agent/inc/forwarder.h#L81)
+- [1.1.1 传输线程对照与资源开销](Agent传输线程拆分实测.md) · [当前 Agent 的分协议会话上限](../agent/inc/forwarder.h#L102)
 - 本地详细结果位于 `benchmark/results/cloud-mix/report.md`、`benchmark/results/cloud-mix/measurements.csv` 和 `benchmark/results/service-scale/release/report.md`。结果目录由 Git 忽略，本文保留了主要测试条件、数据与局限，便于单独阅读。

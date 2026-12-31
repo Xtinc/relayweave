@@ -199,8 +199,8 @@ RelayAgent::RelayAgent(asio::io_context &control_io, asio::io_context &tcp_io, a
       routing_(control_io, config_),
       connection_(control_executor_, ssl_context, config_),
       revocations_(std::make_shared<Revocations>(config_.revoked_file, config_.implicit_cache)),
-      streams_(*this, tcp_io.get_executor(), ssl_context, config_),
-      datagrams_(*this, udp_io.get_executor(), ssl_context, config_),
+      streams_(*this, tcp_io.get_executor(), ssl_context, config_, revocations_),
+      datagrams_(*this, udp_io.get_executor(), ssl_context, config_, revocations_),
       control_(control_executor_, config_, connection_, routing_, streams_, datagrams_, revocations_)
 {
     if (&control_io == &tcp_io || &control_io == &udp_io || &tcp_io == &udp_io)

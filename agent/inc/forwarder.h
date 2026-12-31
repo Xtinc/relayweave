@@ -3,7 +3,6 @@
 
 #include "agent_session.h"
 #include <map>
-#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -21,6 +20,8 @@ class Forwarder
     Forwarder(const Forwarder &) = delete;
     Forwarder &operator=(const Forwarder &) = delete;
     virtual ~Forwarder() = default;
+    RelayAgent &agent;
+    const AgentConfig &config;
     /**
      * @brief Select this transport's execution domain for cross-thread delivery.
      * @return Executor valid until worker shutdown.
@@ -76,11 +77,32 @@ class Forwarder
     asio::awaitable<std::uint64_t> apply_revocations(std::uint64_t generation,
                                                     std::shared_ptr<const Revocations> policy);
 
+    /**
+     * @brief Count a newly constructed session on this worker.
+     * @pre Admission checked capacity on this worker with no intervening suspension.
+     */
+    void acquire_session() noexcept;
+    /** @brief Return one slot on destruction after all outstanding I/O releases the session. */
+    void release_session() noexcept;
+    /**
+     * @brief Check this worker's current revocation snapshot.
+     * @param identity Borrowed business peer identity.
+     * @return True if the peer is revoked or expired.
+     */
+    bool denied(const PeerIdentity &identity) const { return revocations_->denied(identity); }
+    /**
+     * @brief Send through the session's primary route from this worker.
+     * @param route Borrowed logical Node and primary generation.
+     * @param message Owned control message with a parameters object.
+     * @return False if the generation changed or the channel expired.
+     */
+    bool send_control(const ServerRoute &route, CtrlMessage message) const;
+
   protected:
-    friend class AgentSession;
     static constexpr std::size_t stream_capacity = 750;
     static constexpr std::size_t datagram_capacity = 250;
-    Forwarder(RelayAgent &agent, asio::any_io_executor executor, const AgentConfig &config, std::size_t capacity);
+    Forwarder(RelayAgent &agent, asio::any_io_executor executor, const AgentConfig &config,
+              std::size_t capacity, std::shared_ptr<const Revocations> policy);
     template <typename Listener>
     void configure(asio::ssl::context &identity, bool datagram, std::optional<asio::ssl::context> &context,
                    std::vector<Listener> &listeners)
@@ -88,10 +110,10 @@ class Forwarder
         const auto prepare = [&](RelayProtocol protocol) {
             if (is_encrypted(protocol) && !context)
             {
-                context.emplace(make_business_context(identity, config_.business_ca_file, protocol));
+                context.emplace(make_business_context(identity, config.business_ca_file, protocol));
             }
         };
-        for (const auto &service : config_.services)
+        for (const auto &service : config.services)
         {
             if (is_datagram(service.protocol) != datagram)
             {
@@ -100,7 +122,7 @@ class Forwarder
             prepare(service.protocol);
             services_.emplace(service.name, &service);
         }
-        for (const auto &forward : config_.forwards)
+        for (const auto &forward : config.forwards)
         {
             if (is_datagram(forward.protocol) == datagram)
             {
@@ -109,25 +131,20 @@ class Forwarder
             }
         }
     }
-    static void log_listener(const AgentForwardConfig &config);
     virtual void close_listeners() = 0;
     virtual std::shared_ptr<AgentSession> make_producer(AgentSession::Start start) = 0;
-    std::optional<AgentSession::Start> prepare_consumer(const ServiceKey &service);
+    std::optional<AgentSession::Start> prepare_consumer(const ServiceKey &service, std::string_view expected_peer);
     void start_relay(std::shared_ptr<AgentSession> relay, std::vector<std::string> path = {});
-    bool send_control(const ServerRoute &route, CtrlMessage message) const;
     void spawn_task(asio::awaitable<void> task, std::string_view context, AgentSession *relay = nullptr);
 
-    RelayAgent &agent_;
     asio::any_io_executor executor_;
-    const AgentConfig &config_;
     bool running_ = false;
 
   private:
     bool at_capacity() const noexcept { return live_sessions_ >= capacity_; }
-    void index_endpoint(AgentSession &relay);
     void relay_finished(AgentSession &relay);
     const std::size_t capacity_;
-    // A pending UDP send can keep a session alive after removal from relays_.
+    // Pending UDP sends retain their slots even after registry removal.
     std::size_t live_sessions_ = 0;
     std::uint64_t generation_ = 0;
     std::shared_ptr<const Revocations> revocations_;
@@ -135,8 +152,7 @@ class Forwarder
     std::unordered_map<ServiceKey, std::string> service_nodes_;
     std::unordered_set<ServiceKey> unavailable_reported_;
     std::map<std::uint64_t, std::shared_ptr<AgentSession>> relays_;
-    using EndpointKey = std::tuple<std::uint64_t, std::string_view, std::uint64_t>;
-    std::multimap<EndpointKey, AgentSession *> endpoints_;
+    std::multimap<AgentSession::EndpointKey, AgentSession *> endpoints_;
 };
 
 #endif

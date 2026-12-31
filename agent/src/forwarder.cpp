@@ -1,19 +1,28 @@
 #include "forwarder.h"
 #include "relay_agent.h"
 #include <algorithm>
+#include <cassert>
 
 using Clock = std::chrono::steady_clock;
 
-Forwarder::Forwarder(RelayAgent &agent, asio::any_io_executor executor, const AgentConfig &config, std::size_t capacity)
-    : agent_(agent), executor_(std::move(executor)), config_(config), capacity_(capacity), revocations_(agent.revocations_)
+Forwarder::Forwarder(RelayAgent &agent, asio::any_io_executor executor, const AgentConfig &config,
+                     std::size_t capacity, std::shared_ptr<const Revocations> policy)
+    : agent(agent), config(config), executor_(std::move(executor)), capacity_(capacity),
+      revocations_(std::move(policy))
 {
+    assert(revocations_);
 }
 
-void Forwarder::log_listener(const AgentForwardConfig &config)
+void Forwarder::acquire_session() noexcept
 {
-    PROXY_INFO_PRINT("Forward listening %s %s:%u -> service=%s",
-                     relay_protocol_name(config.protocol).data(), config.listen_address.c_str(),
-                     static_cast<unsigned int>(config.listen_port), config.service.c_str());
+    assert(!at_capacity());
+    ++live_sessions_;
+}
+
+void Forwarder::release_session() noexcept
+{
+    assert(live_sessions_ > 0);
+    --live_sessions_;
 }
 
 asio::awaitable<std::uint64_t> Forwarder::apply_revocations(std::uint64_t generation,
@@ -27,10 +36,7 @@ asio::awaitable<std::uint64_t> Forwarder::apply_revocations(std::uint64_t genera
     revocations_ = std::move(policy);
     for (const auto &[request, relay] : relays_)
     {
-        if (relay->peer && revocations_->denied(*relay->peer))
-        {
-            relay->cancel("peer revoked");
-        }
+        relay->recheck_peer();
     }
     co_return revocations_->version();
 }
@@ -54,11 +60,7 @@ void Forwarder::clear_service(const ServiceKey &service, std::string reason)
     service_nodes_.erase(service);
     for (const auto &[request, relay] : relays_)
     {
-        if (!relay->producer() && relay->service == service &&
-            (!relay->ready() || is_datagram(service.protocol)))
-        {
-            relay->cancel(reason);
-        }
+        relay->service_removed(service, reason);
     }
 }
 
@@ -72,10 +74,7 @@ void Forwarder::control_disconnected(std::uint64_t generation)
     service_nodes_.clear();
     for (const auto &[request, relay] : relays_)
     {
-        if (relay->generation == generation)
-        {
-            relay->cancel("primary control disconnected");
-        }
+        relay->control_disconnected(generation);
     }
 }
 
@@ -84,18 +83,7 @@ void Forwarder::retain_nodes(const std::unordered_set<std::string> &nodes, std::
     std::erase_if(service_nodes_, [&](const auto &entry) { return !nodes.contains(entry.second); });
     for (const auto &[request, relay] : relays_)
     {
-        if (!relay->producer() && !relay->ready() && relay->multi_hop && relay->epoch != epoch)
-        {
-            relay->cancel("topology epoch changed");
-        }
-        else if (!relay->server.node.empty() && !nodes.contains(relay->server.node))
-        {
-            relay->cancel("business node unavailable");
-        }
-        else if (!relay->producer() && (!relay->ready() || is_datagram(relay->service.protocol)) && !nodes.contains(relay->destination))
-        {
-            relay->cancel("service node unavailable");
-        }
+        relay->retain_nodes(nodes, epoch);
     }
 }
 
@@ -124,7 +112,7 @@ void Forwarder::stop()
     }
 }
 
-std::optional<AgentSession::Start> Forwarder::prepare_consumer(const ServiceKey &service)
+std::optional<AgentSession::Start> Forwarder::prepare_consumer(const ServiceKey &service, std::string_view expected_peer)
 {
     const auto destination = service_nodes_.find(service);
     if (destination == service_nodes_.end())
@@ -140,22 +128,21 @@ std::optional<AgentSession::Start> Forwarder::prepare_consumer(const ServiceKey 
     {
         return {};
     }
-    return AgentSession::Start{agent_.allocate_relay_request(), service, destination->second,
-                               Clock::now() + config_.relay_open_timeout};
+    return AgentSession::Start{agent.allocate_relay_request(), service, destination->second,
+                               Clock::now() + config.relay_open_timeout, expected_peer};
 }
 
 void Forwarder::start_relay(std::shared_ptr<AgentSession> relay, std::vector<std::string> path)
 {
-    const auto [session, inserted] = relays_.emplace(relay->request, relay);
-    if (!inserted)
+    if (!relays_.emplace(relay->request, relay).second)
     {
         throw std::logic_error("duplicate relay request");
     }
     try
     {
-        if (relay->endpoint)
+        if (const auto key = relay->endpoint_key())
         {
-            index_endpoint(*relay);
+            endpoints_.emplace(*key, relay.get());
         }
         relay->on_start();
         spawn_task(relay->run(std::move(path)), "Agent session", relay.get());
@@ -167,11 +154,6 @@ void Forwarder::start_relay(std::shared_ptr<AgentSession> relay, std::vector<std
     }
 }
 
-void Forwarder::index_endpoint(AgentSession &relay)
-{
-    endpoints_.emplace(EndpointKey{relay.generation, relay.server.node, relay.endpoint->uuid}, &relay);
-}
-
 void Forwarder::relay_message(const ServerRoute &route, CtrlCommand command, RelayProtocol protocol, const njson &p)
 {
     if (!running_ || route.generation != generation_)
@@ -179,24 +161,11 @@ void Forwarder::relay_message(const ServerRoute &route, CtrlCommand command, Rel
         return;
     }
     const auto deliver = [&](AgentSession &relay) {
-        if (relay.generation != route.generation)
-        {
-            return;
-        }
-        if (relay.service.protocol != protocol)
-        {
-            PROXY_ERROR_PRINT("Relay protocol mismatch command=%s node=%s", ctrl_command_name(command).data(),
-                              route.node.c_str());
-            return;
-        }
-
         try
         {
-            const bool opening = !relay.endpoint;
-            relay.handle(command, p);
-            if (opening && relay.endpoint)
+            if (const auto key = relay.deliver(command, protocol, p))
             {
-                index_endpoint(relay);
+                endpoints_.emplace(*key, &relay);
             }
         }
         catch (const std::exception &error)
@@ -211,7 +180,7 @@ void Forwarder::relay_message(const ServerRoute &route, CtrlCommand command, Rel
         if (request != p.end() && request->is_number_unsigned())
         {
             const auto found = relays_.find(request->get<std::uint64_t>());
-            if (found != relays_.end() && !found->second->producer() && found->second->server.node == route.node)
+            if (found != relays_.end() && found->second->matches_request(route))
             {
                 deliver(*found->second);
             }
@@ -222,13 +191,17 @@ void Forwarder::relay_message(const ServerRoute &route, CtrlCommand command, Rel
     const auto identity = p.find("uuid");
     const auto uuid = identity != p.end() && identity->is_number_unsigned() ? identity->get<std::uint64_t>() : 0;
 
-    if (command == CtrlCommand::RelayOffer)
+    if (!uuid)
     {
-        if (!uuid)
+        if (command == CtrlCommand::RelayOffer)
         {
             PROXY_ERROR_PRINT("Invalid relay.offer node=%s reason=missing or invalid uuid", route.node.c_str());
-            return;
         }
+        return;
+    }
+    const auto [first, last] = endpoints_.equal_range({route.generation, route.node, uuid});
+    if (command == CtrlCommand::RelayOffer)
+    {
         try
         {
             const auto service = config::message_service(p);
@@ -239,7 +212,6 @@ void Forwarder::relay_message(const ServerRoute &route, CtrlCommand command, Rel
                                                 njson{{"uuid", uuid}, {"reason", relay_service_unavailable}}));
                 return;
             }
-            const auto [first, last] = endpoints_.equal_range({route.generation, route.node, uuid});
             if (std::any_of(first, last, [](const auto &entry) { return entry.second->producer(); }))
             {
                 return;
@@ -250,11 +222,9 @@ void Forwarder::relay_message(const ServerRoute &route, CtrlCommand command, Rel
                                                 njson{{"uuid", uuid}, {"reason", "relay capacity reached"}}));
                 return;
             }
-            auto relay = make_producer({agent_.allocate_relay_request(), {service, protocol}, {},
-                                        Clock::now() + config_.relay_open_timeout});
-            relay->target = target->second;
-            relay->server = route;
-            relay->install_endpoint(p, uuid);
+            auto relay = make_producer({agent.allocate_relay_request(), {service, protocol}, {},
+                                        Clock::now() + config.relay_open_timeout});
+            relay->accept_offer(*target->second, route, p, uuid);
             start_relay(std::move(relay));
         }
         catch (const std::exception &error)
@@ -266,7 +236,6 @@ void Forwarder::relay_message(const ServerRoute &route, CtrlCommand command, Rel
         return;
     }
 
-    const auto [first, last] = endpoints_.equal_range({route.generation, route.node, uuid});
     for (auto it = first; it != last; ++it)
     {
         deliver(*it->second);
@@ -307,9 +276,9 @@ bool Forwarder::send_control(const ServerRoute &route, CtrlMessage message) cons
 
 void Forwarder::relay_finished(AgentSession &relay)
 {
-    if (relay.endpoint)
+    if (const auto key = relay.endpoint_key())
     {
-        const auto [first, last] = endpoints_.equal_range({relay.generation, relay.server.node, relay.endpoint->uuid});
+        const auto [first, last] = endpoints_.equal_range(*key);
         const auto found = std::find_if(first, last, [&](const auto &entry) { return entry.second == &relay; });
         if (found != last)
         {

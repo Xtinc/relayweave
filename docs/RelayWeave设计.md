@@ -317,13 +317,13 @@ flowchart TB
         Control <--> Routing
     end
     subgraph tcp["tcp_io · agent-tcp"]
-        SF["StreamForwarder"] --> SS["StreamSession · TCP / TLS"]
+        SF["StreamForwarder"] <--> SS["StreamSession · TCP / TLS"]
     end
     subgraph udp["udp_io · agent-udp"]
-        DF["DatagramForwarder"] --> DS["DatagramSession · UDP / DTLS"]
+        DF["DatagramForwarder"] <--> DS["DatagramSession · UDP / DTLS"]
     end
-    SS -.->|"select_relay"| Control
-    DS -.->|"select_relay"| Control
+    SS -.->|"经 RelayAgent 选路、复查服务和上报故障"| Control
+    DS -.->|"经 RelayAgent 选路、复查服务和上报故障"| Control
     Control -.->|"tcp / tls"| SF
     Control -.->|"udp / dtls"| DF
 ```
@@ -336,13 +336,29 @@ Agent 与 Node 都使用普通调度策略。主线程负责信号和退出，�
 2. **`agent-tcp`** 独占流式监听、TCP 接入和半关闭、TLS 上下文、业务握手及排空。
 3. **`agent-udp`** 独占 UDP 监听、客户端关联、首包、接入重试、分片、DTLS 上下文和空闲扫描。
 
-`AgentControl` 先校验 `node_id` 和完整业务 `protocol`，五种中继消息只投递给一个 Forwarder。工作线程按请求号或 `(代次, node_id, uuid)` 定位会话，再核对协议。两个角色可共享一个端点。旧代次的选路结果、断线和控制通知不能命中新会话。服务位置只投递给所属线程，断开与拓扑变更通知双方，拓扑成员集合以只读快照共享。控制线程不维护业务 UUID 索引。
+`AgentControl` 先校验 `node_id` 和完整业务 `protocol`，五种中继消息只投递给一个 Forwarder。工作线程按请求号查找 Consumer 后，通过 `matches_request()` 核对角色、主控代次和节点。按 `(代次, node_id, uuid)` 查找时，端点索引已匹配消息来源。两种路径都由会话核对完整协议。两个角色可共享一个端点。旧代次的选路结果、断线和控制通知不能命中新会话。服务位置只投递给所属线程，断开与拓扑变更通知双方，拓扑成员集合以只读快照共享。控制线程不维护业务 UUID 索引。
+
+#### Forwarder 和 AgentSession 的职责
+
+`Forwarder` 管理服务位置、会话名额、请求号索引和端点索引。`AgentSession` 管理单条会话的角色、建立阶段、认证结果和取消原因。两个模块在同一传输线程上通过成员函数协作。
+
+Agent 各类之间不使用友元。每个 Forwarder 在构造时绑定宿主引用 `agent` 和只读配置引用 `config`，用会话的只读请求号 `AgentSession::request` 建立索引。会话通过基类中唯一的转发器引用 `Forwarder &owner` 访问 `owner.config`、获取执行器、检查吊销策略和发送控制消息。
+
+`StreamSession` 的构造函数只接受 `StreamForwarder&`，`DatagramSession` 的构造函数只接受 `DatagramForwarder&`。两者都把同一个转发器传给基类。访问 TLS/DTLS 上下文、管理 UDP 客户端关联和建流名额、通过原监听器回包时，派生会话用 `static_cast` 将 `owner` 转回对应类型。`static_cast` 不执行运行时类型检查，因此 Producer 和 Consumer 的构造入口都必须保留具体转发器类型。转发器存活到会话和挂起的 I/O 全部排空。
+
+- 创建会话时，`Forwarder` 将自身作为 `owner` 传给会话，并通过 `AgentSession::Start` 传入请求号、服务和绝对期限。Consumer 还接收目的节点和从配置借用的预期对端 ID。`StreamSession` 接管已接受的 socket，`DatagramSession` 保存监听器编号、客户端地址和首包。
+- 创建 Producer 时，`Forwarder` 先按服务和协议选择目标，再调用 `accept_offer()` 校验接入参数。只有初始化成功的会话才进入注册表。
+- 会话创建时把当前主控代次保存在 `ServerRoute` 中，选路完成后或接受 Offer 时填入节点和通道。`endpoint_key()` 返回可选的索引键。Producer 在注册时已有端点，Consumer 在首次收到有效的 `relay.opened` 后才有端点。
+- `deliver()` 仅在首次安装 Consumer 端点时返回新键，`Forwarder` 直接用它建立索引。重复通知不会再次建索引。键中的节点名借用会话存储。主任务结束或启动失败时，先通过 `endpoint_key()` 找到并删除指向本会话的索引项，再解除传输关联、释放注册表持有的引用。
+- 服务位置、主控连接、拓扑或吊销策略变化时，`Forwarder` 更新本线程的缓存或快照，再逐条通知会话。会话根据自身状态判断是否取消。初始吊销快照由 `RelayAgent` 在构造时传入，后续检查使用所属转发器的最新快照。
+- `AgentSession` 通过 `owner.agent` 调用 `select_relay()`、`recheck_service()` 和 `service_failed()`。`RelayAgent` 用 `co_spawn` 发起选路，用 `post` 投递超时复核与服务故障。控制状态仍由 `control_io` 独占，`RelayAgent` 存活到会话及挂起操作全部排空。
+- 会话先进入 Ready 状态，再同步调用 `on_ready()`。派生类通过 `cancelled()` 判断会话是否因主动取消或故障停止，首次取消原因由 `AgentSession` 保存。
 
 #### 跨域协作：`select_relay` 异步调用链
 
 收到本地 TCP 连接或新 UDP 客户端的首包后，所属 Forwarder 执行以下步骤。
 
-1. 先查询服务位置并检查本线程的会话数，再分配请求号并创建对应派生会话。会话调用 `RelayAgent::select_relay()`，传入服务、目的节点、建立期限和配置路径。
+1. 先查询服务位置并检查本线程的会话数，再分配请求号并创建对应派生会话。会话调用 `owner.agent.select_relay()`，传入服务、目的节点、建立期限和配置路径。
 2. `RelayAgent` 用 `co_spawn` 在 `control_io` 上运行 `AgentControl::select_relay()`。
    - `AgentControl` 检查服务位置（`service_locations_`）与请求期限；服务位置由服务发现循环预先查询并更新。
    - 确定目的 Node 后，调用 `AgentRouting::select_path()` 在图模型中计算到达目标 Node 的最佳路径及逻辑入口节点。
@@ -352,7 +368,7 @@ Agent 与 Node 都使用普通调度策略。主线程负责信号和退出，�
 
 ---
 
-Consumer 提交 `relay.open` 后，AgentSession 每次被唤醒都检查端点、取消原因和原始截止时间。只有获得端点且未取消、未超时才能进入接入阶段。`StreamSession::attach_transport()` 完成 TCP/TLS 载体连接、读取连接编号并提交控制授权，`DatagramSession::attach_transport()` 完成 UDP 连接、路径 MTU 探测并生成接入报文。流式接入在公共 `attach()` 等待 Ready，数据报接入在等待期间每隔 500 毫秒重发接入报文，始终受原始截止时间限制。
+Consumer 提交 `relay.open` 后，AgentSession 每次被唤醒都检查端点、取消原因和原始截止时间。只有获得端点且未取消、未超时才能进入接入阶段。`StreamSession::attach_transport()` 完成 TCP/TLS 载体连接、读取连接编号并提交控制授权，`DatagramSession::attach_transport()` 完成 UDP 连接、路径 MTU 探测并生成接入报文。两个传输实现各自等待 `relay.ready`，共用会话原始截止时间。数据报接入在等待期间每隔 500 毫秒重发接入报文。公共 `attach()` 直接返回对应传输的异步操作。
 
 TCP/TLS Consumer 在建立期间不额外监视本地 socket。若客户端提前断开，建立失败或超时会触发清理。若建立成功，转发任务在读写时处理本地 EOF 或复位，允许正常的 TCP 半关闭。
 
@@ -364,17 +380,17 @@ AgentSession 用 `optional<RelayEndpoint>` 表示尚未获得或已获得的接�
 
 TLS 复制结束后，`finish_tls()` 用一个 `channel.disconnect_timeout_ms` 截止时间完成 close_notify、载体写半关闭和 EOF 校验，各步不续期。传输阶段不套用建立期限；Consumer UDP 的双向空闲回收、控制通道的心跳失联判定、Node 未绑定 socket 的准入期限和多跳 Finished 收尾分别保护不同资源，独立保留。
 
-UDP 本地 forward 按 `(forward_id, 客户端 IP, 客户端端口)` 查找独立关联。每个监听器的 `clients` 把客户端 endpoint 映射到 `relays_` 持有的 `DatagramSession` 借用指针。注销时先删除客户端索引，再删除会话条目。监听循环确认关联可用后持有会话的 `shared_ptr`，直接等待 UDP 或 DTLS 通道发送，成功后更新活动时间。发送期间监听器保留当前报文，发送完成后再收下一包。会话的回包循环直接通过原监听器发往该会话固定的客户端地址。不同客户端分别建立 Node session / Flow，Producer 为每个会话创建独立目标 socket。
+UDP 本地 forward 按 `(forward_id, 客户端 IP, 客户端端口)` 查找独立关联。每个监听器的 `clients` 把客户端 endpoint 映射到 `relays_` 持有的 `DatagramSession` 借用指针。注销时先删除客户端索引，再删除会话条目。监听循环确认关联可用后持有会话的 `shared_ptr`，等待 `send_datagram()` 直接返回的 UDP 或 DTLS 发送操作，成功后更新活动时间。发送期间监听器保留当前报文，发送完成后再收下一包。会话的回包循环通过 `send_to_client()` 取得原监听器的延迟发送操作，将报文发往固定客户端地址。两个方向均复用已有协程。不同客户端分别建立 Node session / Flow，Producer 为每个会话创建独立目标 socket。
 
 Node 的 `DatagramMgr` 和 `LnkChannel` 分别向内核申请 2 MiB 的 UDP 接收缓冲，Agent 的本地监听、传输和目标 socket 分别申请 512 KiB。每次打开后设置并回读 `SO_RCVBUF`，每类 socket 首次生效或受限分别记录 INFO，受限时标记 `limited`。设置失败、回读失败分别限频记录 ERR 和错误码。Linux 正常回读 4 MiB 和 1 MiB，受 `net.core.rmem_max` 限制。该值是接收队列上限，实际内存随积压而变，需在进程 RSS 以外核算。详见[512 MiB 内存预算](Agent传输线程拆分设计与实施计划.md#231-适用的-socket)。
 
 首包到来且服务可用、UDP 会话数与同时建流数均未达到上限时，先保存一份实际长度的 `optional<BytesBuf>` 首包并同步安装索引，再异步开始选路和 attach。建立过程中后续报文直接丢弃，不覆盖首包或延长绝对建立期限；零长度首包也会被保存。attach 返回并收到 ready 后按最终路径的载荷上限检查首包，超长则丢弃，否则发送；缓存保持到异步发送完成，随后清空并开放正常本地转发。本地收发保留原始报文边界，中继段按 §5.1.4 协商分片。首包不自动重放，未准入客户端没有额外等待表。没有预建会话池、自动重建或逐客户端重试定时器；新报文可在旧关联排空后重新触发建立。
 
-每个 Agent 的 TCP/TLS 会话上限为 750 条，UDP/DTLS 会话上限为 250 条。每类名额由 Producer 和 Consumer 共享，两类之间互不借用。两个 Forwarder 分别在所属线程检查容量，满额时拒绝新会话，不分配请求号。`AgentSession` 在构造时增加本线程的会话计数，析构时减回。建立、转发和关闭中的会话都占用名额，挂起的 UDP 发送持有最后一个会话引用时也计入上限。
+每个 Agent 的 TCP/TLS 会话上限为 750 条，UDP/DTLS 会话上限为 250 条。每类名额由 Producer 和 Consumer 共享，两类之间互不借用。两个 Forwarder 分别在所属线程检查容量，满额时拒绝新会话，不分配请求号。`AgentSession` 构造时通过 `acquire_session()` 占用名额，析构时通过 `release_session()` 归还。建立、转发和关闭中的会话都占用名额，挂起的 UDP 发送持有最后一个会话引用时也计入上限。
 
 所有 UDP/DTLS 监听器另共享 100 个 Consumer 建流名额，达到上限时丢弃新客户端报文，不排队。Forwarder 在传输域启动这类会话时增加计数，在标记 Ready 时同步释放，建立失败则在排空时释放。每个会话至多保存一份首包（最大 65499 字节），释放任务时清空首包与 endpoint 索引。
 
-DatagramForwarder 的空闲回收任务只遍历各 UDP 监听器的 `clients`，检查周期为 idle timeout 与 1 秒的较小值。每次扫描耗时为 O(F + U)，F 为 UDP 监听器数，U 为 Consumer UDP 关联数。只有就绪、未取消且已完成首包处理的关联才参与超时判断。合法出站业务报文成功发送、通过长度/session 校验的入站业务报文更新活动时间，空包也算活动；建立期间丢弃、超长或无效报文不续期。默认空闲 60 秒后通过现有 cancel 链路释放两端会话、目标 socket、Node 配对和 Flow。服务下线、服务所在 Node 改变或主控断开时取消原关联；重复的同位置通知不重建会话。关联索引在任务排空后按 endpoint 和 request ID 同时匹配删除，迟到通知不会复活已关闭会话，也不把用过的会话换绑给其他客户端。
+DatagramForwarder 的空闲回收任务只遍历各 UDP 监听器的 `clients`，检查周期为 idle timeout 与 1 秒的较小值。每次扫描耗时为 O(F + U)，F 为 UDP 监听器数，U 为 Consumer UDP 关联数。只有就绪、未取消且已完成首包处理的关联才参与超时判断。合法出站业务报文成功发送、通过长度/session 校验的入站业务报文更新活动时间，空包也算活动；建立期间丢弃、超长或无效报文不续期。默认空闲 60 秒后通过现有 cancel 链路释放两端会话、目标 socket、Node 配对和 Flow。服务下线、服务所在 Node 改变或主控断开时取消原关联；重复的同位置通知不重建会话。注销客户端时，`unregister_client()` 同时匹配客户端端点和会话指针，重复注册失败不会删除原关联或归还原关联的名额。迟到通知不会复活已关闭会话，也不把用过的会话换绑给其他客户端。
 
 ### 2.3 核心辅助与状态管理组件
 
@@ -1662,21 +1678,24 @@ Node 的业务还要计入 `NodeSession` 控制流程和每会话一个 `Session
 
 #### 8.2.2 内存消耗与分配口径 (Memory Layout & Sizeof)
 
-2026-12-23 在 Linux AArch64、GCC 14.2.0、C++20、Asio 1.38.2 的构建中核对了以下 `sizeof`。2026-12-24 复测 Node 会话，2026-12-29 在相同环境复测拆分后的 Agent。数值仅含对象本身，动态分配需另计。
+2026-12-23 在 Linux AArch64、GCC 14.2.0、C++20、Asio 1.38.2 的构建中核对了以下 `sizeof`。2026-12-24 复测 Node 会话，2026-12-30 在相同环境复测 Agent 的 7 个类和启动参数 `AgentSession::Start`。数值仅含对象本身，动态分配、协程帧和内核缓冲区另计。
 
 | 对象/数据结构名称 | 对象尺寸 (sizeof) | 内存归属与生命周期 | 计费与分配口径 |
 |---|---|---|---|
 | **`LnkFrame`** | **80 字节** | 栈/发送队列节点 | 静态断言约束 `sizeof(LnkFrame) <= 128`。本地占额与线上 DATA 信用按同一载荷长度计费。 |
 | **`SingleSession` / `MultiSession`** | **1240 / 1376 字节** | `control_io` | 已含基类和 `SessionTransfer` 值成员。构造时初始化通道，启动时分配数据协程帧。 |
 | **`SessionTransfer`** | **848 字节** | 控制域与对应数据域 | 已计入上行会话大小。队列存储与协程帧另计，数据协程按值接收 96 字节的 `RelayTransport::Setup`。 |
-| **`RelayAgent`** | **3304 字节** | 主线程 | 含两个 Forwarder 值成员。 |
-| **`StreamForwarder` / `DatagramForwarder`** | **432 / 560 字节** | `tcp_io` / `udp_io` | 已含 `Forwarder` 基类 376 字节。监听器和索引的动态分配另计。 |
-| **`StreamSession` / `DatagramSession`** | **1320 / 1056 字节** | `tcp_io` / `udp_io` | 已含 `AgentSession` 基类 656 字节。共享控制块、协程帧、业务加密和内核队列另计。 |
+| **`RelayAgent`** | **3328 字节** | 主线程 | 含两个 Forwarder 值成员。 |
+| **`StreamForwarder` / `DatagramForwarder`** | **448 / 576 字节** | `tcp_io` / `udp_io` | 已含 `Forwarder` 基类 392 字节。监听器和索引的动态分配另计。 |
+| **`StreamSession` / `DatagramSession`** | **1296 / 1032 字节** | `tcp_io` / `udp_io` | 已含 `AgentSession` 基类 640 字节。共享控制块、协程帧、业务加密和内核队列另计。 |
+| **`AgentSession::Start`** | **104 字节** | 会话构造期间 | 临时传递建流参数，不计入会话常驻尺寸。 |
 | **`ProxySession`** | **1496 字节** | Proxy 执行器 | 已含 `optional<Socks5UdpAssociation>` 的内联存储。关联本身为 1032 字节，不能再次累加。 |
 | **`FlowState`** | **584 字节** | `cluster_data_io` | 包含流状态、双向流控计数器、等待队列。由 `FlowProtocol::flows_` 持有。 |
 | **`NodeLink`** | **832 字节** | `cluster_data_io` | 包含物理 Socket、FairQueue 发送队列、信用合并表等。每对节点按 transport 复用一条，常驻内存。 |
 | **`PooledBuffer`** | **32 字节** | 跨域移动持有 | 包含 `unique_ptr` 及携带分配长度和共享资源的 `Deleter`。底层内存块来自 PMR 池。 |
 | **`NodeLink::writes`（FairQueue）** | **88 字节** | `NodeLink` 成员 | 内部维护 `std::list` 头结点与成员 `unordered_set`（复用桶容量）。 |
+
+会话通过 `owner.agent` 访问宿主，派生类复用基类的 `owner`。这两项调整各减少一个 8 字节的常驻引用。按 750 条 TCP/TLS 和 250 条 UDP/DTLS 同时满额计算，会话对象合计占用 `750 × 1296 + 250 × 1032 = 1,230,000` 字节。复用 `owner` 节省 8000 字节（约 7.8 KiB），两项累计节省 16000 字节（约 15.6 KiB）。临时参数 `Start` 的缩减另计。
 
 估算 UDP/DTLS 内存时，按接收循环和会话分别计算缓冲区。UDP 接收区多留一个字节用于识别超长报文。
 

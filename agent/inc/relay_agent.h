@@ -69,6 +69,28 @@ class RelayAgent
                                                  std::chrono::steady_clock::time_point deadline,
                                                  std::vector<std::string> path);
 
+    /**
+     * @brief Post a timeout recheck from a transport worker to control_io.
+     * @param generation Primary generation at admission.
+     * @param service Owned service identity and exact protocol.
+     * @param destination Expected destination Node before the timeout.
+     */
+    void recheck_service(std::uint64_t generation, ServiceKey service, std::string destination);
+    /**
+     * @brief Post a validated relay error for location invalidation on control_io.
+     * @param generation Primary generation that delivered the error.
+     * @param service Owned service identity and exact protocol.
+     * @param destination Expected destination Node of the failed request.
+     * @param reason Owned service failure reported by the Node.
+     */
+    void service_failed(std::uint64_t generation, ServiceKey service, std::string destination, std::string reason);
+    /**
+     * @brief Allocate a process-wide relay ID from either transport worker.
+     * @return Unique nonzero request ID.
+     * @throws std::overflow_error If the ID space has been exhausted.
+     */
+    std::uint64_t allocate_relay_request();
+
   private:
     enum class State
     {
@@ -81,12 +103,6 @@ class RelayAgent
     const AgentConfig config_;
     AgentRouting routing_;
     NodeConnection connection_;
-    friend class Forwarder;
-    friend class AgentSession;
-    void recheck_service(std::uint64_t generation, ServiceKey service, std::string destination);
-    void service_failed(std::uint64_t generation, ServiceKey service, std::string destination, std::string reason);
-    /** @brief Allocate a nonzero request ID shared across transports, failing on exhaustion. */
-    std::uint64_t allocate_relay_request();
     std::atomic<std::uint64_t> next_relay_request_{1};
     std::shared_ptr<const Revocations> revocations_;
     StreamForwarder streams_;

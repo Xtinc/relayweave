@@ -48,7 +48,7 @@
 
 ### 2.2 握手对调度的影响
 
-[业务 TLS/DTLS 上下文](../protocol/src/tls_channel.cpp#L433)关闭会话缓存和 Ticket。[TLS 异步握手](../agent/src/stream_session.cpp#L62)等待网络时可让出执行器，签名、验签等计算仍占用调用线程。[DTLS 握手](../protocol/src/dtls_channel.cpp#L197)也在所属执行器上推进。因此需要测量 TLS 和 DTLS 突发建连期间各线程实际的调度延迟。每批 12 条连接的累计计算量不能直接换算成事件循环连续停顿时间。
+[业务 TLS/DTLS 上下文](../protocol/src/tls_channel.cpp#L433)关闭会话缓存和 Ticket。[TLS 异步握手](../agent/src/stream_session.cpp#L79)等待网络时可让出执行器，签名、验签等计算仍占用调用线程。[DTLS 握手](../protocol/src/dtls_channel.cpp#L197)也在所属执行器上推进。因此需要测量 TLS 和 DTLS 突发建连期间各线程实际的调度延迟。每批 12 条连接的累计计算量不能直接换算成事件循环连续停顿时间。
 
 本轮所有对照沿用同一套现有证书。签发算法、换证和密钥交换组均放到第 9 节最后讨论，不影响线程拆分与缓冲调整的验收。
 
@@ -62,9 +62,9 @@
 |---|---|---:|---:|
 | Node [DatagramMgr](../node/src/datagram_mgr.cpp#L107) | 一个共享业务端口，汇聚各 Agent 的数据报 | 2 MiB | 4 MiB |
 | Node [LnkChannel](../protocol/src/lnk_channel.cpp#L91) | 一个独立的 NodeLink UDP 端口，汇聚跨节点流量 | 2 MiB | 4 MiB |
-| 消费 Agent [listener_socket](../agent/src/datagram_forwarder.cpp#L33) | 每个 UDP/DTLS 转发配置一个，接收本地客户端数据 | 512 KiB | 1 MiB |
-| 两端 Agent [transfer](../agent/src/datagram_session.cpp#L112) | 每端每条关联一个，接收 Node 转发的数据 | 512 KiB | 1 MiB |
-| 发布 Agent [target](../agent/src/datagram_session.cpp#L94) | 每条关联一个，接收目标服务的回复 | 512 KiB | 1 MiB |
+| 消费 Agent [listener_socket](../agent/src/datagram_forwarder.cpp#L34) | 每个 UDP/DTLS 转发配置一个，接收本地客户端数据 | 512 KiB | 1 MiB |
+| 两端 Agent [transfer](../agent/src/datagram_session.cpp#L98) | 每端每条关联一个，接收 Node 转发的数据 | 512 KiB | 1 MiB |
+| 发布 Agent [target](../agent/src/datagram_session.cpp#L80) | 每条关联一个，接收目标服务的回复 | 512 KiB | 1 MiB |
 
 Node 的两个共享端口承接多条流，缓冲总量不随中继数增加。Agent 的关联 socket 随活跃客户端增加，因此采用较小的单个上限。[混合压测的主要流量](../benchmark/cloud_mix.py#L382)从目标服务发往客户端，依次由发布 Agent 的 `target`、Node 的共享业务 socket 和消费 Agent 的 `transfer` 接收。只调大消费端监听器无法覆盖这个方向。
 
@@ -122,7 +122,7 @@ flowchart TB
 
 **与 Node 的共通点。** [NodeSession](../node/src/node_session.cpp#L25) 在创建时选择 `StreamPipeline` 或 `DatagramMgr`。[SessionTransfer](../node/src/node_session.cpp#L605) 统一编排资源准备、激活、转发和释放。Agent 借用这种阶段划分。Node 需要在控制线程协调两端及跨节点 Flow，Agent 只处理本端。方案 A 把会话主协程留在所属传输线程，省去每阶段往返控制线程的等待，也无需为两端抽出共同的会话基类。
 
-跨线程沿用 [select_relay()](../agent/src/relay_agent.cpp#L305) 一类的异步选路调用。控制通知按同一主控连接的接收顺序投递，消息参数随任务移动，控制路由保留弱引用。每个协程、socket 和定时器从创建开始绑定所属执行器。数据转发不跨线程逐包投递，不给会话表增加共享锁。
+会话经所属 Forwarder 的宿主引用 `owner.agent` 调用 [select_relay()](../agent/src/relay_agent.cpp#L305)、`recheck_service()` 和 `service_failed()`。跨线程投递由 `RelayAgent` 完成。控制通知按同一主控连接的接收顺序投递，消息参数随任务移动，控制路由保留弱引用。每个协程、socket 和定时器从创建开始绑定所属执行器。数据转发不跨线程逐包投递，不给会话表增加共享锁。
 
 ## 4. 控制协议和精确分发
 
@@ -166,7 +166,7 @@ flowchart TB
 1. [AgentControl](../agent/src/agent_control.cpp#L452) 先校验 `node_id`，用 `config::required_protocol()` 解析一次完整协议并保留命令名。必要字段校验完成后才能更新服务位置或触发重新发现。
 2. [is_datagram()](../protocol/inc/message.h#L46) 只决定投递方向。`tcp/tls` 进入 `StreamForwarder`，`udp/dtls` 进入 `DatagramForwarder`。把已解析协议、原主控路由和消息参数一起传递。
 3. 传输线程按第 4.1 节核对会话身份和完整协议。同线程的 `tcp` 与 `tls`、`udp` 与 `dtls` 也不能互相匹配。Opened 后仍可能按请求号收到 Error。已就绪的单跳 TCP/TLS 可直接以数据流结束，回收不依赖 Closed。
-4. 同一 Agent 可同时承担同一条单跳中继的两个角色。保留 [endpoints_ 的一对多匹配](../agent/src/forwarder.cpp#L269)。一次 Ready 只投一个线程，该线程唤醒两个本地会话。回收时只删除当前会话持有的表项。
+4. 同一 Agent 可同时承担同一条单跳中继的两个角色。保留 [endpoints_ 的一对多匹配](../agent/src/forwarder.cpp#L202)。一次 Ready 只投一个线程，该线程唤醒两个本地会话。回收时只删除当前会话持有的表项。
 
 首次发现、重新发现、节点迁移和服务失效按 `ServiceKey` 定向通知，`service.result` 继续在控制线程处理。同一节点承载多个服务时，控制线程按查询发出顺序确认最新探测地址，保留各服务独立的待答请求和冷却时间。只改变地址时更新探测目标，不向传输线程重复投递。主控断开、拓扑变更和吊销策略更新需要通知两个传输线程。所有单会话消息均禁止猜测协议或向另一线程重投。
 
@@ -177,14 +177,14 @@ flowchart TB
 | 情况 | 处理规则 |
 |---|---|
 | 五种消息中任一条缺少 `protocol`、取值非法，或 `node_id` 缺失、类型错误、为空 | 记录命令及错误字段，断开主控，按该代连接断开流程取消中继并重连 |
-| Offer 可分发且 UUID 有效，但服务不存在、协议不符或票据等参数非法 | 及时回复 [`relay.reject`](../agent/src/forwarder.cpp#L238)。无有效 UUID 时记录并丢弃，不猜测端点 |
+| Offer 可分发且 UUID 有效，但服务不存在、协议不符或票据等参数非法 | 及时回复 [`relay.reject`](../agent/src/forwarder.cpp#L232)。无有效 UUID 时记录并丢弃，不猜测端点 |
 | Opened 已匹配有效 Consumer 和协议，但端点校验失败 | 只终止该请求。尚未安装端点时按 `request_id` 发送 Cancel |
 | 已定位会话但完整协议冲突 | 记录并拒绝推进状态，不用冲突消息取消会话 |
 | 身份和协议已匹配，Ready、Closed 或 Error 业务载荷非法 | 仅终止对应会话，保留首次原因，校验完成前不提交就绪或终止状态 |
-| 已取消会话收到同代且匹配的通知 | 不允许 Ready 重新激活。仍接收 [Closed / Error 终止确认](../agent/src/agent_session.cpp#L110)，避免重复取消 |
+| 已取消会话收到同代且匹配的通知 | 不允许 Ready 重新激活。仍接收 [Closed / Error 终止确认](../agent/src/agent_session.cpp#L155)，避免重复取消 |
 | Opened 找不到对应 Consumer，或请求号缺失、格式错误 | 直接忽略，不补发 `relay.cancel`，不增加计数、索引或定时器 |
 
-[未命中时直接返回](../agent/src/forwarder.cpp#L219)。无须区分迟到和跨线程误投，也不向另一线程查询。尚在等待的请求沿用原建立期限，已提交的 Consumer 等待端点超时后走[按请求号取消的清理流程](../agent/src/agent_session.cpp#L254)，并按[服务发现流程](RelayWeave设计.md#322-节点地址发布与-agent-服务发现全流程)合并复核原节点。取消未生效时，Node 仍可按已有建立超时回收残留端点。
+[未命中时直接返回](../agent/src/forwarder.cpp#L182)。无须区分迟到和跨线程误投，也不向另一线程查询。尚在等待的请求沿用原建立期限，已提交的 Consumer 等待端点超时后走[按请求号取消的清理流程](../agent/src/agent_session.cpp#L332)，并按[服务发现流程](RelayWeave设计.md#322-节点地址发布与-agent-服务发现全流程)合并复核原节点。取消未生效时，Node 仍可按已有建立超时回收残留端点。
 
 ### 4.5 主控重连与旧会话排空
 
@@ -198,16 +198,16 @@ flowchart TB
 
 ### 5.1 一条公共主流程
 
-保留 [AgentSession::run()](../agent/src/agent_session.cpp#L164) 为非虚主协程，统一处理阶段、异常和收尾。两个派生类直接持有具体资源，移除原 `variant`，由 [StreamSession](../agent/inc/stream_session.h) 和 [DatagramSession](../agent/inc/datagram_session.h) 分别持有对应资源。只在接入、激活、建立业务、转发入口和关闭等阶段调用协议专用方法，逐包循环留在具体实现中。
+保留 [AgentSession::run()](../agent/src/agent_session.cpp#L237) 为非虚主协程，统一处理阶段、异常和收尾。两个派生类直接持有具体资源，移除原 `variant`，由 [StreamSession](../agent/inc/stream_session.h) 和 [DatagramSession](../agent/inc/datagram_session.h) 分别持有对应资源。只在接入、激活、建立业务、转发入口和关闭等阶段调用协议专用方法，逐包循环留在具体实现中。
 
-基类声明 `virtual ~AgentSession() = default;`。关闭钩子在派生对象仍完整时由主流程调用，析构函数不调用虚关闭方法。两个派生类分别通过 `StreamForwarder&`、`DatagramForwarder&` 访问专有资源，避免向下强制转换。宿主存活到所属会话和挂起操作排空。
+主流程在派生对象仍完整时调用关闭钩子。基类的[虚析构函数](../agent/src/agent_session.cpp#L32)只归还会话名额。两种会话复用基类的 `owner`，只在访问专用接口时用 `static_cast` 转回对应的转发器类型。构造函数保留 `StreamForwarder&` 或 `DatagramForwarder&` 形参，由[编译期断言](../test/agent/agent_session_test.cpp#L37)检查两个角色均拒绝错误的转发器类型。宿主存活到所属会话和挂起操作排空。
 
 | 阶段 | `AgentSession` 公共职责 | `StreamSession` | `DatagramSession` |
 |---|---|---|---|
-| Opening | 保存服务、角色、请求号、路径、建立截止时间。Consumer 选路并发送 Open，Producer 接收 Offer | 接收已连接的本地 TCP socket 或借用目标配置 | Consumer 保存监听器编号、来源端点和首包，Producer 借用目标配置 |
+| Opening | 保存服务、角色、请求号和建立截止时间。Consumer 选路并发送 Open，随即释放完整路径。Producer 接收 Offer | 接收已连接的本地 TCP socket 或借用目标配置 | Consumer 保存监听器编号、来源端点和首包，Producer 借用目标配置 |
 | 安装端点与接入 | 校验 Node 地址、端口、UUID、票据及路径。所有步骤共用原始截止时间 | 连接 Node，读取 `connection_id`，经主控发送 Attach | 校验 `session_id`，配置分片，探测路径 MTU。经 UDP 发送 Attach，未就绪时每 500 ms 重试，受原截止时间限制 |
 | TunnelReady | 处理 Ready，激活成功后唤醒等待者。此时中继通道可用，业务认证可能还未结束 | 完成流式接入 | 读取 `UdpLimits`，激活 `UdpChannel`，保留单跳和多跳载荷上限 |
-| 业务建立 | 共用 [authorize()](../agent/src/agent_session.cpp#L311)，处理角色、允许名单、对端身份、吊销及证书到期 | TLS 握手、服务名校验、连接本地 TCP 目标和业务确认 | DTLS 握手、服务校验、连接本地 UDP 目标和业务确认 |
+| 业务建立 | 共用 [authorize()](../agent/src/agent_session.cpp#L369)，处理角色、允许名单、对端身份、吊销及证书到期 | TLS 握手、服务名校验、连接本地 TCP 目标和业务确认 | DTLS 握手、服务校验、连接本地 UDP 目标和业务确认 |
 | Ready 与转发 | 检查取消和期限，标记就绪并记录建立日志 | 复用 `relay_tcp` 和 `relay_tls`，维护半关闭与排空 | 释放建流名额，先发送首包。复用 `UdpChannel`、`DtlsChannel`、`relay_udp_connected`，更新活动时间 |
 | 关闭 | 保留首次原因，取消公共定时器，按角色、阶段和端点状态决定 Reject 或 Cancel，避免重复通知 | 正常 TLS 关闭与底层 EOF 检查。正常流结束允许读完剩余数据，强制取消关闭实际持有的 socket | 取消解析与收发，关闭会话 socket，移除来源关联。单条会话不能关闭共享监听器 |
 
@@ -215,16 +215,17 @@ flowchart TB
 
 ### 5.2 每个 Forwarder 拥有自己的状态
 
-- [Forwarder](../agent/inc/forwarder.h) 公共基类保留服务位置、请求表 `relays_`、端点多重索引 `endpoints_`、消息匹配、会话启动、撤销及完成清理。两份实例只共享代码。移除依靠 `std::get` 提取另一种协议资源的路径。
+- [Forwarder](../agent/inc/forwarder.h) 管理本线程的服务位置、请求表 `relays_`、端点多重索引 `endpoints_` 和会话生命周期。Agent 各类之间不使用友元。会话直接读取只读的 `owner.config`，Forwarder 用只读的 `AgentSession::request` 索引会话。
+- `endpoint_key()` 返回可选的端点键，供 Producer 注册和两种角色收尾时使用。`deliver()` 只在 Consumer 首次安装端点时返回新键，供 Forwarder 直接建立索引。索引中的节点名借用会话存储，释放会话前必须删除对应索引项。
 - `StreamForwarder` 只索引 `tcp/tls` 发布服务和消费侧服务位置，管理 TCP 监听与 accept 循环，创建 `StreamSession`。发布或转发配置中存在 TLS 时才创建 `tls_context_`。
 - `DatagramForwarder` 只索引 `udp/dtls` 发布服务和消费侧服务位置，管理 UDP 监听、来源关联、回复路径及空闲扫描，创建 `DatagramSession`。发布或转发配置中存在 DTLS 时才创建 `dtls_context_`。发送挂起期间保留会话和缓冲区，回收先移除来源索引再释放会话。
-- [服务位置变化](../agent/src/forwarder.cpp#L38)继续取消旧 UDP 关联。拓扑更新时，控制线程将节点集合封装为 `std::shared_ptr<const std::unordered_set<std::string>>`，连同代次和 `epoch` 投递给两侧 [`retain_nodes()`](../agent/src/agent_control.cpp#L493)。两侧复核目的节点与多跳建立中的 `epoch`，避免重复移动集合或误关仍可排空的已建立流。
+- [服务位置变化](../agent/src/forwarder.cpp#L44)继续取消旧 UDP 关联。拓扑更新时，控制线程将节点集合封装为 `std::shared_ptr<const std::unordered_set<std::string>>`，连同代次和 `epoch` 投递给两侧 [`retain_nodes()`](../agent/src/agent_control.cpp#L493)。两侧复核目的节点与多跳建立中的 `epoch`，避免重复移动集合或误关仍可排空的已建立流。
 
 ### 5.3 请求号与会话容量
 
 [Node 的 RequestKey](../node/src/relay_node.cpp#L470) 不含协议。两个传输线程通过 [RelayAgent::allocate_relay_request()](../agent/src/relay_agent.cpp#L212) 共享非零 64 位业务请求号。序列耗尽时拒绝新请求并报错，避免回绕覆盖。注册和发现继续使用控制线程自己的序列。
 
-Agent 和 [Node](../node/src/relay_node.cpp#L605) 都按传输类型限制容量。Agent 的[固定上限](../agent/inc/forwarder.h#L81)为 TCP/TLS 750 条、UDP/DTLS 250 条。Producer 和 Consumer 共享所属传输类型的名额，两类之间互不借用。
+Agent 和 [Node](../node/src/relay_node.cpp#L605) 都按传输类型限制容量。Agent 的[固定上限](../agent/inc/forwarder.h#L102)为 TCP/TLS 750 条、UDP/DTLS 250 条。Producer 和 Consumer 共享所属传输类型的名额，两类之间互不借用。
 
 1. 校验服务、角色和可用于去重的身份。UDP Consumer 另查本线程的 100 条同时建流限制。
 2. Forwarder 在所属线程检查存活会话数。满额时关闭新接入的 TCP 连接、丢弃新 UDP 客户端的报文或向发起 Offer 的 Node 回复 Reject，均不分配请求号。
@@ -245,7 +246,7 @@ Agent 和 [Node](../node/src/relay_node.cpp#L605) 都按传输类型限制容量
 基线在启动工作线程前调用 `start()`，[`stop()`](https://github.com/Xtinc/relayweave/blob/93b283d7f51888f59073e897d346ab4cfaa4d120/agent/src/relay_agent.cpp#L221) 会投递任务并等待。若只成功创建部分线程，等待未运行的执行器可能永久阻塞。
 
 - 第 4 阶段允许两个 Forwarder 暂用同一传输执行器。到第 5 阶段，`RelayAgent` 构造时像 [RelayNode](../node/src/relay_node.cpp#L21) 一样强制检查 `control_io`、`tcp_io`、`udp_io` 两两不同。
-- 参考 [Node 主程序](../node/src/main.cpp#L79)管理工作线程和退出保护。先确保三个线程均可用，再允许业务启动。可用启动屏障保持 [`start()` 的初始化顺序](../agent/inc/relay_agent.h#L42)。创建线程失败时只释放并回收已创建的线程，不等待未启动的执行器。
+- 参考 [Node 主程序](../node/src/main.cpp#L79)管理工作线程和退出保护。先确保三个线程均可用，再允许业务启动。可用启动屏障保持 [`start()` 的初始化顺序](../agent/inc/relay_agent.h#L43)。创建线程失败时只释放并回收已创建的线程，不等待未启动的执行器。
 - 启动后部分监听绑定失败也走正常排空流程。`stop()` 向控制、TCP 和 UDP 三个执行器分别投递停止任务，等待所有投递成功的任务完成。控制线程的注册发现、连接和路由各自执行清理，一个会话关闭失败不阻断同线程其他会话。
 - [进程退出入口](../agent/src/main.cpp#L148)在工作线程仍可用时调用 [stop_for_exit()](../agent/src/relay_agent.cpp#L294)。首次停止失败后再尝试一次，保留首个错误。停机成功后先排空两侧传输线程，最后退出控制线程。两次停机均失败时记录错误并以状态 1 直接退出，详见[停机顺序与任务排空](RelayWeave设计.md#812-relayagent-停机顺序与任务排空)。
 
@@ -271,15 +272,15 @@ Agent 和 [Node](../node/src/relay_node.cpp#L605) 都按传输类型限制容量
 | 场景 | 必须验证的行为 | 现有测试入口 |
 |---|---|---|
 | 协议与单次投递 | 五种消息覆盖四种协议、单跳、多跳和入口不可用。协议不匹配的 Error 回显原请求协议。验证同线程内协议不匹配和跨线程误投 | [Node 报文](../test/node/udp_session_routing_test.cpp)、[agent_cluster_control](../test/integration/agent_cluster_control_test.cpp) |
-| 异常边界 | 分别构造合法 `protocol` 缺 `node_id`、合法 `node_id` 缺或非法 `protocol` 的报文。经真实控制入口验证断开。验证 Offer 票据非法时 Reject、Opened 已匹配请求但端点非法时按请求取消 | [node_connection](../test/agent/node_connection_test.cpp#L263)、[forwarder_messages](../test/agent/forwarder_messages_test.cpp#L307) |
+| 异常边界 | 分别构造合法 `protocol` 缺 `node_id`、合法 `node_id` 缺或非法 `protocol` 的报文。经真实控制入口验证断开。验证 Offer 票据非法时 Reject、Opened 已匹配请求但端点非法时按请求取消 | [node_connection](../test/agent/node_connection_test.cpp#L263)、[forwarder_messages](../test/agent/forwarder_messages_test.cpp#L304) |
 | Opened 未命中 | 更新现有浮点请求号用例，补测合法请求号未命中、迟到和跨线程误投。断言未安装端点、不补发 Cancel，仍在等待的请求按原期限超时清理 | [forwarder_messages](../test/agent/forwarder_messages_test.cpp#L391) |
-| 服务位置复核 | 等待端点超时后收到迟到的错误，确认新位置仍能生效。校验旧代、旧节点及过期查找结果，验证并发超时和快速同节点回复不会触发重复查询。跨协议的同节点服务按两种插入顺序验证地址更新、乱序回复和迁移 | [共享地址](../test/agent/forwarder_messages_test.cpp#L132)、[迁移](../test/agent/forwarder_messages_test.cpp#L213)、[旧状态](../test/agent/forwarder_messages_test.cpp#L237)、[并发复核](../test/agent/forwarder_messages_test.cpp#L250) |
+| 服务位置复核 | 等待端点超时后收到迟到的错误，确认新位置仍能生效。校验旧代、旧节点及过期查找结果，验证并发超时和快速同节点回复不会触发重复查询。跨协议的同节点服务按两种插入顺序验证地址更新、乱序回复和迁移 | [共享地址](../test/agent/forwarder_messages_test.cpp#L129)、[迁移](../test/agent/forwarder_messages_test.cpp#L210)、[旧状态](../test/agent/forwarder_messages_test.cpp#L234)、[并发复核](../test/agent/forwarder_messages_test.cpp#L247) |
 | 身份与顺序 | 同 UUID 不同 Node 各自匹配，双角色同时就绪。覆盖 Opened 后 Error、取消后终止确认、重复通知、旧会话未排空时新代次复用 UUID、旧选路结果和迟到断开回调 | [forwarder](../test/agent/forwarder_test.cpp)、[agent_reconnect](../test/integration/agent_reconnect_test.cpp) |
 | 吊销恢复 | 模拟持久化后仅一侧成功，重连下发同一版本，确认两侧完成后才就绪。覆盖旧代确认、同版本异内容、更新中停机 | [device_identity](../test/integration/device_identity_test.py)、[agent_lifecycle](../test/agent/agent_lifecycle_test.cpp) |
 | 数据与关闭 | TCP 半关闭、TLS 正常排空、UDP 首包与超时、DTLS 服务确认、双向分片预算及多跳路径保持原语义 | [agent_session](../test/agent/agent_session_test.cpp)、[端到端测试清单](../test/integration/CMakeLists.txt) |
 | UDP 接收缓冲 | 覆盖第 2.3.1 节五类 socket 的首次创建和重建。在 Linux 上分别核对系统允许与截小申请时的回读值，确认 TCP、UDP 发送缓冲不受影响 | [Agent 会话](../test/agent/agent_session_test.cpp)、[Node UDP 路由](../test/node/udp_session_routing_test.cpp)、[端到端测试](../test/integration/CMakeLists.txt) |
-| 额度与启停 | 验证 TCP/TLS 750 条、UDP/DTLS 250 条互不挤占，两种角色共用各自传输类型的名额。满额不消耗请求号，挂起操作释放会话后名额可复用。覆盖 UDP 建流 100、首包分配和索引插入失败、协程启动失败、线程创建和监听部分失败、[停止任务抛异常](../test/agent/agent_lifecycle_test.cpp#L148)、重复停止。退出无残留 | [额度断言](../test/agent/forwarder_messages_test.cpp#L449)、[agent_lifecycle](../test/agent/agent_lifecycle_test.cpp) |
-| 退出异常 | 真实 TCP 读操作挂起时，第一次关闭失败，第二次解除挂起并排空。连续两次失败时不再重试，保留首个错误。重连测试模拟启动中断，确认 UDP 工作线程已回收 | [退出重试](../test/agent/agent_lifecycle_test.cpp#L202)、[异常清理](../test/integration/agent_reconnect_test.cpp) |
+| 额度与启停 | 验证 TCP/TLS 750 条、UDP/DTLS 250 条互不挤占，两种角色共用各自传输类型的名额。满额不消耗请求号，挂起操作释放会话后名额可复用。覆盖 UDP 建流 100、首包分配和索引插入失败、协程启动失败、线程创建和监听部分失败、[停止任务抛异常](../test/agent/agent_lifecycle_test.cpp#L147)、重复停止。退出无残留 | [额度断言](../test/agent/forwarder_messages_test.cpp#L458)、[agent_lifecycle](../test/agent/agent_lifecycle_test.cpp) |
+| 退出异常 | 真实 TCP 读操作挂起时，第一次关闭失败，第二次解除挂起并排空。连续两次失败时不再重试，保留首个错误。重连测试模拟启动中断，确认 UDP 工作线程已回收 | [退出重试](../test/agent/agent_lifecycle_test.cpp#L201)、[异常清理](../test/integration/agent_reconnect_test.cpp) |
 
 ### 7.2 性能对照
 

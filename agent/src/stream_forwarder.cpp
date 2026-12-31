@@ -9,8 +9,8 @@ StreamForwarder::StreamForward::StreamForward(asio::any_io_executor executor, co
 }
 
 StreamForwarder::StreamForwarder(RelayAgent &agent, asio::any_io_executor executor, asio::ssl::context &identity,
-                                 const AgentConfig &config)
-    : Forwarder(agent, std::move(executor), config, stream_capacity)
+                                 const AgentConfig &config, std::shared_ptr<const Revocations> policy)
+    : Forwarder(agent, std::move(executor), config, stream_capacity, std::move(policy))
 {
     configure(identity, false, tls_context_, stream_forwards_);
 }
@@ -34,7 +34,10 @@ void StreamForwarder::start()
 
     for (auto &forward : stream_forwards_)
     {
-        log_listener(forward.config);
+        const auto &config = forward.config;
+        PROXY_INFO_PRINT("Forward listening %s %s:%u -> service=%s",
+                         relay_protocol_name(config.protocol).data(), config.listen_address.c_str(),
+                         static_cast<unsigned int>(config.listen_port), config.service.c_str());
         spawn_task(accept_stream(forward), "Local stream accept loop");
     }
 }
@@ -69,14 +72,12 @@ asio::awaitable<void> StreamForwarder::accept_stream(StreamForward &forward)
 
         try
         {
-            auto start = prepare_consumer(service);
+            auto start = prepare_consumer(service, forward.config.peer_id);
             if (!start)
             {
                 continue;
             }
-            auto relay = std::make_shared<StreamSession>(*this, std::move(*start));
-            relay->expected_peer = forward.config.peer_id;
-            relay->sockets.local = std::move(socket);
+            auto relay = std::make_shared<StreamSession>(*this, std::move(*start), std::move(socket));
             start_relay(std::move(relay), forward.config.path);
         }
         catch (const std::exception &error)

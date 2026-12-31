@@ -43,11 +43,11 @@ class NodeConnection
      */
     const std::string &node_id() const noexcept;
     std::uint64_t generation() const noexcept { return generation_; }
-    /** @brief Copy the primary control route on control_io.
-     * @return Identified Node and weak primary control channel.
+    /**
+     * @brief Address a business Node through the current primary on control_io.
+     * @param node Logical Node ID, including node_id() for the primary itself.
+     * @return Owned Node ID, weak primary channel and its generation.
      */
-    ServerRoute route() const { return route(node_id_); }
-    /** @brief Address the given business Node through the current primary. */
     ServerRoute route(std::string node) const;
     /** @brief Borrow the primary Node address selected for this Agent's label on control_io.
      * @return Selected address while ready(); valid until the next identification. */
