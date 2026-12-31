@@ -16,7 +16,7 @@ UDP 通配监听仍由系统选择回包源地址；使用同网段多个本地�
 
 ## 1. 包与版本
 
-项目通过 CPack 的 DEB generator 从一次构建生成四个独立组件包：
+项目通过 CPack 的 DEB generator 从一次构建生成五个独立组件包。
 
 | 包 | 程序 | 用途 |
 |---|---|---|
@@ -24,6 +24,7 @@ UDP 通配监听仍由系统选择回包源地址；使用同网段多个本地�
 | `relayweave-agent` | `relayweave-agent` | 发布本地服务并建立本地 forward |
 | `relayweave-proxy` | `relayweave-proxy` | HTTP、HTTPS CONNECT 和 SOCKS5 应用层代理 |
 | `relayweave-dashboard` | `relayweave-dashboard` | 独立集群看板，经服务端 Agent 发布给客户端浏览器 |
+| `relayweave-deploy` | `relayweave-deploy` | 可选的[集群升级执行服务](RelayWeave集群升级操作.md)，单独安装和维护 |
 
 包文件使用 Debian 标准名称：
 
@@ -32,6 +33,7 @@ relayweave-node_<upstream-version>-<debian-release>_<architecture>.deb
 relayweave-agent_<upstream-version>-<debian-release>_<architecture>.deb
 relayweave-proxy_<upstream-version>-<debian-release>_<architecture>.deb
 relayweave-dashboard_<upstream-version>-<debian-release>_all.deb
+relayweave-deploy_<upstream-version>-<debian-release>_all.deb
 ```
 
 例如：
@@ -49,7 +51,7 @@ relayweave-proxy_1.1.1-3_arm64.deb
 
 应用输出的版本、CMake project version 和包的 upstream version 来自同一 `PROJECT_VERSION`。只修改 Debian 构建或维护脚本而应用版本不变时，可以递增 revision，例如从 `1.1.0-1` 变为 `1.1.0-2`。
 
-Dashboard 是纯 Python 包，架构固定为 `all`。构建时只复制源码，不绑定构建机的 Python 版本；运行时使用系统 `python3` 及发行版提供的 cryptography、Flask、cbor2 和 Waitress。安装包中的 Python 最低版本约束（当前为 `>= 3.10`）不是固定版本要求，部署端无需与构建机使用相同的 Python 版本。其他包的架构由 CPack/DPKG 根据当前构建目标自动填写，例如 `amd64`、`arm64` 或 `armhf`。包文件名始终包含架构；交叉编译时必须确保工具链目标与 Debian architecture 一致。
+Dashboard 是纯 Python 包，架构固定为 `all`。构建时只复制源码，不绑定构建机的 Python 版本；运行时使用系统 `python3` 及发行版提供的 cryptography、Flask、cbor2 和 Waitress。安装包中的 Python 最低版本约束（当前为 `>= 3.10`）不是固定版本要求，部署端无需与构建机使用相同的 Python 版本。Deploy 也使用 `all` 架构，依赖 Python 3.10 以上、OpenSSL 3、APT 和 systemd。其余包的架构由 CPack/DPKG 根据当前构建目标自动填写，例如 `amd64`、`arm64` 或 `armhf`。包文件名始终包含架构；交叉编译时必须确保工具链目标与 Debian architecture 一致。
 
 ## 2. 构建环境
 
@@ -172,6 +174,8 @@ scripts/build_deb.sh
 - 使用单作业编译，降低小内存设备的峰值占用；
 - 把结果写入 `build-package/packages/`。
 
+Deploy Deb 与架构无关，可在所有主机安装同一份。用 Python 3 [制作集群升级包](RelayWeave集群升级操作.md#打包与升级)，无需发布密钥。运行时保留 OpenSSL 用于 Node 证书身份认证。
+
 指定构建目录、Debian revision 或并行数：
 
 ```console
@@ -222,7 +226,7 @@ Git 对 `packaging/` 文件统一要求 LF 换行；CMake 还会把 `conffiles`�
 | 证书目录 | `/etc/relayweave/certs/` | `/etc/relayweave/certs/` | 不需要 |
 | 部署工具 | `/usr/sbin/relayweave-provision-agent` | `/usr/sbin/relayweave-provision-node` | `/usr/sbin/relayweave-provision-proxy` |
 
-四个组件包只安装运行文件和部署工具，不安装仓库中的文档、README 或 requirements.txt。文档从源码仓库查阅。route 模块静态链接到 Node 和 Agent，不单独打包；测试、诊断程序及测试证书不安装。
+各组件包只安装运行文件和部署工具，不安装仓库中的文档、README 或 requirements.txt。文档从源码仓库查阅。route 模块静态链接到 Node 和 Agent，不单独打包；测试、诊断程序及测试证书不安装。
 
 Node 的 UDP 建立超时使用 `udp.setup_timeout_ms`，默认 8000 毫秒；旧 `udp.service_wait_timeout_ms` 已删除，升级已有配置时需要移除旧字段。服务离线仅在 Agent 本地等待，不分配 Node 资源。
 
@@ -394,6 +398,8 @@ sysctl net.core.rmem_default
 
 ## 6. 升级
 
+本节说明当前的手工升级流程。通过 Dashboard 暂存预检和统一切换见[集群升级操作](RelayWeave集群升级操作.md)。
+
 **1.1.1 升级**　全部 Node 和 Agent 的中继通知都依赖完整的 `protocol` 字段，请成组升级或回退，避免与 1.1.0 混用。Linux 主机先按[第 5.2 节](#52-linux-udp-接收缓冲)检查 UDP 缓冲。
 
 在同一维护窗口先停用相关 Agent 和 Node，在各主机上按角色安装本地包。以下示例采用 1.1.1 默认 Debian revision 3 和 arm64 架构，文件名以实际产物为准。
@@ -411,7 +417,7 @@ sudo apt install ./relayweave-proxy_1.1.1-3_arm64.deb
 - 升级或重复安装不重启服务，已有进程继续运行；
 - 原本停止的服务不会因为升级被意外启动；
 - 保留原有开机启动设置，不重新 enable 或 disable 服务；
-- 四个组件可分别安装。先确认所有相关 Node 与 Agent 均已切换到配套版本，再启动 Node 和 Agent。回退也按同一范围执行。
+- 各组件可分别安装。先确认所有相关 Node 与 Agent 均已切换到配套版本，再启动 Node 和 Agent。回退也按同一范围执行。
 
 软件文件在安装时更新。需要加载新程序和配置时，手动执行 `sudo systemctl restart relayweave-<role>`；也可以等下次开机启动服务，前提是对应服务保持 enabled。`systemctl daemon-reload` 只重新读取 unit 定义，不会重启已有进程。这一策略控制包安装脚本的启停行为，不提供整套文件延迟替换机制。
 

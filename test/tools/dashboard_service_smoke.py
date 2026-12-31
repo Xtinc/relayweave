@@ -385,9 +385,9 @@ def main() -> None:
                     assert line.startswith('[INF]'), 'Relay lifecycle progress leaked out of INF'
                     match = re.search(
                         r'Relay (\[\+\]|\[x\]) (tcp|tls) consumer '
-                        r'service=(\S+) device=(\S+) uuid=(\d+)(?: reason=.*)?$', line)
-                    assert match, 'Relay lifecycle fields lack a stable order'
-                    assert match[4] == ('test-producer' if match[2] == 'tls' else '-'), line
+                        r'service=(\S+) uuid=(\d+) device=(\S+)(?: reason=.*)?$', line)
+                    assert match, f'Relay lifecycle fields lack a stable order: {line}'
+                    assert match[5] == ('test-producer' if match[2] == 'tls' else '-'), line
                     relay_events.append((match[1], match.groups()[1:]))
             opened = [identity for event, identity in relay_events if event == '[+]']
             closed = [identity for event, identity in relay_events if event == '[x]']

@@ -43,6 +43,11 @@ class FlowCollectionTest(unittest.TestCase):
                    "c": [half("egress", 5), half("egress", 6)]}
         view = collect(reports).snapshot(True)
         self.assertEqual((view["flow_count"], view["route_count"]), (6, 6))
+        ssh = [route for route in view["routes"] if route["service"] == "ssh"]
+        self.assertEqual(len({route["id"] for route in ssh}), 5)
+        self.assertEqual(len({route["color"] for route in ssh}), 1)
+        filtered = FlowMapRenderer().render(view, service="ssh", protocol="tls")
+        self.assertEqual(filtered["routes"][0]["color"], ssh[0]["color"])
 
     def test_tail_first_and_before_topology(self):
         collector = FlowCollection()

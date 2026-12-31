@@ -14,17 +14,23 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import ExitStack
+import errno
 import gzip
+import hashlib
+import hmac
 import json
 import math
 import re
 import signal
+import shutil
 import ssl
 import subprocess
 from datetime import datetime, timezone
 from cryptography import x509
 import sys
 import time
+import tempfile
+import threading
 from pathlib import Path
 
 from flask import Flask, abort, jsonify, render_template, request
@@ -40,9 +46,13 @@ from ip_location import IpLocationCache, PENDING_LOCATION  # noqa: E402
 from proxy_client import control_context, DeviceMismatch, ProxyControlClient, Snapshot  # noqa: E402
 from proxy_protocol import valid_device_id  # noqa: E402
 from service_runtime import RequestDrain  # noqa: E402
+import upgrade  # noqa: E402
 
 app = Flask(__name__, template_folder="templates", static_folder=None)
 _client: ProxyControlClient | None = None
+_upgrade = None
+_upload = threading.Lock()
+_build = {}
 _flow_renderer = FlowMapRenderer()
 _location_cache: IpLocationCache | None = None
 _location_fallback = PENDING_LOCATION
@@ -98,7 +108,72 @@ def index():
         dashboard_css=_template_asset("dashboard.css"),
         flow_lanes_js=_template_asset("flow_lanes.js"),
         dashboard_js=_template_asset("dashboard.js"),
+        upgrades_enabled=_upgrade is not None,
     )
+
+
+@app.route("/api/upgrade", methods=["GET", "POST"])
+def api_upgrade():
+    manager = _upgrade
+    if not manager:
+        abort(404)
+    if not re.fullmatch(r"(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?", request.host):
+        abort(403)
+    if request.method == "GET":
+        return jsonify(manager.status() | _build), 200, {"Cache-Control": "no-store"}
+    operator = request.headers.get("X-Upgrade-Operator", "")
+    token = request.headers.get("Authorization", "")
+    expected = manager.settings["operators"].get(operator, "")
+    if (request.headers.get("Origin") != request.host_url.rstrip("/")
+            or not token.startswith("Bearer ") or len(token) < 39 or not expected
+            or not hmac.compare_digest(expected, hashlib.sha256(token[7:].encode()).hexdigest())
+            or manager.error or not manager.ready.is_set() or not manager.view()["admin"]):
+        abort(403)
+    action = request.args.get("action")
+    if action not in ("prepare", "confirm", "cancel", "resume", "rollback", "remove", "resolve"):
+        abort(400)
+    archive = None
+    if action == "prepare":
+        if request.mimetype != "application/octet-stream" or not 0 < (request.content_length or 0) <= upgrade.wire.MAX_BYTES:
+            abort(400)
+        if not _upload.acquire(False):
+            abort(409)
+        try:
+            # The upload and unpacked files coexist with the two SQLite databases.
+            size = request.content_length
+            if shutil.disk_usage(manager.root).free < 2 * size + 64 * 1024**2:
+                raise OSError(errno.ENOSPC, "insufficient upload space")
+            with tempfile.NamedTemporaryFile(dir=manager.root, prefix=".upgrade-upload-", delete=False) as f:
+                archive = Path(f.name)
+                received = 0
+                while block := request.stream.read(upgrade.wire.BLOCK):
+                    received += len(block)
+                    if received > size:
+                        abort(413)
+                    f.write(block)
+                if received != size:
+                    abort(400)
+        except Exception as exc:
+            if archive:
+                archive.unlink(missing_ok=True)
+            _upload.release()
+            if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT):
+                return jsonify(error="Insufficient disk space for upgrade"), 507
+            raise
+    elif not request.is_json:
+        abort(400)
+    future = manager.submit(action, operator, request.args.get("run"), archive,
+                            request.args.get("accept_missing_baseline") == "yes", request.args.get("node"))
+    if archive:
+        future.add_done_callback(lambda _: _upload.release())
+        return jsonify(accepted=True), 202
+    try:
+        future.result(timeout=2)
+    except FutureTimeout:
+        return jsonify(accepted=True), 202
+    except (ValueError, KeyError, TypeError, OSError, upgrade.tarfile.TarError) as exc:
+        return jsonify(error=str(exc)[:300]), 409
+    return jsonify(accepted=True), 202
 
 
 def _normalize_fingerprint(value):
@@ -530,6 +605,7 @@ def _check_credentials(config: dict) -> tuple[ssl.SSLContext, str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Proxy cluster dashboard", allow_abbrev=False)
     parser.add_argument("--version", action="version", version=f"RelayWeave Dashboard {_version()}")
+    parser.add_argument("--upgrade-config", type=Path, help="explicit path to upgrade.json")
     parser.add_argument("--check-config", action="store_true", help="validate without connecting or opening SQLite")
     parser.add_argument(
         "config", type=Path, help="dashboard entry-node JSON (Agent format also accepted)"
@@ -562,6 +638,8 @@ def main() -> int:
     try:
         config = _load_agent_config(config_path)
         context, summary = _check_credentials(config)
+        settings_path = args.upgrade_config or config_path.with_name("upgrade.json")
+        settings = upgrade.load_settings(settings_path) if args.upgrade_config or settings_path.exists() else None
     except (OSError, KeyError, TypeError, ValueError, x509.ExtensionNotFound, x509.DuplicateExtension) as error:
         print(f"[FAIL] failed to load {config_path}: {error}", file=sys.stderr)
         return 78
@@ -569,7 +647,8 @@ def main() -> int:
         print(f"Dashboard http=127.0.0.1:{args.http_port} {summary}")
         return 0
 
-    global _client, _location_cache, _location_fallback
+    global _client, _location_cache, _location_fallback, _upgrade, _build
+    _build = {"dashboard_version": _version(), "dashboard_build": upgrade.wire.digest(Path(__file__))}
     previous_sigterm = signal.signal(signal.SIGTERM, _request_shutdown)
     try:
         with ExitStack() as cleanup:
@@ -589,6 +668,10 @@ def main() -> int:
                 **config,
             )
             cleanup.callback(_client.stop)
+            if settings:
+                _upgrade = upgrade.Manager(settings, config["ca_file"], args.database.resolve().parent,
+                                             _client.deployment_view).start()
+                cleanup.callback(_upgrade.close)
             requests = RequestDrain(app)
             cleanup.callback(requests.close)
             _client.start()
@@ -597,7 +680,8 @@ def main() -> int:
             print(f"[dashboard] serving http://127.0.0.1:{args.http_port}/", flush=True)
             try:
                 from waitress import serve
-                serve(requests, host="127.0.0.1", port=args.http_port)
+                # Waitress rejects lengths greater than or equal to its limit.
+                serve(requests, host="127.0.0.1", port=args.http_port, max_request_body_size=upgrade.wire.MAX_BYTES + 1)
             except KeyboardInterrupt:
                 pass
     except IncompatibleHistory as error:

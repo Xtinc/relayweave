@@ -115,12 +115,17 @@ five seconds. Membership and report changes invalidate the snapshot.
 The Master builds the next version on demand when a query arrives.
 
 Overview shows cluster status, current alerts, the flow map and history charts.
-Topology expands the map. Analytics groups
-the charts, a directed link matrix and the five largest traffic contributors.
-The matrix supports RTT, jitter, loss, PMTU and quality score. Deeper blue means
-a higher value of the selected metric within the current snapshot. The legend
-shows the measured range. Amber, red and gray dots mark warning, critical and
-unknown link health independently of that metric. Select a cell to open both link directions.
+Topology expands the map. Analytics groups the charts and the five largest traffic contributors.
+Both views show **Link quality**. Each point represents one direction of a link.
+The axes show RTT and packet loss, with extra space for low loss rates. Dashed lines mark
+200 ms, 1% and 10%. Circles, diamonds and squares indicate healthy, warning and critical
+links. A blue ring marks an active route. **Issues** hides healthy links without rescaling
+the plot. Stale or incomplete measurements remain available below it in both modes.
+
+Hover or focus a point to compare both directions and highlight the reverse link when visible.
+Press Escape to dismiss the comparison. Select a point or a link below the plot to inspect
+both directions in Topology.
+
 Services shows the five busiest groups above the registrations. Filter registrations
 by client activity or offline status. Events provides the searchable journal.
 Agents (`/#agents`) lists online connections in pages of 12. Search by device,
@@ -323,6 +328,7 @@ API response still includes the full SVG with the widths and shares in steps 5 a
   Position direction arrows on the corresponding shifted straights.
 
 Run `node test/tools/dashboard_bandwidth_test.cjs` to check round alignment, gaps and live updates.
+Run `node test/tools/dashboard_links_test.cjs` to check link filtering, scales and marker placement.
 Run `node test/tools/dashboard_policy_test.cjs` to check read-only controls, pending requests and error messages.
 Run `node test/tools/dashboard_lanes_test.cjs` at the repository root to check
 lane geometry without installing browser dependencies.
@@ -344,7 +350,7 @@ Nodes; it does not sum both incident hops. Pending or disconnected collections
 have unknown counts, and partial rounds expose known counts as lower bounds.
 These counts describe businesses rather than physical NodeLinks.
 
-Routes use a restrained transit palette, matching line swatches in the legend.
+Routes for the same service share a stable color across protocols and filters.
 The map uses a subtle dot grid and theme-aware station, label and ring colors.
 Stations remain above all tracks. Click or keyboard-activate a Node, Agent,
 route section, or legend button to inspect its details. Shared sections list their
@@ -358,13 +364,17 @@ clear selection and show an explanatory message.
 The desktop map and inspector share a responsive row. On small screens
 the inspector moves below the map. Its node list shows bandwidth headroom
 and prioritizes critical and warning states. Select a row to inspect the node
-and use the Node health button to return to the list. Route legends scroll horizontally in a fixed
-footer row. Diagnostic fields and business identifiers expand in the inspector;
+and use the Node health button to return to the list. The single-row legend totals
+visible flows by service. Open **+N more** or **Services** on smaller screens.
+Hover or focus a service to preview its routes. Activate it to compare consumers,
+paths and counts, with protocols and producers shown per row when they differ.
+Select a route to inspect it, or select it again to clear the selection.
+Escape or a click outside closes the list. Diagnostic fields and business identifiers expand in the inspector;
 the default page has concise labels and no persistent instruction paragraphs.
 
-ICMP measurements are available through Node and route details in the inspector.
-Select **PMTU** in the Link quality matrix to see the IPv4 path MTU for each
-directed Node link in bytes. A dash indicates a missing, expired or unknown
+ICMP measurements are available through Node and route details in the inspector,
+as well as the Link quality comparison (including IPv4 path MTU
+`mtu` in bytes). A dash indicates a missing, expired or unknown
 `mtu` value. This includes snapshots from earlier versions.
 The map draws business routes without ICMP curves, measurement labels or a layer
 toggle. Display warnings use RTT at least 200 ms, jitter at least 50 ms or loss at least 1%; loss
@@ -377,7 +387,7 @@ Node stations show their name and capacity, with connection counts in the panel.
 The initial map automatically
 fits the available area without scrollbars, reserving room for Agents when only
 idle Nodes are present. After zooming in, drag the map or use the directional
-buttons to pan. Hovering or focusing a legend entry previews the route. The
+buttons to pan. Hovering or focusing a route in the list previews its path. The
 mouse wheel scrolls the page. Default fitting caps enlargement at 125%.
 All snapshot refreshes preserve the current view, including route and membership
 changes. Fit explicitly reframes all current stations and routes, including new

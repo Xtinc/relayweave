@@ -206,7 +206,8 @@ class FlowCollection:
             route = routes.setdefault(key, {k: v for k, v in flow.items() if k != "business"})
             if "id" not in route:
                 digest = hashlib.sha256(key.encode()).hexdigest()
-                route.update(id=digest, color=ROUTE_COLORS[int(digest[:8], 16) % len(ROUTE_COLORS)], businesses=[])
+                service_hash = hashlib.sha256(flow["service"].encode()).digest()
+                route.update(id=digest, color=ROUTE_COLORS[service_hash[0] % len(ROUTE_COLORS)], businesses=[])
             route["businesses"].append(flow["business"])
         for route in routes.values():
             route["businesses"].sort(key=lambda item: json.dumps(item, sort_keys=True))

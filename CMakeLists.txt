@@ -94,6 +94,7 @@ add_subdirectory(agent)
 add_subdirectory(proxy)
 if(NOT WIN32)
     add_subdirectory(dashboard)
+    add_subdirectory(deploy)
 endif()
 
 set(pch_headers <asio.hpp> <asio/ssl.hpp> <nlohmann/json.hpp>)

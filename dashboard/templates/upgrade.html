@@ -1,0 +1,37 @@
+<section class="card table-card" id="upgrade" data-views="upgrade" hidden>
+  <div class="card-head">
+    <h2><svg class="icon" aria-hidden="true"><use href="#icon-servers"/></svg>Cluster upgrade</h2>
+    <span class="hint" id="up-count"></span>
+  </div>
+  <div class="upgrade-layout">
+    <div>
+      <h3 id="up-phase" aria-live="polite">Connecting…</h3>
+      <p class="hint" id="up-note"></p>
+      <ol id="up-steps" aria-label="Upgrade progress">
+        <li>Prepare</li><li>Confirm</li><li>Upgrade</li><li>Verify</li>
+      </ol>
+      <p id="up-error" role="alert"></p>
+      <table><thead><tr><th>Node</th><th>Connection</th><th>Task</th></tr></thead>
+        <tbody id="up-targets"></tbody></table>
+    </div>
+    <form id="up-form" autocomplete="off">
+      <label>Operator<input id="up-user" autocomplete="off"></label>
+      <label>Upgrade token<input id="up-token" type="password" autocomplete="off"></label>
+      <label id="up-file-label">Release package (.tar)<input id="up-file" type="file" accept=".tar"></label>
+      <label id="up-risk" hidden><input type="checkbox" id="up-ack"> Proceed without automatic rollback for <span id="up-missing"></span></label>
+      <div class="upgrade-actions">
+        <button type="button" class="primary-btn" value="prepare" disabled>Prepare upgrade</button>
+        <button type="button" class="primary-btn" value="confirm" hidden disabled>Confirm upgrade</button>
+        <button type="button" class="primary-btn" value="resume" hidden disabled>Reconcile &amp; resume</button>
+        <button type="button" class="quiet-btn" value="cancel" hidden disabled>Cancel preparation</button>
+        <button type="button" class="quiet-btn danger" value="rollback" hidden disabled>Roll back</button>
+        <button type="button" class="quiet-btn" value="resolve" hidden disabled>Close recovered run</button>
+      </div>
+      <span role="status" id="up-feedback"></span>
+      <div id="up-maintenance" hidden>
+        <label>Retired node<select class="svc-select" id="up-member"></select></label>
+        <button type="button" class="quiet-btn danger" value="remove" hidden disabled>Remove offline member</button>
+      </div>
+    </form>
+  </div>
+</section>

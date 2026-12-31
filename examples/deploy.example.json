@@ -1,0 +1,5 @@
+{
+  "node_config": "node.json",
+  "port": 19091,
+  "dashboard_port": 5000
+}

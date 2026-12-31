@@ -1,0 +1,5 @@
+install(FILES deploy.py deploy_host.py ../dashboard/deploy_shared.py DESTINATION usr/lib/relayweave/deploy COMPONENT deploy)
+configure_file("../packaging/deploy/relayweave-deploy" relayweave-deploy @ONLY NEWLINE_STYLE UNIX)
+install(PROGRAMS "${CMAKE_CURRENT_BINARY_DIR}/relayweave-deploy" DESTINATION usr/bin COMPONENT deploy)
+install(FILES ../packaging/deploy/relayweave-deploy.service DESTINATION lib/systemd/system COMPONENT deploy)
+install(FILES ../examples/deploy.example.json DESTINATION etc/relayweave RENAME deploy.json COMPONENT deploy)

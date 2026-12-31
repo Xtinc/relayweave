@@ -49,7 +49,7 @@
   <symbol id="icon-alert" viewBox="0 0 24 24"><path d="M10 5q2-4 4 0l8 14q1 2-2 2H4q-3 0-2-2zM12 9v5m0 3v.2"/></symbol>
   <symbol id="icon-log" viewBox="0 0 24 24"><path d="M4 6h2m4 0h10M4 12h2m4 0h10M4 18h2m4 0h10"/></symbol>
   <symbol id="icon-link" viewBox="0 0 24 24"><path d="M9 15l6-6m-5 0 4-4a4 4 0 0 1 6 6l-4 4m-2 0-4 4a4 4 0 0 1-6-6l4-4"/></symbol>
-  <symbol id="icon-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9 3v18m6-18v18M3 9h18M3 15h18"/></symbol>
+  <symbol id="icon-scatter" viewBox="0 0 24 24"><path d="M3 3v18h18"/><circle cx="8" cy="15" r="1.25"/><circle cx="12" cy="10" r="1.25"/><circle cx="18" cy="6" r="1.25"/><circle cx="17" cy="15" r="1.25"/></symbol>
   <symbol id="icon-copy" viewBox="0 0 20 20"><rect x="7" y="7" width="9" height="9" rx="1.8"/><path d="M13 7V5.4A1.4 1.4 0 0 0 11.6 4H5.4A1.4 1.4 0 0 0 4 5.4v6.2A1.4 1.4 0 0 0 5.4 13H7"/></symbol>
   <symbol id="icon-check" viewBox="0 0 20 20"><path d="M4.5 10.5l3.5 3.5 7.5-8"/></symbol>
   <symbol id="icon-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></symbol>
@@ -72,6 +72,7 @@
       <a href="#events">Events <span id="alert-badge" hidden></span></a>
       <a href="#services">Services</a>
       <a href="#agents">Agents</a>
+      {% if upgrades_enabled %}<a href="#upgrade">Upgrade</a>{% endif %}
     </nav>
     <span class="conn-badge" id="conn-badge" data-state="connecting"><span class="dot"></span><span class="peer" id="peer">Connecting</span></span>
     <div class="actions">
@@ -135,7 +136,18 @@
         </div>
         <div class="flow-viewport" id="flow-viewport" aria-label="Current Flow map"><div class="flow-empty">Waiting for reports</div></div>
         <div class="map-footer">
-          <div class="flow-legend" id="flow-legend" aria-label="Active routes"></div>
+          <div class="flow-legend" id="flow-legend" role="group" aria-label="Active services">
+            <div id="legend-bar"></div>
+            <div id="legend-popup" role="group" aria-labelledby="legend-title" hidden>
+              <div class="legend-head">
+                <button type="button" id="legend-back" aria-label="Back to services" hidden><svg class="icon" aria-hidden="true"><use href="#icon-left"/></svg></button>
+                <strong id="legend-title"></strong>
+                <span id="legend-summary"></span>
+                <button type="button" id="legend-close" aria-label="Close service details"><svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></svg></button>
+              </div>
+              <div id="legend-list"></div>
+            </div>
+          </div>
           <div class="view-tools">
             <div class="control-group" role="group" aria-label="Map zoom">
               <button type="button" data-flow-view="out" aria-label="Zoom out" title="Zoom out" disabled><svg class="icon" aria-hidden="true"><use href="#icon-minus"/></svg></button>
@@ -152,7 +164,7 @@
           </div>
         </div>
       </div>
-      <aside class="card flow-inspector" id="flow-inspector" aria-label="Map details"><div class="inspector-head"><h3>Node health</h3></div></aside>
+      <aside class="card flow-inspector" id="flow-inspector" tabindex="-1" aria-label="Map details"><div class="inspector-head"><h3>Node health</h3></div></aside>
     </section>
 
     <div class="chart-row" data-views="overview analytics">
@@ -190,17 +202,26 @@
     </div>
 
     <div class="insights" data-views="analytics topology services" hidden>
-      <section class="card matrix" data-views="analytics topology">
+      <section class="card matrix" data-views="analytics topology" aria-labelledby="links-heading">
         <div class="card-head">
-          <h2><svg class="icon" aria-hidden="true"><use href="#icon-grid"/></svg>Link quality</h2>
-          <select id="matrix-metric" class="svc-select" aria-label="Link metric">
-            <option value="rtt_ms">RTT</option><option value="jitter_ms">Jitter</option>
-            <option value="mtu">PMTU</option>
-            <option value="loss_rate">Loss</option><option value="quality_score">Quality score</option>
-          </select>
+          <h2 id="links-heading"><svg class="icon" aria-hidden="true"><use href="#icon-scatter"/></svg>Link quality</h2>
+          <div class="range-segmented link-filter" id="link-filter" role="group" aria-label="Filter links">
+            <button type="button" data-filter="all" aria-controls="matrix-body" aria-pressed="true">All</button>
+            <button type="button" data-filter="issues" aria-controls="matrix-body" aria-pressed="false">Issues</button>
+          </div>
         </div>
-        <div id="matrix-body"></div>
-        <div class="matrix-key"><span class="scale" id="matrix-scale"></span><span class="warning">Warning</span><span class="critical">Critical</span><span>Unavailable</span></div>
+        <div id="matrix-body" class="scatter-wrap">
+          <span class="sr-only" id="scatter-description">Each point is a directed link. Warning thresholds are 200 ms RTT, 1% loss or 50 ms jitter. Loss of 10% or more and unusable links are critical. Select a link to inspect both directions.</span>
+          <svg class="link-scatter" id="link-scatter" role="group" aria-label="RTT versus packet loss" aria-describedby="scatter-description"></svg>
+          <div class="scatter-unmeasured" id="scatter-unmeasured" role="group" aria-label="Links without current measurements" hidden></div>
+        </div>
+        <div class="matrix-key">
+          <span class="good">Healthy</span>
+          <span class="warning">Warning</span>
+          <span class="critical">Critical</span>
+          <span class="routed">Active route</span>
+          <span class="scatter-summary" id="matrix-scale" role="status"></span>
+        </div>
       </section>
       <section class="card ranks" data-views="analytics services">
         <div class="card-head">
@@ -383,6 +404,7 @@
         <button type="button" id="service-page-next" aria-label="Next services page" aria-controls="svc-body" disabled><svg class="icon" aria-hidden="true"><use href="#icon-right"/></svg></button>
       </nav>
     </section>
+    {% if upgrades_enabled %}{% include "upgrade.html" %}{% endif %}
   </main>
   <div class="matrix-tooltip" id="matrix-tooltip" hidden role="tooltip"></div>
 </div>
@@ -392,6 +414,7 @@
 </script>
 <script>
 {{ dashboard_js }}
+{% if upgrades_enabled %}{% include "upgrade.js" %}{% endif %}
 </script>
 </body>
 </html>

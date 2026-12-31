@@ -272,6 +272,25 @@ class ProxyControlClient:
                 "total_nodes": len(members),
             }
 
+    def deployment_view(self):
+        """Copy just the live control evidence. Never query chart history here."""
+        with self._lock:
+            snap = self._snapshot
+            master = self._nodes.get(snap.entry_node_id)
+            members = sorted(self._member_ids or ())
+            online = self._node_connected(master)
+            service = master.service_traffic.get("deploy.master") if master else None
+            return {
+                "master": snap.entry_node_id, "members": members,
+                "admin": online and snap.dashboard_admin,
+                "ready": online and snap.entry_node_id in members and bool(snap.topology)
+                         and time.monotonic() - snap.topology.created_at < 15
+                         and all(self._node_connected(self._nodes.get(n)) for n in members),
+                "published": online and service is not None and service.protocol == "tls",
+                "agents": {n: [a["id"] for a in self._nodes[n].agents] for n in members if n in self._nodes},
+                "revocations": {n: self._nodes[n].revocation_version for n in members if n in self._nodes},
+            }
+
     def snapshot(
         self, queue_since: float | None, traffic_since: float | None, *,
         queue_until: float | None = None, traffic_until: float | None = None,
@@ -705,14 +724,15 @@ class ProxyControlClient:
             raise ValueError("server.status.reported.agents must be an array")
         snapshot = []
         for agent in agents:
-            if (not isinstance(agent, dict) or set(agent) != {"id", "role", "peer", "connected_at", "expires_at", "fingerprint"}
-                    or agent["role"] not in ("agent", "producer", "consumer")
+            # 1.1.0 reports have no role. Never infer privileges from an absent field.
+            if (not isinstance(agent, dict) or set(agent) - {"role"} != {"id", "peer", "connected_at", "expires_at", "fingerprint"}
+                    or ("role" in agent and agent["role"] not in ("agent", "producer", "consumer"))
                     or not valid_fingerprint(agent["fingerprint"]) or not valid_device_id(agent["id"])
                     or not isinstance(agent["peer"], str) or not agent["peer"]):
                 raise ValueError("invalid online Agent")
-            for field in ("connected_at", "expires_at"):
-                self._unsigned(agent, field, 253402300799)
-            snapshot.append(agent.copy())
+            for timestamp in ("connected_at", "expires_at"):
+                self._unsigned(agent, timestamp, 253402300799)
+            snapshot.append({"role": "unknown", **agent})
         return tuple(snapshot)
 
     def _record_status(self, params: dict) -> None:

@@ -22,12 +22,13 @@ class DebianControlFilesTest(unittest.TestCase):
             shutil.copytree(ROOT / 'packaging', source / 'packaging')
             shutil.copytree(ROOT / 'cmake', source / 'cmake')
             shutil.copytree(ROOT / 'examples', source / 'examples')
+            shutil.copytree(ROOT / 'deploy', source / 'deploy')
             shutil.copytree(ROOT / 'dashboard', source / 'dashboard',
                             ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
             (source / 'scripts').mkdir()
             shutil.copyfile(ROOT / 'scripts' / 'provision_relayweave.sh',
                             source / 'scripts' / 'provision_relayweave.sh')
-            components = ('agent', 'node', 'proxy', 'dashboard')
+            components = ('agent', 'node', 'proxy', 'dashboard', 'deploy')
             controls = ('conffiles', 'postinst', 'prerm', 'postrm')
             for component in components:
                 for name in controls:
@@ -51,6 +52,7 @@ foreach(component IN ITEMS agent node proxy dashboard)
     endif()
 endforeach()
 add_subdirectory(dashboard)
+add_subdirectory(deploy)
 include(cmake/Packaging.cmake)
 ''')
             for command in (
@@ -59,6 +61,7 @@ include(cmake/Packaging.cmake)
                 ['cpack', '--config', str(build / 'CPackConfig.cmake'), '-G', 'DEB'],
             ):
                 result = subprocess.run(command, cwd=work, capture_output=True, text=True,
+                                        env=dict(os.environ, HOME=str(work)),
                                         timeout=20)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             packages = list((build / 'packages').glob('*.deb'))
@@ -69,7 +72,9 @@ include(cmake/Packaging.cmake)
                     dependencies = subprocess.check_output(
                         ['dpkg-deb', '-f', str(package), 'Depends'], text=True).strip()
                     names = {item.strip().split()[0] for item in dependencies.split(',')}
-                    if component == 'dashboard':
+                    if component == 'deploy':
+                        self.assertEqual(names, {'systemd', 'python3', 'openssl', 'apt'})
+                    elif component == 'dashboard':
                         self.assertEqual(names, {'systemd', 'unzip', 'adduser', 'python3', 'python3-flask', 'openssl', 'python3-cryptography',
                                                  'python3-cbor2', 'python3-waitress'})
                     else:
@@ -102,6 +107,21 @@ include(cmake/Packaging.cmake)
             self.assertEqual(installed_launcher.read_bytes(), expected.replace(b'\r\n', b'\n'))
             self.assertEqual(installed_launcher.stat().st_mode & 0o777, 0o755)
             self.assertEqual((payload / 'usr/lib/relayweave/dashboard/VERSION').read_text().strip(), '1.0.4')
+            unit = (payload / 'lib/systemd/system/relayweave-dashboard.service').read_text()
+            self.assertIn('RuntimeDirectory=relayweave-dashboard\n', unit)
+            self.assertIn('RuntimeDirectoryMode=0700\n', unit)
+            self.assertTrue((payload / 'usr/lib/relayweave/dashboard/templates/upgrade.js').is_file())
+            deploy_package, = (build / 'packages').glob('relayweave-deploy_*.deb')
+            deploy = work / 'deploy-payload'
+            subprocess.run(['dpkg-deb', '--extract', deploy_package, deploy], check=True, timeout=10)
+            self.assertFalse((work / ".config/relayweave").exists())
+            self.assertFalse(list(deploy.rglob("*.pub")))
+            self.assertFalse(list(deploy.rglob('*.key')))
+            for path in ('usr/lib/relayweave/deploy/deploy_host.py', 'usr/bin/relayweave-deploy', 'usr/lib/relayweave/deploy/deploy.py',
+                         'etc/relayweave/deploy.json', 'lib/systemd/system/relayweave-deploy.service'):
+                self.assertTrue((deploy / path).is_file(), path)
+            self.assertEqual((deploy / 'usr/lib/relayweave/deploy/deploy_shared.py').read_bytes(),
+                             (payload / 'usr/lib/relayweave/dashboard/deploy_shared.py').read_bytes())
 
 
 class MaintainerScriptsTest(unittest.TestCase):

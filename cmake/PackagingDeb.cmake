@@ -4,7 +4,7 @@ set(RELAYWEAVE_PACKAGE_MAINTAINER "xtc <784092840@qq.com>" CACHE STRING "Debian 
 set(CPACK_GENERATOR "DEB")
 set(CPACK_PACKAGING_INSTALL_PREFIX "/")
 set(CPACK_DEB_COMPONENT_INSTALL ON)
-set(CPACK_COMPONENTS_ALL agent node proxy dashboard)
+set(CPACK_COMPONENTS_ALL agent node proxy dashboard deploy)
 
 set(CPACK_COMPONENT_AGENT_DISPLAY_NAME "RelayWeave Agent")
 set(CPACK_COMPONENT_AGENT_DESCRIPTION "RelayWeave service publishing and local forwarding agent")
@@ -50,7 +50,14 @@ set(CPACK_DEBIAN_DASHBOARD_PACKAGE_DEPENDS "systemd, unzip, adduser, python3 (>=
 set(CPACK_DEBIAN_DASHBOARD_PACKAGE_DESCRIPTION
     "Single-process cluster dashboard with persistent history and a loopback HTTP listener, published by a separate RelayWeave Agent.")
 
-foreach(component IN ITEMS agent node proxy dashboard)
+set(CPACK_COMPONENT_DEPLOY_DISPLAY_NAME "RelayWeave Deploy")
+set(CPACK_DEBIAN_DEPLOY_PACKAGE_NAME "relayweave-deploy")
+set(CPACK_DEBIAN_DEPLOY_FILE_NAME DEB-DEFAULT)
+set(CPACK_DEBIAN_DEPLOY_PACKAGE_ARCHITECTURE "all")
+set(CPACK_DEBIAN_DEPLOY_PACKAGE_DEPENDS "systemd, python3 (>= 3.10), openssl (>= 3), apt")
+set(CPACK_DEBIAN_DEPLOY_PACKAGE_DESCRIPTION "Local executor for RelayWeave deployments.")
+
+foreach(component IN ITEMS agent node proxy dashboard deploy)
     # A CRLF checkout makes the kernel look for /bin/sh\r in maintainer
     # scripts. Normalize the packaged copies even if Git attributes were bypassed.
     string(TOUPPER "${component}" component_upper)

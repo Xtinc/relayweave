@@ -1,12 +1,13 @@
 # RelayWeave 系统架构与详细设计
 
-本文描述 RelayWeave 1.1.0 的进程分工、控制协议、选路与数据转发。附录 A 列出控制命令和报文示例，附录 B 按执行域索引源码，附录 C 记录所有权与排空约束，[附录 D](#附录-d-待改进事项)汇总待改进事项及验收方法。示例配置中的取值与省略字段时的默认值分别列出。
+本文描述 RelayWeave 1.1.0 的进程分工、控制协议、选路与数据转发。[第 10 节](#10-dashboard-集群升级方案)介绍集群升级流程。附录 A 列出控制命令和报文示例，附录 B 按执行域索引源码，附录 C 记录所有权与排空约束，[附录 D](#附录-d-待改进事项)汇总待改进事项及验收方法。示例配置中的取值与省略字段时的默认值分别列出。
 
 | 文档 | 职责范围 |
 |---|---|
 | **本文** | 系统原理、协议、执行域、生命周期、工程取舍与验证依据。 |
 | **[证书制作与部署](证书制作与部署.md)** | 证书签发与压缩包制作、文件部署、凭据轮换及认证排障。 |
 | **[RelayWeave 打包与安装](RelayWeave打包与安装.md)** | 软件构建与打包、依赖、协议升级、安装和服务管理。 |
+| **[RelayWeave 集群升级设计](RelayWeave集群升级设计.md)** | Dashboard 工作流、通用部署服务、本机重启与故障恢复。 |
 | **[HTTP 与 SOCKS5 代理](SOCKS5代理设计.md)** | 入口协商、域名解析、上游建连、请求边界与 UDP 关联隔离。 |
 
 ---
@@ -1620,7 +1621,7 @@ sequenceDiagram
 | **Agent 异常离线** | 控制通道关闭或心跳超时 | 注销服务并取消关联业务，按既有 peer、Flow 和数据任务的顺序排空。 |
 | **中继节点崩溃/离线** | Master 检测到 Slave 集群控制连接断开。 | 1. Master 将该节点从活跃列表中剔除，**递增成员版本 `version`**；<br>2. Master 向全网存活节点广播 `topology.members`；<br>3. 各节点收到新拓扑后，**立即作废所有包含离线节点或基于旧授权构建的 Flow**，数据通道丢弃旧帧并清理；<br>4. Agent 在后续拓扑查询中发现成员移除，清空路径缓存，为新会话重新选路。 |
 | **慢客户端导致流控窗口耗尽** | 接收端暂停返还信用，发送端剩余信用不足以容纳队首 DATA。 | 发送端按信用与有界队列施加背压，等待对端消费后继续；建立期限只用于建立阶段，运行中的连接错误、显式取消或控制恢复失败沿原清理链路释放 Flow。 |
-| **网络分区导致 Master 失联** | Slave 节点的 `ClusterMgr::slave_loop()` 连续超时。 | Slave 节点停止接纳新的多节点 `relay.open` 请求（降级为仅支持单节点本地 Relay）；ClusterMgr 启动固定 5 秒间隔自动重连；一旦重连成功并同步新成员列表，自动恢复全功能。 |
+| **网络分区导致 Master 失联** | Slave 的集群控制连接中断。 | 已入会的 Slave 退出时调用 `RegistryMgr::disconnect_authenticated()`，断开已认证的 Agent 和 Dashboard。重新入会并同步吊销清单前，`policy_ready()` 为假，新控制连接不能完成准入，本机中继也受影响。重连尝试之间等待 5 秒。 |
 
 ## 8. 运行时生命周期与资源模型
 
@@ -1972,6 +1973,16 @@ RelayAgent 负责声明导出的服务（`services`）或本地监听端口映�
   [ERR] fail_flow(512): Relay open failed tcp service=prod-ssh request_id=42 uuid=0 reason=service unavailable
   ```
 
+
+## 10. Dashboard 集群升级方案
+
+Dashboard 在后台管理长连接，按管理员令牌授权上传的部署包 `manifest.json` 中的线性步骤调度，用独立的 SQLite 库恢复进度。Dashboard 和 Deploy 分别按清单核对文件长度与 SHA-256。每台主机运行同一个 Python Deploy，主动连接、独立执行本机脚本，用每任务的 `state.json` 保存结果。首版升级 Node、Agent 和 Dashboard，默认排除 Proxy，Deploy 独立维护。
+
+Master 本机只用 Unix 套接字。Slave 经现有 Agent TLS 管道连接唯一部署服务 `deploy.master`，每次建连以现有 Node 证书完成挑战认证，要求 `CN == cluster.node_id`。扩容无需逐机修改 Master 配置，Node 和 Agent 协议保持不变。
+
+升级按 `prepare → confirm → upgrade → verify` 推进。准备只分发、暂存和预检。管理员确认后复检，所有主机持久化本机任务并回复 Arm。Dashboard 落盘 Go 决定，先并行下发给 Slave，最后触发 Master。各机独立完成停服、安装、重启和本机检查，Agent 保持原有连接配置。Dashboard 重启后核对原任务、目标主机与管理通道，外部业务服务不阻塞验收。提交可幂等恢复。回退也先 Slave 后 Master，保留吊销清单。极端失联需带外修复后单独结单。退役成员仅允许管理员在空闲时移除。
+
+完整方案见[RelayWeave 集群升级设计](RelayWeave集群升级设计.md)。首次接入见[集群升级操作](RelayWeave集群升级操作.md)，也可按[手工升级说明](RelayWeave打包与安装.md#6-升级)操作。
 
 ## 附录 A. 控制协议全量报文规范 (Wire Protocol Specification)
 

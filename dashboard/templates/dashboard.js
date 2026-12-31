@@ -7,7 +7,7 @@ const $ = (id) => document.getElementById(id);
 
 function fmtUs(us) {
   if (us === undefined || us === null || us === UNSET) return "—";
-  return us < 1000 ? us + " µs" : (us / 1000).toFixed(1) + " ms";
+  return us < 1000 ? Math.round(us) + " µs" : (us / 1000).toFixed(1) + " ms";
 }
 function fmtUsAxis(us) {
   if (us === undefined || us === null || us === UNSET) return "—";
@@ -128,7 +128,7 @@ function setChartView(cid, start, end) {
   syncRangeControls(cid);
   resetHistoryAndPoll();
 }
-document.querySelectorAll(".range-segmented").forEach((group) => {
+document.querySelectorAll(".range-segmented[data-chart]").forEach((group) => {
   const cid = group.dataset.chart;
   group.replaceChildren(...RANGE_PRESETS.map((preset) => {
     const button = document.createElement("button");
@@ -157,7 +157,6 @@ const flowElementRoutes = new WeakMap();
 let flowView = null;
 let flowSelection = null;
 let flowNotice = "";
-let previewRouteId = null;
 let flowPanning = null;
 let suppressFlowClick = false;
 
@@ -491,7 +490,13 @@ function flowRouteButtons(map, ids) {
   ).join("") : "<p>No routes</p>";
 }
 const ms = (value) => value == null ? "—" : `${value.toFixed(1)} ms`;
-const pct = (value) => value == null ? "—" : `${(value * 100).toFixed(1)}%`;
+const pct = (value) => {
+  if (value == null) return "—";
+  if (value > 0 && value < 0.001) return "<0.1%";
+  if (value >= 0.0095 && value < 0.01) return "<1%";
+  if (value >= 0.0995 && value < 0.1) return "<10%";
+  return (value * 100).toFixed(1) + "%";
+};
 function linkValue(link, metric, lastKnown = false) {
   const value = link[metric];
   if ((link.stale && !lastKnown) || value == null) return "—";
@@ -500,7 +505,7 @@ function linkValue(link, metric, lastKnown = false) {
   return metric === "quality_score" ? value.toFixed(1) : ms(value);
 }
 function linkMetrics(link, lastKnown = false) {
-  const lossTone = link.stale ? "" : link.loss_rate >= 0.1 ? "critical" : link.loss_rate >= 0.01 ? "warning" : "";
+  const lossTone = linkMetricTone(link, "loss_rate");
   return [
     ["RTT", linkValue(link, "rtt_ms", lastKnown)],
     ["PMTU", linkValue(link, "mtu", lastKnown)],
@@ -510,7 +515,11 @@ function linkMetrics(link, lastKnown = false) {
   ];
 }
 function flowLinkDetails(link, selected = false) {
-  return `<details class="link-detail" data-detail-key="${escapeAttribute(link.id)}"${selected ? " open" : ""}><summary><span>${escapeText(link.source)} → ${escapeText(link.destination)}</span><span class="link-rtt" title="RTT">${linkValue(link, "rtt_ms")}</span>${statePill(link.stale ? "stale" : link.state)}</summary>`
+  const showLoss = !link.stale && Number.isFinite(link.loss_rate) && link.loss_rate > 0;
+  const lossBadge = showLoss
+    ? `<span class="link-loss${link.loss_rate >= 0.1 ? " critical" : ""}" title="Packet loss">${escapeText(pct(link.loss_rate))}</span>`
+    : "";
+  return `<details class="link-detail" data-detail-key="${escapeAttribute(link.id)}"${selected ? " open" : ""}><summary><span>${escapeText(link.source)} → ${escapeText(link.destination)}</span><span class="link-rtt" title="RTT">${linkValue(link, "rtt_ms")}</span>${lossBadge}${statePill(link.stale ? "stale" : link.state)}</summary>`
     + (link.stale ? "<p>Last known measurements</p>" : "")
     + flowFields([
       ...(selected && !link.stale ? [] : linkMetrics(link, true)),
@@ -561,21 +570,28 @@ function nodeHealth(map) {
 }
 function applyFlowVisualState() {
   const lockedRouteId = flowSelection?.type === "route" ? flowSelection.id : null;
-  const activeRouteId = previewRouteId || lockedRouteId;
+  const preview = legendPreview?.isConnected && !legendPreview.hidden ? legendPreview.dataset : {};
+  const group = legendGroups.get(preview.legendService || openService);
+  const previewing = preview.selectRoute || preview.legendService || openService;
+  const active = new Set();
+  if (preview.selectRoute) active.add(preview.selectRoute);
+  else if (group && (preview.legendService || !group.routes.some(r => r.id === lockedRouteId))) {
+    for (const route of group.routes) active.add(route.id);
+  } else if (lockedRouteId) active.add(lockedRouteId);
   flowViewport.querySelectorAll(".flow-shared-track, .flow-station, .flow-track-bed").forEach((element) => {
-    const active = activeRouteId ? flowRouteIds(element).includes(activeRouteId)
+    const selected = active.size ? flowRouteIds(element).some(id => active.has(id))
       : Boolean(flowSelection && element.dataset[flowSelection.type] === flowSelection.id);
-    element.classList.toggle("selected", active);
-    element.classList.toggle("flow-dimmed", Boolean(activeRouteId && !active));
-    if (element.hasAttribute("role")) element.setAttribute("aria-pressed", String(!previewRouteId && active));
+    element.classList.toggle("selected", selected);
+    element.classList.toggle("flow-dimmed", Boolean(active.size && !selected));
+    if (element.hasAttribute("role")) element.setAttribute("aria-pressed", String(!previewing && selected));
+  });
+  flowViewport.querySelectorAll(".flow-band").forEach(element => {
+    element.classList.toggle("muted", Boolean(active.size && !active.has(element.dataset.route)));
   });
   flowViewport.querySelectorAll(".flow-route-focus").forEach((element) => {
-    element.classList.toggle("selected", element.dataset.focusRoute === activeRouteId);
+    element.classList.toggle("selected", active.has(element.dataset.focusRoute));
   });
-  $("flow-legend").querySelectorAll("button").forEach((button) => {
-    button.setAttribute("aria-pressed", String(button.dataset.selectRoute === lockedRouteId));
-    button.classList.toggle("preview", button.dataset.selectRoute === previewRouteId);
-  });
+  syncLegendSelection();
 }
 function flowSelectedObject(map) {
   if (!flowSelection) return null;
@@ -645,24 +661,7 @@ function renderFlowMap(map) {
   ).join("");
   updateMarkup(service, options);
 
-  const existing = new Map([...legend.children].map((button) => [button.dataset.selectRoute, button]));
-  const sameRoutes = legend.childElementCount === map.routes.length && map.routes.every((route, i) => legend.children[i].dataset.selectRoute === route.id);
-  const focusedRoute = legend.contains(document.activeElement) ? document.activeElement.dataset.selectRoute : null;
-  const items = map.routes.map((route) => {
-    const item = existing.get(route.id) || document.createElement("button");
-    item.type = "button";
-    item.className = "flow-legend-item";
-    item.dataset.selectRoute = route.id;
-    item.style.setProperty("--route-color", routeColor(route));
-    updateMarkup(item, `${escapeText(route.service)}<span class="route-protocol">${escapeText(route.protocol.toUpperCase())}</span><span class="route-count">${route.count}</span>`);
-    item.title = `${route.count} connections · ${route.consumer.peer} → ${route.path.join(" → ")} → ${route.producer.peer}`;
-    return item;
-  });
-  if (!sameRoutes) {
-    legend.replaceChildren(...items);
-    if (previewRouteId && !map.routes.some((r) => r.id === previewRouteId)) previewRouteId = null;
-    if (focusedRoute) items.find((item) => item.dataset.selectRoute === focusedRoute)?.focus({preventScroll: true});
-  }
+  renderLegend(map.routes);
   updateFlowSelection(map);
 }
 function updateFlowSelection(map) {
@@ -784,26 +783,191 @@ for (const id of ["flow-legend", "flow-inspector"]) {
     const node = event.target.closest("[data-select-node]");
     if (event.target.closest("[data-flow-clear]")) selectFlow(null);
     else if (node) selectFlow("node", node.dataset.selectNode);
-    else if (route) selectFlow("route", route.dataset.selectRoute);
+    else if (route) {
+      const routeId = route.dataset.selectRoute;
+      if (id === "flow-legend" && flowSelection?.type === "route" && flowSelection.id === routeId) {
+        selectFlow(null);
+      } else {
+        selectFlow("route", routeId);
+      }
+    }
     else if (link) selectFlow("link", link.dataset.selectLink);
   });
 }
-function previewRoute(event) {
-  const id = event.target.closest("[data-select-route]")?.dataset.selectRoute || null;
-  if (id === previewRouteId) return;
-  previewRouteId = id;
+/* Service legend. The empty service key opens the overflow list. */
+const legend = $("flow-legend"), legendBar = $("legend-bar");
+const legendPopup = $("legend-popup"), legendList = $("legend-list");
+let legendGroups = new Map();
+let openService = null, legendPreview = null;
+
+function groupFlowRoutes(routes) {
+  const groups = new Map();
+  for (const route of routes) {
+    if (!groups.has(route.service)) groups.set(route.service, {routes: [], count: 0});
+    const group = groups.get(route.service);
+    group.routes.push(route);
+    group.count += route.count;
+  }
+  return groups;
+}
+
+function legendServiceButton(group) {
+  const route = group.routes[0], name = escapeAttribute(route.service);
+  return `<button type="button" data-legend-service="${name}" title="${name}" aria-controls="legend-popup">
+    <span class="route-dot" style="--route-color:${escapeAttribute(routeColor(route))}"></span>
+    <span class="route-name">${escapeText(route.service)}</span>
+    <span class="route-count">${group.count}<span class="sr-only"> flows</span></span></button>`;
+}
+
+function legendTrigger(service) {
+  return [...legendBar.children].find(b => !b.hidden && b.dataset.legendService === service) || $("legend-more");
+}
+
+function visibleServiceCount(edges, end, reserve) {
+  if (!edges.length || edges.at(-1) <= end) return edges.length;
+  return edges.findIndex(right => right > end - reserve);
+}
+
+function layoutLegend() {
+  const more = $("legend-more");
+  if (!more || !legendBar.clientWidth) return;
+  const buttons = [...legendBar.children].slice(0, -1);
+  const focused = document.activeElement;
+  // Measure natural widths together, including room for the overflow button.
+  for (const button of buttons) button.hidden = false;
+  more.hidden = false;
+  more.textContent = `+${buttons.length} more`;
+  const end = legendBar.getBoundingClientRect().right;
+  const reserve = more.getBoundingClientRect().width + parseFloat(getComputedStyle(legendBar).gap);
+  const edges = buttons.map(button => button.getBoundingClientRect().right);
+  const visible = visibleServiceCount(edges, end, reserve);
+  buttons.forEach((button, i) => { button.hidden = i >= visible; });
+  more.hidden = visible === buttons.length;
+  more.textContent = visible ? `+${buttons.length - visible} more` : `Services · ${buttons.length}`;
+  if (focused.parentElement === legendBar && focused.hidden) {
+    (more.hidden ? buttons.at(-1) : more).focus({preventScroll: true});
+  }
+  renderLegendPopup();
+  syncLegendSelection();
+}
+
+function legendRouteRows(routes, mixed) {
+  const multipleProducers = routes.some(r => r.producer.peer !== routes[0].producer.peer);
+  return routes.map(route => {
+    const path = route.path.join(" → "), peer = route.consumer.peer, producer = route.producer.peer;
+    const label = `${route.protocol.toUpperCase()} · ${peer} → ${path} → ${producer}`;
+    return `<button type="button" data-select-route="${escapeAttribute(route.id)}" title="${escapeAttribute(label)}">
+      <span class="legend-peer">${escapeText(peer)}${multipleProducers ? " → " + escapeText(producer) : ""}</span>
+      <span class="legend-path">${escapeText((mixed ? route.protocol.toUpperCase() + " · " : "") + path)}</span>
+      <span class="legend-flows">${route.count}<span class="sr-only"> flows</span></span></button>`;
+  });
+}
+
+function renderLegendPopup() {
+  if (openService === null) return;
+  const group = legendGroups.get(openService);
+  const trigger = legendTrigger(openService);
+  if (openService ? !group : trigger.hidden) {
+    closeLegend();
+    return;
+  }
+  const overflow = trigger.id === "legend-more";
+  $("legend-back").hidden = !group || !overflow;
+  const title = $("legend-title");
+  title.textContent = openService || (legendBar.firstElementChild.hidden ? "Services" : "More services");
+  title.title = title.textContent;
+  const routes = group?.routes || [];
+  const mixed = routes.some(r => r.protocol !== routes[0].protocol);
+  const protocol = group && !mixed ? routes[0].protocol.toUpperCase() + " · " : "";
+  $("legend-summary").textContent = group
+    ? `${protocol}${routes.length} route${routes.length === 1 ? "" : "s"} · ${group.count} flow${group.count === 1 ? "" : "s"}` : "";
+  const rows = group ? legendRouteRows(routes, mixed)
+    : [...legendBar.children].filter(b => b.hidden).map(b => legendServiceButton(legendGroups.get(b.dataset.legendService)));
+  const focused = legendList.contains(document.activeElement) ? document.activeElement : null;
+  if (updateMarkup(legendList, rows.join("")) && focused) {
+    const next = [...legendList.children].find(b => b.dataset.selectRoute === focused.dataset.selectRoute
+      && b.dataset.legendService === focused.dataset.legendService);
+    (next || $("legend-close")).focus({preventScroll: true});
+  }
+  legendPopup.hidden = false;
+  legendPopup.style.left = Math.min(trigger.offsetLeft, legend.parentElement.clientWidth - legendPopup.offsetWidth - 8) + "px";
+}
+
+function syncLegendSelection() {
+  const locked = flowSelection?.type === "route" ? flowSelection.id : null;
+  const selected = locked && [...legendGroups].find(([, group]) => group.routes.some(r => r.id === locked))?.[0];
+  const active = selected && legendTrigger(selected);
+  const expanded = openService !== null && legendTrigger(openService);
+  for (const button of legendBar.children) {
+    button.classList.toggle("selected", button === active);
+    button.setAttribute("aria-expanded", String(button === expanded));
+  }
+  if (legendPopup.hidden) return;
+  for (const button of legendList.children) {
+    if (button.dataset.selectRoute) button.setAttribute("aria-pressed", String(button.dataset.selectRoute === locked));
+    else button.classList.toggle("selected", button.dataset.legendService === selected);
+  }
+}
+
+function renderLegend(routes) {
+  legendGroups = groupFlowRoutes(routes);
+  const focused = legendBar.contains(document.activeElement) ? document.activeElement : null;
+  const buttons = [...legendGroups.values()].map(legendServiceButton);
+  if (buttons.length) buttons.push('<button type="button" id="legend-more" data-legend-service="" aria-controls="legend-popup" hidden></button>');
+  if (updateMarkup(legendBar, buttons.join(""))) {
+    if (!buttons.length) closeLegend();
+    else layoutLegend();
+    if (focused) legendTrigger(focused.dataset.legendService)?.focus({preventScroll: true});
+  } else renderLegendPopup();
+}
+new ResizeObserver(layoutLegend).observe(legendBar);
+
+function closeLegend(restoreFocus = false) {
+  const trigger = restoreFocus && legendTrigger(openService);
+  openService = null;
+  legendPopup.hidden = true;
+  if (trigger) trigger.focus({preventScroll: true});
+  legendPreview = null;
   applyFlowVisualState();
 }
-function clearPreview() {
-  if (!previewRouteId) return;
-  previewRouteId = null;
+legend.addEventListener("click", event => {
+  const button = event.target.closest("button");
+  if (!button || button.dataset.selectRoute) return;
+  const service = button.id === "legend-back" ? "" : button.dataset.legendService;
+  if (service === undefined || openService === service) {
+    closeLegend(true);
+    return;
+  }
+  openService = service;
+  renderLegendPopup();
+  legendList.scrollTop = 0;
+  $("legend-close").focus({preventScroll: true});
+  legendPreview = null;
+  applyFlowVisualState();
+});
+legend.addEventListener("keydown", event => {
+  if (event.key === "Escape" && openService !== null) closeLegend(true);
+});
+for (const type of ["click", "focusin"]) {
+  document.addEventListener(type, event => {
+    if (openService !== null && !event.composedPath().includes(legend)) closeLegend();
+  });
+}
+function previewLegend(event) {
+  const button = event.target.closest("[data-select-route], [data-legend-service]");
+  if (button === legendPreview) return;
+  legendPreview = button;
   applyFlowVisualState();
 }
-const legend = $("flow-legend");
-legend.addEventListener("pointerover", previewRoute);
-legend.addEventListener("focusin", previewRoute);
-legend.addEventListener("pointerleave", clearPreview);
-legend.addEventListener("focusout", clearPreview);
+function clearLegendPreview() {
+  if (!legendPreview) return;
+  legendPreview = null;
+  applyFlowVisualState();
+}
+legend.addEventListener("pointerover", previewLegend);
+legend.addEventListener("focusin", previewLegend);
+legend.addEventListener("pointerleave", clearLegendPreview);
+legend.addEventListener("focusout", clearLegendPreview);
 
 for (const id of ["flow-service", "flow-protocol"]) {
   $(id).addEventListener("change", () => {
@@ -936,21 +1100,21 @@ function drawChart(svg, tipEl, history, series, fmtY, fmtAxisY, domain, gaps = h
   series.forEach((line, i) => {
     const item = items[i];
     if (!item) return;
-    let count = 0, sum = 0, peak = 0;
+    let count = 0, sum = 0, peak = 0, lastSample = null;
     for (const point of history) {
       const value = point[line.key];
-      if (value == null || value === UNSET) continue;
+      if (!Number.isFinite(value) || value === UNSET) continue;
+      lastSample = point;
       count++;
       sum += value;
       peak = Math.max(peak, value);
     }
     if (count) hasData = true;
     dataMax = Math.max(dataMax, peak);
-    const lastVal = history.at(-1)?.[line.key];
     let valEl = item.querySelector("strong");
     if (!valEl) valEl = item.appendChild(document.createElement("strong"));
-    valEl.textContent = lastVal == null || lastVal === UNSET ? "—" : fmtY(lastVal);
-    valEl.title = history.length ? "Last sample · " + fmtChartTime(history.at(-1).t) : "No samples";
+    valEl.textContent = lastSample ? fmtY(lastSample[line.key]) : "—";
+    valEl.title = lastSample ? "Last sample · " + fmtChartTime(lastSample.t) : "No samples";
     let statEl = item.querySelector(".stat");
     if (!statEl) {
       statEl = document.createElement("span");
@@ -982,14 +1146,15 @@ function drawChart(svg, tipEl, history, series, fmtY, fmtAxisY, domain, gaps = h
   const xtickCount = Math.min(6, Math.max(2, Math.floor(pw / 88)));
   const xticks = [];
   for (let i = 0; i <= xtickCount; i++) xticks.push(invert(m.l + pw * i / xtickCount));
+  const multiDay = xticks.length > 1 && fmtAxisDate(xticks[0]) !== fmtAxisDate(xticks[xticks.length - 1]);
   let prevDate = null;
   for (const timestamp of xticks) {
     const x = sx(timestamp);
     const dateStr = fmtAxisDate(timestamp);
     const timeStr = fmtAxisTime(timestamp);
-    const showDate = dateStr !== prevDate;
+    const showDate = multiDay && dateStr !== prevDate;
     prevDate = dateStr;
-    parts += `<text class="tick" x="${x.toFixed(2)}" y="${(m.t + ph + 15).toFixed(2)}" text-anchor="middle">${showDate ? escapeText(dateStr) : ""}<tspan x="${x.toFixed(2)}" dy="13">${escapeText(timeStr)}</tspan></text>`;
+    parts += `<text class="tick" x="${x.toFixed(2)}" y="${(m.t + ph + 16).toFixed(2)}" text-anchor="middle">${escapeText(timeStr)}${showDate ? `<tspan x="${x.toFixed(2)}" dy="13">${escapeText(dateStr)}</tspan>` : ""}</text>`;
   }
   parts += `<line class="axis" x1="${m.l}" x2="${m.l + pw}" y1="${(m.t + ph).toFixed(2)}" y2="${(m.t + ph).toFixed(2)}"/>`;
 
@@ -1304,8 +1469,16 @@ document.querySelector("main").addEventListener("click", (event) => {
   const target = event.target.closest("[data-inspect]");
   if (!target) return;
   selectFlow(target.dataset.inspect, target.dataset.id);
-  if (currentView !== "topology") location.hash = "topology";
-  else $("flow-inspector").scrollIntoView({block: "center"});
+  const inspect = () => {
+    const panel = $("flow-inspector");
+    panel.focus({preventScroll: true});
+    panel.scrollIntoView({block: "center"});
+  };
+  if (currentView === "topology") inspect();
+  else {
+    window.addEventListener("hashchange", inspect, {once: true});
+    location.hash = "topology";
+  }
 });
 
 const levelPills = $("event-level-pills");
@@ -1376,87 +1549,296 @@ function renderEvents(data) {
     + (overwritten ? ` · ${overwritten} entries overwritten in node buffers since startup` : "");
 }
 
-/* Link Quality Matrix with rich floating tooltip */
+/* Link quality: one directed measurement per point. */
+const matrixBody = $("matrix-body");
+const scatter = $("link-scatter");
+const matrixTip = $("matrix-tooltip");
 const matrixLinkIndex = new Map();
-function positionMatrixTooltip(ev) {
-  const tip = $("matrix-tooltip");
-  if (tip.hidden) return;
-  const pad = 14;
-  const tw = tip.offsetWidth || 220;
-  const th = tip.offsetHeight || 140;
-  let x = ev.clientX + pad;
-  let y = ev.clientY + pad;
-  if (x + tw > window.innerWidth - 8) x = ev.clientX - tw - pad;
-  if (y + th > window.innerHeight - 8) y = ev.clientY - th - pad;
-  tip.style.left = Math.max(8, x) + "px";
-  tip.style.top = Math.max(8, y) + "px";
+const matrixPairIndex = new Map();
+let linkScatterFilter = "all";
+let activeLink = null;
+
+function reverseLink(link) {
+  return matrixPairIndex.get(JSON.stringify([link.destination, link.source]));
 }
-function showMatrixTooltip(btn, ev) {
-  const link = matrixLinkIndex.get(btn.dataset.id);
-  const tip = $("matrix-tooltip");
-  if (!link) { tip.hidden = true; return; }
-  const state = link.stale ? "stale" : link.state;
-  tip.innerHTML = `<div class="matrix-tooltip-head"><span>${escapeText(link.source)} → ${escapeText(link.destination)}</span>${statePill(state)}</div>`
-    + [...linkMetrics(link), ["Last probe", fmtAge(link.age_s)]].map(([name, value]) =>
-      `<div class="row"><span>${name}</span><strong>${escapeText(value)}</strong></div>`
-    ).join("");
-  tip.hidden = false;
-  if (ev && typeof ev.clientX === "number") {
-    positionMatrixTooltip(ev);
-  } else {
-    const rect = btn.getBoundingClientRect();
-    positionMatrixTooltip({clientX: rect.right, clientY: rect.top});
+
+function linkMetricTone(link, key) {
+  if (link.stale) return "";
+  if (key === "loss_rate") return link.loss_rate >= 0.1 ? "critical" : link.loss_rate >= 0.01 ? "warning" : "";
+  if (key === "rtt_ms" && link.rtt_ms >= 200 || key === "jitter_ms" && link.jitter_ms >= 50) return "warning";
+  return "";
+}
+
+function positionMatrixTooltip(target) {
+  const rect = target.querySelector(".scatter-dot")?.getBoundingClientRect() || target.getBoundingClientRect();
+  const width = matrixTip.offsetWidth, height = matrixTip.offsetHeight;
+  const right = rect.right + 12;
+  const left = right + width <= innerWidth - 8 ? right : rect.left - width - 12;
+  const above = rect.top - height - 12;
+  const y = left >= 8 ? rect.top - height / 2 : above >= 8 ? above : rect.bottom + 12;
+  matrixTip.style.left = Math.max(8, Math.min(innerWidth - width - 8, left)) + "px";
+  matrixTip.style.top = Math.max(8, Math.min(innerHeight - height - 8, y)) + "px";
+}
+
+function showMatrixTooltip(target) {
+  const link = matrixLinkIndex.get(target.dataset.id);
+  if (!link) return;
+  const reverse = reverseLink(link);
+  const columns = reverse ? [link, reverse] : [link];
+  const rows = [
+    ["RTT", "rtt_ms"], ["Loss", "loss_rate"], ["Jitter", "jitter_ms"],
+    ["PMTU", "mtu"], ["Quality score", "quality_score"], ["Last probe", "age_s"],
+  ];
+  const heading = `${escapeText(link.source)} → ${escapeText(link.destination)}`;
+  const headers = reverse ? '<span></span><span class="col-head">Forward</span><span class="col-head rev">Reverse</span>' : "";
+  const cells = rows.map(([name, key]) => `<span class="metric-name">${name}</span>`
+    + columns.map((l) => {
+      const value = key === "age_s" ? fmtAge(l.age_s) : linkValue(l, key);
+      return `<span class="metric-val ${linkMetricTone(l, key)}">${escapeText(value)}</span>`;
+    }).join("")).join("");
+  const routes = link.route_ids?.length || 0;
+  const note = routes ? `<div class="matrix-tooltip-note">${routes} active route${routes === 1 ? "" : "s"}</div>` : "";
+  updateMarkup(matrixTip, `<div class="matrix-tooltip-head"><span>${heading}</span>${statePill(link.stale ? "stale" : link.state)}</div>`
+    + `<div class="matrix-tooltip-grid${reverse ? "" : " single"}">${headers}${cells}</div>` + note);
+  if (activeLink !== target) {
+    hideMatrixTooltip();
+    activeLink = target;
+    target.setAttribute("aria-describedby", "matrix-tooltip");
+    if (scatter.contains(target)) {
+      target.classList.add("hovered");
+      scatter.classList.add("highlighting");
+      const other = reverse && scatter.querySelector(`[data-id="${CSS.escape(reverse.id)}"]`);
+      if (other) {
+        other.classList.add("reverse-highlight");
+        const a = target.transform.baseVal.getItem(0).matrix, b = other.transform.baseVal.getItem(0).matrix;
+        const dx = b.e - a.e, dy = b.f - a.f;
+        const bend = Math.min(0.22, 28 / (Math.hypot(dx, dy) || 1));
+        const x = (a.e + b.e) / 2 - dy * bend;
+        const y = (a.f + b.f) / 2 - Math.abs(dx) * bend;
+        scatter.querySelector(".reverse-arc").setAttribute("d", `M${a.e},${a.f} Q${x},${y} ${b.e},${b.f}`);
+      }
+    }
   }
+  matrixTip.hidden = false;
+  positionMatrixTooltip(target);
 }
-$("matrix-body").addEventListener("pointerover", (ev) => {
-  const btn = ev.target.closest("button[data-id]");
-  if (btn) showMatrixTooltip(btn, ev);
-  else $("matrix-tooltip").hidden = true;
+
+function hideMatrixTooltip() {
+  if (!activeLink) return;
+  activeLink.removeAttribute("aria-describedby");
+  activeLink.classList.remove("hovered");
+  activeLink = null;
+  scatter.classList.remove("highlighting");
+  scatter.querySelector(".reverse-highlight")?.classList.remove("reverse-highlight");
+  scatter.querySelector(".reverse-arc")?.removeAttribute("d");
+  matrixTip.hidden = true;
+}
+
+matrixBody.addEventListener("pointerover", (ev) => {
+  if (ev.pointerType === "touch") return;
+  const target = ev.target.closest("[data-id]");
+  if (!target) hideMatrixTooltip();
+  else if (activeLink !== target) showMatrixTooltip(target);
 });
-$("matrix-body").addEventListener("pointermove", positionMatrixTooltip);
-$("matrix-body").addEventListener("pointerleave", () => { $("matrix-tooltip").hidden = true; });
-$("matrix-body").addEventListener("focusin", (ev) => {
-  const btn = ev.target.closest("button[data-id]");
-  if (btn) showMatrixTooltip(btn, null);
+matrixBody.addEventListener("pointerleave", hideMatrixTooltip);
+matrixBody.addEventListener("focusin", (ev) => {
+  if (ev.target.matches("[data-id]:focus-visible")) showMatrixTooltip(ev.target);
 });
-$("matrix-body").addEventListener("focusout", () => { $("matrix-tooltip").hidden = true; });
+matrixBody.addEventListener("focusout", hideMatrixTooltip);
+matrixBody.addEventListener("click", hideMatrixTooltip);
+matrixBody.addEventListener("keydown", (ev) => {
+  if ((ev.key === "Enter" || ev.key === " ") && ev.target.matches(".scatter-point")) {
+    ev.preventDefault();
+    ev.target.dispatchEvent(new MouseEvent("click", {bubbles: true}));
+  }
+});
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Escape") hideMatrixTooltip();
+});
+window.addEventListener("scroll", () => {
+  if (activeLink?.matches(":focus-visible")) positionMatrixTooltip(activeLink);
+  else hideMatrixTooltip();
+}, {passive: true});
+
+$("link-filter").addEventListener("click", (ev) => {
+  const btn = ev.target.closest("button[data-filter]");
+  if (!btn || btn.getAttribute("aria-pressed") === "true") return;
+  hideMatrixTooltip();
+  linkScatterFilter = btn.dataset.filter;
+  $("link-filter").querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
+  if (currentData) renderMatrix(currentData.flow_map);
+});
+
+function scatterData(links, issuesOnly) {
+  const measured = [], unavailable = [];
+  let maxRtt = 0, maxLoss = 0, issues = 0;
+  for (const link of links) {
+    if (link.stale || link.state === "unknown" || !Number.isFinite(link.rtt_ms) || !Number.isFinite(link.loss_rate)) {
+      unavailable.push(link);
+      issues++;
+      continue;
+    }
+    // Keep the axes fixed when switching between All and Issues.
+    maxRtt = Math.max(maxRtt, link.rtt_ms);
+    maxLoss = Math.max(maxLoss, link.loss_rate * 100);
+    const issue = !link.usable || link.state !== "good";
+    if (issue) issues++;
+    if (issue || !issuesOnly) measured.push(link);
+  }
+  return {measured, unavailable, maxRtt, maxLoss, issues};
+}
+
+function scatterPlot({measured, maxRtt, maxLoss}, width, height) {
+  const left = 52, right = width - 20, top = 16, bottom = height - 44;
+  const pw = right - left, ph = bottom - top;
+  const xMax = Math.max(300, niceCeil(maxRtt * 1.05));
+  const yMax = Math.min(100, Math.max(15, niceCeil(maxLoss * 1.05)));
+  const sx = (rtt) => left + pw * rtt / xMax;
+  const sy = (loss) => bottom - ph * Math.pow(Math.max(0, loss / yMax), 0.45);
+  const x200 = sx(200), y1 = sy(1), y10 = sy(10);
+  const zone = (tone, x, y, w, h) => `<rect class="zone-${tone}" x="${x}" y="${y}" width="${w}" height="${h}"/>`;
+  let parts = zone("critical", left, top, pw, y10 - top)
+    + zone("warning", left, y10, pw, y1 - y10)
+    + zone("warning", x200, y1, right - x200, bottom - y1)
+    + zone("good", left, y1, x200 - left, bottom - y1);
+
+  // Thresholds are labelled on the axes, leaving the plot clear for link names.
+  const xticks = niceTicks(0, xMax, Math.min(7, Math.max(2, Math.floor(pw / 64))));
+  const xLabels = [200, ...xticks.filter((v) => Math.abs(sx(v) - x200) >= 32 && right - sx(v) >= 32), xMax];
+  for (const value of xLabels) {
+    const x = sx(value), tone = value === 200 ? "warning" : "";
+    parts += `<line class="${tone ? "threshold warning" : "gridline"}" x1="${x}" x2="${x}" y1="${top}" y2="${bottom}"/>`
+      + `<text class="tick ${tone}" x="${x}" y="${bottom + 18}" text-anchor="middle">${value}</text>`;
+  }
+  const yTicks = [0, 1, 5, 10, 25, 50].filter((v) => sy(v) - top >= 16);
+  for (const value of [...yTicks, yMax]) {
+    const y = sy(value), tone = value === 10 ? "critical" : value === 1 ? "warning" : "";
+    parts += `<line class="${tone ? "threshold " + tone : "gridline"}" x1="${left}" x2="${right}" y1="${y}" y2="${y}"/>`
+      + `<text class="tick ${tone}" x="${left - 8}" y="${y + 4}" text-anchor="end">${value}%</text>`;
+  }
+  parts += `<path class="axis" fill="none" d="M${left} ${top}V${bottom}H${right}"/>`
+    + `<text class="axis-title" x="${left + pw / 2}" y="${height - 4}" text-anchor="middle">RTT (ms)</text>`
+    + `<text class="axis-title" transform="rotate(-90)" x="${-(top + ph / 2)}" y="11" text-anchor="middle">Loss</text>`
+    + '<path class="reverse-arc"/>';
+
+  // Reserve space for high-priority measurements first, then paint them last.
+  const rank = {critical: 2, warning: 1, good: 0};
+  const ordered = [...measured].sort((a, b) => rank[b.state] - rank[a.state]
+    || Number(!!b.route_ids?.length) - Number(!!a.route_ids?.length) || a.id.localeCompare(b.id));
+  const points = [], occupied = new Map();
+  // Check adjacent cells too, so a 12px hit area cannot cover a nearby marker's center.
+  function reserve(x, y) {
+    const col = Math.floor(x / 12), row = Math.floor(y / 12);
+    for (let i = col - 1; i <= col + 1; i++) {
+      for (let j = row - 1; j <= row + 1; j++) {
+        const p = occupied.get(i + ":" + j);
+        if (p && Math.abs(x - p.x) <= 12 && Math.abs(y - p.y) <= 12) return false;
+      }
+    }
+    occupied.set(col + ":" + row, {x, y});
+    return true;
+  }
+  const offsets = [[0, 0], [14, 0], [-14, 0], [0, -14], [0, 14], [14, -14], [-14, -14], [0, -28], [14, -28]];
+  for (const link of ordered) {
+    const loss = link.loss_rate * 100;
+    const x = Math.max(left + 6, sx(link.rtt_ms)), y = Math.max(top + 6, Math.min(bottom - 6, sy(loss)));
+    const point = {link, x, y, routed: !!link.route_ids?.length};
+    for (const [dx, dy] of offsets) {
+      const cx = x + dx, cy = y + dy;
+      if (cx < left + 6 || cx > right - 6 || cy < top + 6 || cy > bottom - 6) continue;
+      if ((cx < x200) !== (x < x200) || (cy > y1) !== (y > y1) || (cy > y10) !== (y > y10)) continue;
+      if (!reserve(cx, cy)) continue;
+      point.x = cx;
+      point.y = cy;
+      break;
+    }
+    points.push(point);
+  }
+
+  const labels = [];
+  const limit = Math.min(10, Math.floor(pw / 85));
+  for (const p of points) {
+    if (labels.length >= limit) break;
+    if (!p.routed && p.link.state === "good") continue;
+    const text = `${p.link.source} → ${p.link.destination}`;
+    const w = text.length * 7 + 4;
+    if (w + 16 > pw) continue;
+    for (const dy of [0, -18, 18]) {
+      for (const dx of [14, -14 - w]) {
+        const x = p.x + dx, y = p.y + dy;
+        if (x < left + 4 || x + w > right - 4 || y < top + 9 || y > bottom - 9) continue;
+        if (labels.some((b) => x < b.end + 6 && x + w > b.x - 6 && Math.abs(y - b.y) < 18)) continue;
+        if (points.some((q) => q.x > x - 12 && q.x < x + w + 12 && Math.abs(q.y - y) < 17)) continue;
+        labels.push({x, y, end: x + w});
+        p.label = `<text class="scatter-label" x="${dx + 2}" y="${dy + 4}">${escapeText(text)}</text>`;
+        break;
+      }
+      if (p.label) break;
+    }
+  }
+  for (const {link, x, y, routed, label} of points.reverse()) {
+    const aria = `${link.source} to ${link.destination}, ${link.state}, RTT ${linkValue(link, "rtt_ms")}, loss ${linkValue(link, "loss_rate")}${routed ? ", active route" : ""}`;
+    const marker = link.state === "good" ? '<circle class="scatter-dot" r="5"/>'
+      : `<rect class="scatter-dot" x="-5" y="-5" width="10" height="10" rx="${link.state === "warning" ? 1 : 2}" transform="rotate(${link.state === "warning" ? 45 : 0})"/>`;
+    parts += `<g class="scatter-point ${escapeAttribute(link.state)}" transform="translate(${x.toFixed(2)} ${y.toFixed(2)})" data-inspect="link" data-id="${escapeAttribute(link.id)}" role="button" tabindex="0" aria-label="${escapeAttribute(aria)}">`
+      + '<circle class="scatter-hit" r="12"/>'
+      + (routed ? '<circle class="scatter-route-ring" r="8.5"/>' : "")
+      + marker + (label || "") + "</g>";
+  }
+  return parts;
+}
 
 function renderMatrix(map) {
-  const names = map.nodes.map((n) => n.node_id);
-  const metric = $("matrix-metric").value;
+  const width = scatter.clientWidth, height = scatter.clientHeight;
+  if (!width || !height) return;
+  const focused = matrixBody.contains(document.activeElement) ? document.activeElement.dataset.id : null;
+  const active = activeLink?.dataset.id;
   matrixLinkIndex.clear();
-  const links = new Map();
-  let low = Infinity, high = -Infinity;
+  matrixPairIndex.clear();
   for (const link of map.links) {
-    if (!link.stale && Number.isFinite(link[metric])) {
-      low = Math.min(low, link[metric]);
-      high = Math.max(high, link[metric]);
-    }
     matrixLinkIndex.set(link.id, link);
-    links.set(JSON.stringify([link.source, link.destination]), link);
+    matrixPairIndex.set(JSON.stringify([link.source, link.destination]), link);
   }
-  const format = (value) => linkValue({[metric]: value}, metric);
-  const scale = $("matrix-scale");
-  scale.textContent = low > high ? "" : low === high ? format(low) : format(low) + " – " + format(high);
-  scale.classList.toggle("uniform", low === high);
-  const rows = names.map((source) => {
-    const cells = names.map((destination) => {
-      if (source === destination) return '<td class="self">·</td>';
-      const link = links.get(JSON.stringify([source, destination]));
-      if (!link) return "<td>—</td>";
-      const value = linkValue(link, metric);
-      const measured = !link.stale && Number.isFinite(link[metric]);
-      const level = measured && high > low ? Math.round(4 * (link[metric] - low) / (high - low)) : 0;
-      const intensity = measured ? 6 + 6 * level : 0;
-      return `<td><button type="button" style="--intensity:${intensity}%" aria-label="${escapeAttribute(value)} · ${link.state}" data-inspect="link" data-id="${escapeAttribute(link.id)}" class="${link.state}">${value}</button></td>`;
-    }).join("");
-    return `<tr><th scope="row">${escapeText(source)}</th>${cells}</tr>`;
-  }).join("");
-  const html = names.length < 2
-    ? '<div class="empty">Link comparisons require at least two nodes</div>'
-    : `<table><thead><tr><th>From ↓ / To →</th>${names.map((name) => `<th scope="col">${escapeText(name)}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table>`;
-  if (updateMarkup($("matrix-body"), html)) $("matrix-tooltip").hidden = true;
+
+  const onlyIssues = linkScatterFilter === "issues";
+  const data = scatterData(map.links, onlyIssues);
+  const total = map.links.length;
+  const summary = `${total} link${total === 1 ? "" : "s"}`;
+  const count = onlyIssues ? `${data.issues} of ${summary}`
+    : total ? `${summary} · ${data.issues} issue${data.issues === 1 ? "" : "s"}` : summary;
+  if ($("matrix-scale").textContent !== count) $("matrix-scale").textContent = count;
+
+  const unavailable = $("scatter-unmeasured");
+  unavailable.hidden = !data.unavailable.length;
+  updateMarkup(unavailable, unavailable.hidden ? "" : `<span>Unmeasured or stale (${data.unavailable.length})</span>`
+    + data.unavailable.map((link) =>
+      `<button type="button" class="scatter-unmeasured-pill" data-inspect="link" data-id="${escapeAttribute(link.id)}">${escapeText(link.source)} → ${escapeText(link.destination)}</button>`
+    ).join(""));
+
+  scatter.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  const empty = map.nodes.length < 2 ? "Two nodes needed to compare links"
+    : onlyIssues && total && !data.issues ? "No current link issues"
+    : onlyIssues && total > data.unavailable.length ? "No measured issues" : "No current measurements";
+  updateMarkup(scatter, data.measured.length ? scatterPlot(data, width, height)
+    : `<text x="${width / 2}" y="${height / 2}" text-anchor="middle" class="tick">${empty}</text>`);
+
+  // A live snapshot may replace the SVG or move a focused link into the stale list.
+  const find = (id) => matrixBody.querySelector(`[data-id="${CSS.escape(id)}"]`);
+  if (focused && !matrixBody.contains(document.activeElement)) {
+    (find(focused) || $("link-filter").querySelector('[aria-pressed="true"]')).focus({preventScroll: true});
+  }
+  if (active) {
+    const target = find(active);
+    if (target) showMatrixTooltip(target);
+    else hideMatrixTooltip();
+  }
 }
+
+new ResizeObserver(() => {
+  if (currentData && ["topology", "analytics"].includes(currentView)) renderMatrix(currentData.flow_map);
+}).observe(scatter);
+
+
 function renderRanks(nodes) {
   const groups = new Map(), by = $("rank-by").value;
   for (const node of nodes.filter((n) => n.connected)) {
@@ -1481,7 +1863,6 @@ function renderRanks(nodes) {
   ).join("") || '<div class="empty">No online services</div>';
 }
 $("rank-by").onchange = () => { if (currentData) renderRanks(currentData.nodes); };
-$("matrix-metric").onchange = () => { if (currentData) renderMatrix(currentData.flow_map); };
 
 /* Cluster aggregate bandwidth & KPI summary */
 function clusterRounds(sources, domain, step) {
@@ -2029,9 +2410,10 @@ function showView() {
     $("agent-dialog").close();
     clearPolicy();
   }
+  if (openService !== null) closeLegend();
   currentView = active.hash.slice(1);
   document.body.dataset.view = currentView;
-  $("matrix-tooltip").hidden = true;
+  hideMatrixTooltip();
   for (const link of links) {
     if (link === active) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
