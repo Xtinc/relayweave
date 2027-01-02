@@ -1,8 +1,8 @@
 #Requires -Version 5.1
 [CmdletBinding(DefaultParameterSetName="Run")]
 param(
-    [string]$AgentPath = (Join-Path $PSScriptRoot 'relayweave-agent.exe'),
-    [string]$ConfigPath = (Join-Path $PSScriptRoot 'agent.json'),
+    [string]$AgentPath,
+    [string]$ConfigPath,
     [Parameter(ParameterSetName='Run')]
     [string]$ProxyEndpoint = '127.0.0.1:8080',
     [Parameter(Mandatory, ParameterSetName='Restore')]
@@ -12,6 +12,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Windows PowerShell 5.1 can leave $PSScriptRoot empty while binding parameters with -File.
+if (!$AgentPath) { $AgentPath = Join-Path $PSScriptRoot 'relayweave-agent.exe' }
+if (!$ConfigPath) { $ConfigPath = Join-Path $PSScriptRoot 'agent.json' }
 if ($NoSystemProxy) {
     & $AgentPath $ConfigPath
     exit $LASTEXITCODE
@@ -152,7 +155,11 @@ $address = $Matches[1].Trim('[', ']')
 $wildcard = if ($address -eq '::1') { '::' } else { '0.0.0.0' }
 $port = [int]$Matches[2]
 $exitCode = 1
-$process = Start-Process -FilePath $AgentPath -ArgumentList ('"' + $ConfigPath + '"') -NoNewWindow -PassThru
+# Keep the process handle so PowerShell 5.1 can read the exit code even on early failure.
+$startInfo = [Diagnostics.ProcessStartInfo]::new($AgentPath, '"' + $ConfigPath + '"')
+$startInfo.UseShellExecute = $false
+$startInfo.WorkingDirectory = Split-Path -LiteralPath $ConfigPath
+$process = [Diagnostics.Process]::Start($startInfo)
 $pending = $false
 try {
     $deadline = [DateTime]::UtcNow.AddSeconds(15)
