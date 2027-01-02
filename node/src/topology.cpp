@@ -340,12 +340,13 @@ void Topology::record_health(double available, const std::array<std::uint32_t, 3
         journal_.record(bandwidth, bandwidth == Level::Info ? "bandwidth.recovered" : "bandwidth.low",
                          {"Remaining capacity ", std::to_string(static_cast<int>(available * 100)), "%"});
     }
+    constexpr auto delay_limit = std::chrono::milliseconds(300);
     constexpr std::array names{"Control", "TCP", "UDP"};
     for (std::size_t i = 0; i < queues.size(); ++i)
     {
         if (queues[i] == std::numeric_limits<std::uint32_t>::max())
             continue;
-        const auto level = queues[i] >= 100000 ? Level::Error : queues[i] >= 10000 ? Level::Warn : Level::Info;
+        const auto level = std::chrono::microseconds(queues[i]) > delay_limit ? Level::Error : Level::Info;
         if (level != queue_levels_[i])
         {
             queue_levels_[i] = level;
@@ -361,7 +362,8 @@ void Topology::record_health(double available, const std::array<std::uint32_t, 3
             continue;
         const bool lost = !rtt || a.last_success_age >= std::chrono::seconds(45);
         const auto level = lost || !a.quality.usable || a.metrics.loss_rate >= .1 ? Level::Error
-            : a.metrics.loss_rate >= .01 || rtt->mean_ms >= 200 || rtt->jitter_ms >= 50 ? Level::Warn : Level::Info;
+            : a.metrics.loss_rate >= .01 || rtt->mean_ms > delay_limit.count() || rtt->jitter_ms >= 50
+                ? Level::Warn : Level::Info;
         auto &previous = link_levels_[sample.node_id];
         if (previous != level)
         {

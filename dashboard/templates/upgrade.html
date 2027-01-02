@@ -17,7 +17,13 @@
     <form id="up-form" autocomplete="off">
       <label>Operator<input id="up-user" autocomplete="off"></label>
       <label>Upgrade token<input id="up-token" type="password" autocomplete="off"></label>
-      <label id="up-file-label">Release package (.tar)<input id="up-file" type="file" accept=".tar"></label>
+      <label id="up-file-label">Release package (.tar)
+        <span class="file-picker">
+          <strong aria-hidden="true">Choose file</strong>
+          <span id="up-filename" aria-hidden="true">No file selected</span>
+          <input id="up-file" type="file" accept=".tar" title="Choose a release package">
+        </span>
+      </label>
       <label id="up-risk" hidden><input type="checkbox" id="up-ack"> Proceed without automatic rollback for <span id="up-missing"></span></label>
       <div class="upgrade-actions">
         <button type="button" class="primary-btn" value="prepare" disabled>Prepare upgrade</button>

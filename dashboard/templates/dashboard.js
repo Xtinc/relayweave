@@ -228,8 +228,10 @@ function drawFlowRoutes(svg, routes) {
     const track = flowLaneCache.bands[index];
     if (!track) return;
     const group = center.parentElement;
+    // A single lane can use the whole track's wider hit area and keyboard focus.
+    if (tracks[index].ids.length === 1) group.dataset.route = tracks[index].ids[0];
     for (const [id, d] of track.paths) {
-      center.before(svgEl("path", {d, class: "flow-band", "data-route": id,
+      group.appendChild(svgEl("path", {d, class: "flow-band", "data-route": id,
         stroke: colors.get(id) || routeColor(null), "stroke-width": track.width}));
       casings.appendChild(svgEl("path", {d, class: "flow-casing", "stroke-width": track.width + 9}));
       const bed = svgEl("path", {d, class: "flow-track-bed", "data-track": group.dataset.track,
@@ -298,7 +300,7 @@ function enhanceFlowSvg(viewport, map) {
     const headroom = station.querySelector(".flow-headroom");
     if (headroom) headroom.setAttribute("y", "4.5");
     const label = station.querySelector(".flow-label");
-    if (label) label.setAttribute("y", "43");
+    if (label) label.setAttribute("y", "45");
     const alert = station.querySelector(".flow-alert");
     if (alert) {
       alert.setAttribute("transform", "translate(21 -20)");
@@ -318,8 +320,15 @@ function enhanceFlowSvg(viewport, map) {
       rect.setAttribute("filter", "url(#rw-agent-shadow)");
     }
     const label = station.querySelector(".flow-label");
-    if (label) label.setAttribute("y", "23");
+    if (label) label.setAttribute("y", "24");
   });
+
+  // Measure all labels before changing the SVG so each mask fits the rendered font.
+  const labels = [...svg.querySelectorAll(".flow-label")].map(label => [label, label.getBBox()]);
+  for (const [label, box] of labels) {
+    label.before(svgEl("rect", {class: "flow-label-bg", x: box.x - 5, y: box.y - 2,
+      width: box.width + 10, height: box.height + 4, rx: 5}));
+  }
 }
 function applyFlowView() {
   const viewport = flowViewport, svg = viewport.querySelector("svg");
@@ -486,7 +495,7 @@ function flowFields(fields, monoValues = false) {
 function flowRouteButtons(map, ids) {
   const routes = map.routes.filter((route) => ids.includes(route.id));
   return routes.length ? routes.map((route) =>
-    `<button type="button" class="flow-pick" data-select-route="${escapeAttribute(route.id)}" title="${escapeAttribute(route.consumer.peer + " → " + route.path.join(" → ") + " → " + route.producer.peer)}"><span class="route-dot" style="--route-color:${escapeAttribute(routeColor(route))}"></span><span class="pick-main"><strong>${escapeText(route.service)}</strong><small>${escapeText(route.path.join(" → "))}</small></span><span class="pick-meta">${escapeText(route.protocol.toUpperCase())} · ${route.count}</span></button>`
+    `<button type="button" class="flow-pick" data-select-route="${escapeAttribute(route.id)}" title="${escapeAttribute(route.consumer.peer + " → " + route.path.join(" → ") + " → " + route.producer.peer)}"><span class="route-dot" style="--route-color:${escapeAttribute(routeColor(route))}"></span><span class="pick-main"><strong>${escapeText(route.service)}</strong><small>${escapeText(route.path.join(" → "))}</small><small class="pick-peers">${escapeText(route.consumer.peer)} → ${escapeText(route.producer.peer)}</small></span><span class="pick-meta">${escapeText(route.protocol.toUpperCase())} · ${route.count}</span></button>`
   ).join("") : "<p>No routes</p>";
 }
 const ms = (value) => value == null ? "—" : `${value.toFixed(1)} ms`;
@@ -542,7 +551,7 @@ function nodeHealth(map) {
   if (nodes.length) {
     if (counts.critical) statusPill = statePill("critical", counts.critical + " critical");
     else if (counts.warning) statusPill = statePill("warning", counts.warning + " warning");
-    else if (nodes.every((n) => n.state === "good" && !n.stale)) statusPill = statePill("good", "All healthy");
+    else if (nodes.every((n) => n.state === "good" && !n.stale)) statusPill = statePill("good", nodes.length + " healthy");
     else statusPill = statePill(nodes[0].stale ? "stale" : nodes[0].state);
   }
   const rows = nodes.map((node) => {
@@ -570,11 +579,12 @@ function nodeHealth(map) {
 }
 function applyFlowVisualState() {
   const lockedRouteId = flowSelection?.type === "route" ? flowSelection.id : null;
-  const preview = legendPreview?.isConnected && !legendPreview.hidden ? legendPreview.dataset : {};
+  const preview = routePreview?.isConnected && !routePreview.hidden ? routePreview.dataset : {};
   const group = legendGroups.get(preview.legendService || openService);
-  const previewing = preview.selectRoute || preview.legendService || openService;
+  const routeId = preview.selectRoute || preview.route;
+  const previewing = routeId || preview.legendService || openService;
   const active = new Set();
-  if (preview.selectRoute) active.add(preview.selectRoute);
+  if (routeId) active.add(routeId);
   else if (group && (preview.legendService || !group.routes.some(r => r.id === lockedRouteId))) {
     for (const route of group.routes) active.add(route.id);
   } else if (lockedRouteId) active.add(lockedRouteId);
@@ -798,7 +808,7 @@ for (const id of ["flow-legend", "flow-inspector"]) {
 const legend = $("flow-legend"), legendBar = $("legend-bar");
 const legendPopup = $("legend-popup"), legendList = $("legend-list");
 let legendGroups = new Map();
-let openService = null, legendPreview = null;
+let openService = null, routePreview = null;
 
 function groupFlowRoutes(routes) {
   const groups = new Map();
@@ -852,12 +862,11 @@ function layoutLegend() {
 }
 
 function legendRouteRows(routes, mixed) {
-  const multipleProducers = routes.some(r => r.producer.peer !== routes[0].producer.peer);
   return routes.map(route => {
     const path = route.path.join(" → "), peer = route.consumer.peer, producer = route.producer.peer;
     const label = `${route.protocol.toUpperCase()} · ${peer} → ${path} → ${producer}`;
     return `<button type="button" data-select-route="${escapeAttribute(route.id)}" title="${escapeAttribute(label)}">
-      <span class="legend-peer">${escapeText(peer)}${multipleProducers ? " → " + escapeText(producer) : ""}</span>
+      <span class="legend-peer">${escapeText(peer)} → ${escapeText(producer)}</span>
       <span class="legend-path">${escapeText((mixed ? route.protocol.toUpperCase() + " · " : "") + path)}</span>
       <span class="legend-flows">${route.count}<span class="sr-only"> flows</span></span></button>`;
   });
@@ -927,7 +936,7 @@ function closeLegend(restoreFocus = false) {
   openService = null;
   legendPopup.hidden = true;
   if (trigger) trigger.focus({preventScroll: true});
-  legendPreview = null;
+  routePreview = null;
   applyFlowVisualState();
 }
 legend.addEventListener("click", event => {
@@ -941,8 +950,9 @@ legend.addEventListener("click", event => {
   openService = service;
   renderLegendPopup();
   legendList.scrollTop = 0;
+  legendPopup.scrollIntoView({block: "nearest"});
   $("legend-close").focus({preventScroll: true});
-  legendPreview = null;
+  routePreview = null;
   applyFlowVisualState();
 });
 legend.addEventListener("keydown", event => {
@@ -953,21 +963,24 @@ for (const type of ["click", "focusin"]) {
     if (openService !== null && !event.composedPath().includes(legend)) closeLegend();
   });
 }
-function previewLegend(event) {
-  const button = event.target.closest("[data-select-route], [data-legend-service]");
-  if (button === legendPreview) return;
-  legendPreview = button;
+function previewRoute(event) {
+  if (event.pointerType === "touch" || flowPanning) return;
+  const target = event.target.closest("[data-select-route], [data-legend-service], [data-route]");
+  if (target === routePreview) return;
+  routePreview = target;
   applyFlowVisualState();
 }
-function clearLegendPreview() {
-  if (!legendPreview) return;
-  legendPreview = null;
+function clearRoutePreview() {
+  if (!routePreview) return;
+  routePreview = null;
   applyFlowVisualState();
 }
-legend.addEventListener("pointerover", previewLegend);
-legend.addEventListener("focusin", previewLegend);
-legend.addEventListener("pointerleave", clearLegendPreview);
-legend.addEventListener("focusout", clearLegendPreview);
+for (const container of [legend, $("flow-inspector"), flowViewport]) {
+  container.addEventListener("pointerover", previewRoute);
+  container.addEventListener("focusin", previewRoute);
+  container.addEventListener("pointerleave", clearRoutePreview);
+  container.addEventListener("focusout", clearRoutePreview);
+}
 
 for (const id of ["flow-service", "flow-protocol"]) {
   $(id).addEventListener("change", () => {
@@ -1136,7 +1149,8 @@ function drawChart(svg, tipEl, history, series, fmtY, fmtAxisY, domain, gaps = h
   const sx = makeScale(domain.start, domain.end, m.l, m.l + pw);
   const invert = makeScale(m.l, m.l + pw, domain.start, domain.end);
   const sy = makeScale(yMin, yMax, m.t + ph, m.t);
-  const yticks = niceTicks(yMin, yMax, 4).filter((v, i, ticks) => !i || fmtAxisY(v) !== fmtAxisY(ticks[i - 1]));
+  const tickCount = Math.max(2, Math.min(4, Math.floor(ph / 24)));
+  const yticks = niceTicks(yMin, yMax, tickCount).filter((v, i, ticks) => !i || fmtAxisY(v) !== fmtAxisY(ticks[i - 1]));
   let parts = "";
   for (const tv of yticks) {
     const y = sy(tv);
@@ -1171,7 +1185,7 @@ function drawChart(svg, tipEl, history, series, fmtY, fmtAxisY, domain, gaps = h
     const path = linePathGapped(pts, gaps, m.t + ph);
     const fill = svg.id + "-" + s.key;
     parts += `<defs><linearGradient id="${fill}" x2="0" y2="1"><stop stop-color="${color}" stop-opacity=".14"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>`
-      + `<path fill="url(#${fill})" d="${path.area}"/><path class="series" stroke="${color}" d="${path.line}"/>`;
+      + `<path fill="url(#${fill})" d="${path.area}"/><path class="series" stroke="${color}"${s.dashed ? ' stroke-dasharray="5 4"' : ""} d="${path.line}"/>`;
   }
   parts += `<line class="crosshair" data-crosshair x1="0" x2="0" y1="${m.t}" y2="${m.t + ph}"/>`;
   for (const s of series) {
@@ -1349,7 +1363,7 @@ let paused = false;
 function updateTime() {
   $("updated").textContent = requestError
     ? "Update failed"
-    : (paused ? "Paused" : "Updated") + (currentData ? " " + fmtAxisTime(currentData.now) : "");
+    : currentData ? (paused ? "" : "Updated ") + fmtAxisTime(currentData.now) : "Waiting";
 }
 $("pause").addEventListener("click", () => {
   paused = !paused;
@@ -1443,13 +1457,18 @@ function renderAlerts(data) {
   const badge = $("alert-badge");
   badge.hidden = !alerts.length;
   badge.textContent = alerts.length;
-  badge.dataset.level = alerts[0]?.level || "warn";
+  const errors = alerts.filter(item => item.level === "error").length;
+  const warnings = alerts.length - errors;
+  badge.dataset.level = errors ? "error" : "warn";
   if (currentView === "overview") {
     const first = alerts[0];
     $("incident").hidden = !first;
     if (first) {
-      $("incident").dataset.level = first.level;
-      $("incident-count").textContent = alerts.length + (alerts.length === 1 ? " active alert" : " active alerts");
+      $("incident").dataset.level = badge.dataset.level;
+      $("incident-count").textContent = [
+        errors && (errors === 1 ? "1 error" : errors + " errors"),
+        warnings && (warnings === 1 ? "1 warning" : warnings + " warnings"),
+      ].filter(Boolean).join(" · ");
       $("incident-text").textContent = first.name + " · " + first.reason;
     }
     return;
@@ -1693,8 +1712,10 @@ function scatterPlot({measured, maxRtt, maxLoss}, width, height) {
   const pw = right - left, ph = bottom - top;
   const xMax = Math.max(300, niceCeil(maxRtt * 1.05));
   const yMax = Math.min(100, Math.max(15, niceCeil(maxLoss * 1.05)));
-  const sx = (rtt) => left + pw * rtt / xMax;
-  const sy = (loss) => bottom - ph * Math.pow(Math.max(0, loss / yMax), 0.45);
+  // Keep the full focus ring inside the plot, including at zero loss.
+  const inset = 14;
+  const sx = (rtt) => left + inset + (pw - 2 * inset) * rtt / xMax;
+  const sy = (loss) => bottom - inset - (ph - 2 * inset) * Math.pow(Math.max(0, loss / yMax), 0.38);
   const x200 = sx(200), y1 = sy(1), y10 = sy(10);
   const zone = (tone, x, y, w, h) => `<rect class="zone-${tone}" x="${x}" y="${y}" width="${w}" height="${h}"/>`;
   let parts = zone("critical", left, top, pw, y10 - top)
@@ -1704,13 +1725,13 @@ function scatterPlot({measured, maxRtt, maxLoss}, width, height) {
 
   // Thresholds are labelled on the axes, leaving the plot clear for link names.
   const xticks = niceTicks(0, xMax, Math.min(7, Math.max(2, Math.floor(pw / 64))));
-  const xLabels = [200, ...xticks.filter((v) => Math.abs(sx(v) - x200) >= 32 && right - sx(v) >= 32), xMax];
+  const xLabels = [200, ...xticks.filter((v) => Math.abs(sx(v) - x200) >= 32 && sx(xMax) - sx(v) >= 32), xMax];
   for (const value of xLabels) {
     const x = sx(value), tone = value === 200 ? "warning" : "";
     parts += `<line class="${tone ? "threshold warning" : "gridline"}" x1="${x}" x2="${x}" y1="${top}" y2="${bottom}"/>`
       + `<text class="tick ${tone}" x="${x}" y="${bottom + 18}" text-anchor="middle">${value}</text>`;
   }
-  const yTicks = [0, 1, 5, 10, 25, 50].filter((v) => sy(v) - top >= 16);
+  const yTicks = [0, 1, 5, 10, 25, 50].filter((v) => sy(v) - sy(yMax) >= 16);
   for (const value of [...yTicks, yMax]) {
     const y = sy(value), tone = value === 10 ? "critical" : value === 1 ? "warning" : "";
     parts += `<line class="${tone ? "threshold " + tone : "gridline"}" x1="${left}" x2="${right}" y1="${y}" y2="${y}"/>`
@@ -1718,7 +1739,7 @@ function scatterPlot({measured, maxRtt, maxLoss}, width, height) {
   }
   parts += `<path class="axis" fill="none" d="M${left} ${top}V${bottom}H${right}"/>`
     + `<text class="axis-title" x="${left + pw / 2}" y="${height - 4}" text-anchor="middle">RTT (ms)</text>`
-    + `<text class="axis-title" transform="rotate(-90)" x="${-(top + ph / 2)}" y="11" text-anchor="middle">Loss</text>`
+    + `<text class="axis-title" transform="rotate(-90)" x="${-(top + ph / 2)}" y="11" text-anchor="middle">Loss (nonlinear scale)</text>`
     + '<path class="reverse-arc"/>';
 
   // Reserve space for high-priority measurements first, then paint them last.
@@ -1726,64 +1747,92 @@ function scatterPlot({measured, maxRtt, maxLoss}, width, height) {
   const ordered = [...measured].sort((a, b) => rank[b.state] - rank[a.state]
     || Number(!!b.route_ids?.length) - Number(!!a.route_ids?.length) || a.id.localeCompare(b.id));
   const points = [], occupied = new Map();
-  // Check adjacent cells too, so a 12px hit area cannot cover a nearby marker's center.
-  function reserve(x, y) {
-    const col = Math.floor(x / 12), row = Math.floor(y / 12);
+  function* nearby(x, y) {
+    const col = Math.floor(x / 20), row = Math.floor(y / 20);
     for (let i = col - 1; i <= col + 1; i++) {
       for (let j = row - 1; j <= row + 1; j++) {
-        const p = occupied.get(i + ":" + j);
-        if (p && Math.abs(x - p.x) <= 12 && Math.abs(y - p.y) <= 12) return false;
+        const cell = occupied.get(i + ":" + j);
+        if (cell) yield* cell;
       }
     }
-    occupied.set(col + ":" + row, {x, y});
-    return true;
   }
-  const offsets = [[0, 0], [14, 0], [-14, 0], [0, -14], [0, 14], [14, -14], [-14, -14], [0, -28], [14, -28]];
+  // Bound the radial offset to 20 px, including diagonals. Try the true position first.
+  const offsets = [[0, 0]];
+  for (const d of [8, 14, 20]) {
+    offsets.push([d, 0], [-d, 0], [0, -d], [0, d]);
+    if (d < 20) offsets.push([d, -d], [-d, -d], [d, d], [-d, d]);
+  }
   for (const link of ordered) {
-    const loss = link.loss_rate * 100;
-    const x = Math.max(left + 6, sx(link.rtt_ms)), y = Math.max(top + 6, Math.min(bottom - 6, sy(loss)));
-    const point = {link, x, y, routed: !!link.route_ids?.length};
+    const x = sx(link.rtt_ms), y = sy(link.loss_rate * 100);
+    const routed = !!link.route_ids?.length;
+    const point = {link, x, y, routed, radius: routed ? 10 : 7, hitRadius: 12};
+    let bestGap = -Infinity;
     for (const [dx, dy] of offsets) {
       const cx = x + dx, cy = y + dy;
-      if (cx < left + 6 || cx > right - 6 || cy < top + 6 || cy > bottom - 6) continue;
+      if (cx < left + 12 || cx > right - 12 || cy < top + 12 || cy > bottom - 12) continue;
       if ((cx < x200) !== (x < x200) || (cy > y1) !== (y > y1) || (cy > y10) !== (y > y10)) continue;
-      if (!reserve(cx, cy)) continue;
+      if (dy && (Math.abs(cy - y1) < 10 || Math.abs(cy - y10) < 10)) continue;
+      // Prefer clear markers, then the smallest overlap within the displacement budget.
+      let gap = Infinity;
+      for (const p of nearby(cx, cy)) {
+        gap = Math.min(gap, Math.hypot(cx - p.x, cy - p.y) - point.radius - p.radius);
+        if (gap <= bestGap) break;
+      }
+      if (gap <= bestGap) continue;
+      bestGap = gap;
       point.x = cx;
       point.y = cy;
-      break;
+      if (gap >= 0) break;
     }
+    // Avoid covering a neighbor's center with a transparent hit target.
+    if (bestGap < 0) {
+      for (const p of nearby(point.x, point.y)) {
+        const hit = Math.max(5, Math.floor(Math.hypot(point.x - p.x, point.y - p.y)) - 1);
+        point.hitRadius = Math.min(point.hitRadius, hit);
+        p.hitRadius = Math.min(p.hitRadius, hit);
+      }
+    }
+    const key = Math.floor(point.x / 20) + ":" + Math.floor(point.y / 20);
+    if (!occupied.has(key)) occupied.set(key, []);
+    occupied.get(key).push(point);
     points.push(point);
   }
 
   const labels = [];
-  const limit = Math.min(10, Math.floor(pw / 85));
+  // Even a phone has room for several vertically staggered warning labels.
+  const limit = Math.min(12, Math.max(6, Math.floor(pw / 56)));
   for (const p of points) {
     if (labels.length >= limit) break;
     if (!p.routed && p.link.state === "good") continue;
     const text = `${p.link.source} → ${p.link.destination}`;
     const w = text.length * 7 + 4;
     if (w + 16 > pw) continue;
-    for (const dy of [0, -18, 18]) {
-      for (const dx of [14, -14 - w]) {
+    const shifts = p.link.state === "good" ? [0, -20, 20] : [0, -20, 20, -40, 40, -60, 60];
+    for (const dy of shifts) {
+      const sides = [16, -16 - w];
+      if (dy) sides.push(-w / 2);
+      for (const dx of sides) {
         const x = p.x + dx, y = p.y + dy;
         if (x < left + 4 || x + w > right - 4 || y < top + 9 || y > bottom - 9) continue;
         if (labels.some((b) => x < b.end + 6 && x + w > b.x - 6 && Math.abs(y - b.y) < 18)) continue;
         if (points.some((q) => q.x > x - 12 && q.x < x + w + 12 && Math.abs(q.y - y) < 17)) continue;
         labels.push({x, y, end: x + w});
+        const end = Math.max(dx, Math.min(0, dx + w));
+        p.leader = dy ? `<path class="scatter-leader" d="M0 0L${end} ${dy}"/>` : "";
         p.label = `<text class="scatter-label" x="${dx + 2}" y="${dy + 4}">${escapeText(text)}</text>`;
         break;
       }
       if (p.label) break;
     }
   }
-  for (const {link, x, y, routed, label} of points.reverse()) {
+  for (const {link, x, y, routed, label, leader, hitRadius} of points.reverse()) {
     const aria = `${link.source} to ${link.destination}, ${link.state}, RTT ${linkValue(link, "rtt_ms")}, loss ${linkValue(link, "loss_rate")}${routed ? ", active route" : ""}`;
     const marker = link.state === "good" ? '<circle class="scatter-dot" r="5"/>'
       : `<rect class="scatter-dot" x="-5" y="-5" width="10" height="10" rx="${link.state === "warning" ? 1 : 2}" transform="rotate(${link.state === "warning" ? 45 : 0})"/>`;
     parts += `<g class="scatter-point ${escapeAttribute(link.state)}" transform="translate(${x.toFixed(2)} ${y.toFixed(2)})" data-inspect="link" data-id="${escapeAttribute(link.id)}" role="button" tabindex="0" aria-label="${escapeAttribute(aria)}">`
-      + '<circle class="scatter-hit" r="12"/>'
+      + `<circle class="scatter-hit" r="${hitRadius}"/>`
       + (routed ? '<circle class="scatter-route-ring" r="8.5"/>' : "")
-      + marker + (label || "") + "</g>";
+      + (leader || "") + marker + (label || "") + "</g>";
   }
   return parts;
 }
@@ -1963,17 +2012,23 @@ function renderSummary(data, rates, domain, gaps) {
   $("total-services").textContent = online ? (online < total ? "≥" : "") + services.length : "—";
   $("note-services").textContent = online ? services.filter((s) => Object.keys(s.accessors).length).length + " with clients" : "No current report";
   const links = map.links;
-  let unknown = 0, usable = 0;
+  let unknown = 0, usable = 0, degraded = 0;
   for (const link of links) {
     if (link.stale || link.state === "unknown") unknown++;
-    else if (link.usable) usable++;
+    else if (link.usable) {
+      usable++;
+      if (link.state === "warning" || link.state === "critical") degraded++;
+    }
   }
   const measured = links.length - unknown;
   const unavailable = measured - usable;
-  const issues = [unavailable && unavailable + " unusable", unknown && unknown + " unknown"].filter(Boolean);
-  const tone = !measured ? "neutral" : !usable ? "critical" : issues.length ? "warning" : "good";
+  const issues = [unavailable && unavailable + " unusable", degraded && degraded + " degraded",
+    unknown && unknown + " unknown"].filter(Boolean);
+  const critical = links.some(link => !link.stale && link.state === "critical");
+  const tone = !measured ? "neutral" : !usable || critical ? "critical" : issues.length ? "warning" : "good";
   $("total-links").innerHTML = links.length ? `${measured ? usable : "—"} <small>/ ${links.length}</small>` : "—";
   $("note-links").textContent = links.length ? issues.join(" · ") || "All usable" : "No link samples";
+  $("note-links").title = $("note-links").textContent;
   $("note-links").className = "metric-note " + tone;
   for (const direction of ["rx", "tx"]) {
     const el = $("total-" + direction);
@@ -2034,10 +2089,9 @@ function serviceTree(t, expanded) {
 }
 
 function rateCell(direction, rate, max) {
-  const width = Math.round(rate * 100 / max);
-  return `<td data-label="${direction.toUpperCase()} rate" class="num rate-bar-cell">
-    ${width ? `<span class="rate-bar ${direction}" style="width:${width}%" aria-hidden="true"></span>` : ""}
-    <span class="rate-cell ${direction}"><span class="key"></span><span class="metric-value">${fmtBps(rate)}</span></span>
+  const width = max > 0 ? Math.min(100, rate * 100 / max) : 0;
+  return `<td data-label="${direction.toUpperCase()} rate" class="num">
+    <span class="rate-cell ${direction}" style="--rate:${width.toFixed(2)}%"><span class="key"></span><span class="metric-value">${fmtBps(rate)}</span></span>
   </td>`;
 }
 let policy = null;
@@ -2421,6 +2475,7 @@ function showView() {
   document.querySelectorAll("[data-views]").forEach((section) => {
     section.hidden = !section.dataset.views.split(" ").includes(currentView) || section.id === "revocations";
   });
+  if ($("tabs").scrollWidth > $("tabs").clientWidth) active.scrollIntoView({inline: "nearest", block: "nearest"});
   window.scrollTo(0, 0);
   if (currentData) {
     render(currentData);
@@ -2510,7 +2565,7 @@ function renderCharts(data) {
     $("chart-bandwidth"), $("tip-bandwidth"), bwWindow,
     [
       {name: "RX (service → client)", colorVar: "--series-5", key: "rx_bps"},
-      {name: "TX (client → service)", colorVar: "--series-6", key: "tx_bps"},
+      {name: "TX (client → service)", colorVar: "--series-6", key: "tx_bps", dashed: true},
     ],
     fmtBps, fmtBpsCompact, bandwidthDomain, aggregate ? gaps : undefined
   );

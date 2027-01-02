@@ -100,11 +100,13 @@ test("paused substeps, verification, reconnect and read-only transitions", async
 
 test("upload reports bytes, preserves credentials on 507 and clears file and token on 202", async () => {
   const ui = await page(), {$} = ui;
-  const file = {size: 50 * 2 ** 20};
+  const file = {name: "release.tar", size: 50 * 2 ** 20};
   $("up-user").value = "operator";
   $("up-token").value = "secret";
   $("up-file").files = [file];
   $("up-file").value = "release.tar";
+  $("up-file").onchange();
+  assert.equal($("up-filename").textContent, "release.tar");
   const failure = ui.click("prepare");
   const xhr = ui.posts[0];
   assert.equal(xhr.file, file);
@@ -136,6 +138,7 @@ test("upload reports bytes, preserves credentials on 507 and clears file and tok
   assert.equal($("up-feedback").textContent, "Verifying package…");
   assert.equal($("up-token").value, "");
   assert.equal($("up-file").value, "");
+  assert.equal($("up-filename").textContent, "No file selected");
   assert.equal($("up-user").value, "operator");
   Object.assign(ui.state, {phase: "prepare", busy: false});
   await ui.poll();

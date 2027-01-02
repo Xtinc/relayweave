@@ -87,15 +87,33 @@ int main()
             test_access::Topology_record_health(topology, available,
                 std::array<std::uint32_t, 3>{delay, 0, UINT32_MAX}, std::vector{probe});
         };
-        sample(.25, 10000, .01);
-        sample(.25, 10000, .01);
-        sample(.05, 100000, .10);
-        sample(.75, 50, 0);
+        sample(.25, 0, .01);
+        sample(.25, 0, .01);
+        sample(.05, 0, .10);
+        sample(.75, 0, 0);
         const auto events = journal.report(njson::object(), "master").at("entries");
-        require(events.size() == 9 && events[0]["level"] == "warn" && events[1]["code"] == "queue.delay" &&
-                events[2]["code"] == "link.degraded" && events[5]["level"] == "error" &&
-                events[6]["code"] == "bandwidth.recovered" && events[7]["code"] == "queue.recovered" &&
-                events[8]["code"] == "link.recovered", "Health event repetition or recovery error");
+        require(events.size() == 6 && events[0]["level"] == "warn" && events[1]["code"] == "link.degraded" &&
+                events[3]["level"] == "error" && events[4]["code"] == "bandwidth.recovered" &&
+                events[5]["code"] == "link.recovered", "Health event repetition or recovery error");
+
+        stage = "journal delay threshold";
+        const auto delay_sample = [&](std::uint32_t queue_us, double rtt_ms) {
+            probe.assessment.metrics.rtt->mean_ms = rtt_ms;
+            sample(.75, queue_us, 0);
+        };
+        delay_sample(299999, 299.9);
+        delay_sample(300000, 300.0);
+        require(journal.report(njson::object(), "master").at("entries").size() == events.size(),
+                "Delay at or below 300 ms triggered a journal event");
+        delay_sample(300001, 300.1);
+        delay_sample(300001, 300.1);
+        delay_sample(300000, 300.0);
+        const auto entries = journal.report(njson::object(), "master").at("entries");
+        const auto first = events.size();
+        require(entries.size() == first + 4 && entries[first]["code"] == "queue.delay" &&
+                entries[first]["level"] == "error" && entries[first + 1]["code"] == "link.degraded" &&
+                entries[first + 1]["level"] == "warn" && entries[first + 2]["code"] == "queue.recovered" &&
+                entries[first + 3]["code"] == "link.recovered", "Delay threshold crossing or recovery error");
 
         require(!topology.snapshot_message(54), "Snapshot existed before membership");
         stage = "update members";

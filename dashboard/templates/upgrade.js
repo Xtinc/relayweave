@@ -1,6 +1,11 @@
 (() => {
   const form = $("up-form");
   const feedback = $("up-feedback");
+  const fileInput = $("up-file");
+  function updateFilename() {
+    $("up-filename").textContent = fileInput.value && fileInput.files[0]?.name || "No file selected";
+  }
+  fileInput.onchange = updateFilename;
   const buttons = form.querySelectorAll("button");
   const steps = $("up-steps").children;
   let data, busy = "", refresh;
@@ -61,10 +66,18 @@
     if ($("up-error").textContent !== error) $("up-error").textContent = error;
     $("up-targets").replaceChildren(...nodes.map(id => {
       const row = document.createElement("tr");
-      for (const value of [id + (id === s.master ? " · Master" : ""),
-           s.online.includes(id) ? "Connected" : "Offline", s.results?.[id] || "—"]) {
-        row.insertCell().textContent = value;
-      }
+      row.insertCell().textContent = id + (id === s.master ? " · Master" : "");
+      row.insertCell().textContent = s.online.includes(id) ? "Connected" : "Offline";
+      const cell = row.insertCell();
+      const result = s.results?.[id];
+      if (result) {
+        const pill = document.createElement("span");
+        const tone = result === "succeeded" ? "good" : ["failed", "interrupted"].includes(result) ? "critical"
+          : result === "unconfirmed" ? "warning" : "pending";
+        pill.className = "state-pill " + tone;
+        pill.textContent = result[0].toUpperCase() + result.slice(1);
+        cell.appendChild(pill);
+      } else cell.textContent = "—";
       row.classList.toggle("offline", !s.online.includes(id));
       const failure = s.failures?.[id];
       if (failure && paused && failure.step === (s.resume === "go" ? "upgrade" : s.resume)) {
@@ -83,7 +96,7 @@
                      remove:removable.length > 0, resolve:paused && s.resume !== "resolve"};
     form.dataset.busy = String(Boolean(busy));
     const disabled = Boolean(busy || s.busy || !s.admin);
-    $("up-file").disabled = disabled;
+    fileInput.disabled = disabled;
     member.disabled = disabled;
     form.querySelector(".upgrade-actions").hidden = !actions.prepare && !actions.confirm && !actions.resume;
     for (const button of buttons) {
@@ -148,7 +161,7 @@
     const button = e.target.closest("button");
     if (!button || button.hidden || button.disabled || !data?.admin || busy || data.busy) return;
     const action = button.value;
-    const file = $("up-file").files[0];
+    const file = fileInput.files[0];
     if (action === "prepare" && !file) { feedback.textContent = "Choose a release package."; return; }
     if (action === "confirm" && !$("up-risk").hidden && !$("up-ack").checked) {
       feedback.textContent = "Review the rollback warning."; return;
@@ -183,7 +196,10 @@
       }
       if (ok) {
         $("up-token").value = "";
-        if (action === "prepare") $("up-file").value = "";
+        if (action === "prepare") {
+          fileInput.value = "";
+          updateFilename();
+        }
         else feedback.textContent = "";
       } else {
         delete feedback.dataset.progress;

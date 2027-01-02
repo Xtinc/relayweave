@@ -117,12 +117,14 @@ The Master builds the next version on demand when a query arrives.
 Overview shows cluster status, current alerts, the flow map and history charts.
 Topology expands the map. Analytics groups the charts and the five largest traffic contributors.
 Both views show **Link quality**. Each point represents one direction of a link.
-The axes show RTT and packet loss, with extra space for low loss rates. Dashed lines mark
+The nonlinear loss axis gives low loss rates extra space. Nearby points may shift
+within their threshold region to keep them selectable. Hover or focus for exact
+measurements. Dashed lines mark
 200 ms, 1% and 10%. Circles, diamonds and squares indicate healthy, warning and critical
 links. A blue ring marks an active route. **Issues** hides healthy links without rescaling
 the plot. Stale or incomplete measurements remain available below it in both modes.
 
-Hover or focus a point to compare both directions and highlight the reverse link when visible.
+The comparison shows both directions and highlights the reverse link when visible.
 Press Escape to dismiss the comparison. Select a point or a link below the plot to inspect
 both directions in Topology.
 
@@ -160,6 +162,10 @@ Each registration batch with failures produces one `service.rejected` event for 
 first rejection encountered. The Agent receives every failure in `service.result`.
 Local topology reports sample bandwidth, queue and ICMP health every five seconds.
 These metrics generate events when severity changes, including recovery.
+Control, TCP and UDP queues emit a `queue.delay` error only above 300 ms.
+Mean ICMP RTT triggers a `link.degraded` warning only above 300 ms. Jitter,
+packet loss and link availability can trigger events independently of RTT.
+The dashboard's display thresholds are separate from these journal thresholds.
 Routine transfers and polling generate no journal entries.
 
 The collector sends `journal_after` as an object in `server.cluster`. An empty
@@ -176,7 +182,7 @@ Each responding Node returns its own optional `journal` in `server.status.report
   "dropped": 0,
   "entries": [
     {"seq": 2, "time_ms": 1797732000000, "uptime_ms": 5000,
-     "level": "warn", "code": "queue.delay", "detail": "TCP queue 15000 µs"}
+     "level": "error", "code": "queue.delay", "detail": "TCP queue 310000 µs"}
   ]
 }
 ```
@@ -366,8 +372,9 @@ the inspector moves below the map. Its node list shows bandwidth headroom
 and prioritizes critical and warning states. Select a row to inspect the node
 and use the Node health button to return to the list. The single-row legend totals
 visible flows by service. Open **+N more** or **Services** on smaller screens.
-Hover or focus a service to preview its routes. Activate it to compare consumers,
-paths and counts, with protocols and producers shown per row when they differ.
+Hover or focus a service to preview its routes. Open it to compare endpoint pairs,
+paths and flow counts. Hover a lane or focus a route in the legend or inspector
+to highlight its full path. Mixed protocols are shown per row.
 Select a route to inspect it, or select it again to clear the selection.
 Escape or a click outside closes the list. Diagnostic fields and business identifiers expand in the inspector;
 the default page has concise labels and no persistent instruction paragraphs.

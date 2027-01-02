@@ -77,7 +77,7 @@
     <span class="conn-badge" id="conn-badge" data-state="connecting"><span class="dot"></span><span class="peer" id="peer">Connecting</span></span>
     <div class="actions">
       <span id="updated">Waiting</span>
-      <button id="pause" type="button" aria-label="Pause auto-refresh" title="Pause auto-refresh (2s)" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#icon-pause"/></svg></button>
+      <button id="pause" type="button" aria-label="Pause auto-refresh" title="Pause auto-refresh (2s)" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#icon-pause"/></svg><span>Paused</span></button>
       <button id="theme" type="button" title="Theme: light" aria-label="Switch theme"><svg class="icon" aria-hidden="true"><use href="#icon-sun"/></svg></button>
     </div>
   </div></header>
@@ -133,6 +133,20 @@
               {% endfor %}
             </select>
           </div>
+          <div class="view-tools">
+            <div class="control-group" role="group" aria-label="Map zoom">
+              <button type="button" data-flow-view="out" aria-label="Zoom out" title="Zoom out" disabled><svg class="icon" aria-hidden="true"><use href="#icon-minus"/></svg></button>
+              <span class="zoom-readout" id="flow-zoom-label" aria-live="off">100%</span>
+              <button type="button" data-flow-view="in" aria-label="Zoom in" title="Zoom in" disabled><svg class="icon" aria-hidden="true"><use href="#icon-plus"/></svg></button>
+              <button type="button" data-flow-view="fit" aria-label="Fit map" title="Fit map" disabled>Fit</button>
+            </div>
+            <div class="control-group flow-pan" role="group" aria-label="Move map view">
+              <button type="button" data-flow-view="left" aria-label="Move view left" title="Move view left" disabled><svg class="icon" aria-hidden="true"><use href="#icon-left"/></svg></button>
+              <button type="button" data-flow-view="up" aria-label="Move view up" title="Move view up" disabled><svg class="icon" aria-hidden="true"><use href="#icon-up"/></svg></button>
+              <button type="button" data-flow-view="down" aria-label="Move view down" title="Move view down" disabled><svg class="icon" aria-hidden="true"><use href="#icon-down"/></svg></button>
+              <button type="button" data-flow-view="right" aria-label="Move view right" title="Move view right" disabled><svg class="icon" aria-hidden="true"><use href="#icon-right"/></svg></button>
+            </div>
+          </div>
         </div>
         <div class="flow-viewport" id="flow-viewport" aria-label="Current Flow map"><div class="flow-empty">Waiting for reports</div></div>
         <div class="map-footer">
@@ -146,20 +160,6 @@
                 <button type="button" id="legend-close" aria-label="Close service details"><svg class="icon" aria-hidden="true" viewBox="0 0 20 20"><path d="m5 5 10 10M15 5 5 15"/></svg></button>
               </div>
               <div id="legend-list"></div>
-            </div>
-          </div>
-          <div class="view-tools">
-            <div class="control-group" role="group" aria-label="Map zoom">
-              <button type="button" data-flow-view="out" aria-label="Zoom out" title="Zoom out" disabled><svg class="icon" aria-hidden="true"><use href="#icon-minus"/></svg></button>
-              <span class="zoom-readout" id="flow-zoom-label" aria-live="off">100%</span>
-              <button type="button" data-flow-view="in" aria-label="Zoom in" title="Zoom in" disabled><svg class="icon" aria-hidden="true"><use href="#icon-plus"/></svg></button>
-              <button type="button" data-flow-view="fit" aria-label="Fit map" title="Fit map" disabled>Fit</button>
-            </div>
-            <div class="control-group flow-pan" role="group" aria-label="Move map view">
-              <button type="button" data-flow-view="left" aria-label="Move view left" title="Move view left" disabled><svg class="icon" aria-hidden="true"><use href="#icon-left"/></svg></button>
-              <button type="button" data-flow-view="up" aria-label="Move view up" title="Move view up" disabled><svg class="icon" aria-hidden="true"><use href="#icon-up"/></svg></button>
-              <button type="button" data-flow-view="down" aria-label="Move view down" title="Move view down" disabled><svg class="icon" aria-hidden="true"><use href="#icon-down"/></svg></button>
-              <button type="button" data-flow-view="right" aria-label="Move view right" title="Move view right" disabled><svg class="icon" aria-hidden="true"><use href="#icon-right"/></svg></button>
             </div>
           </div>
         </div>
@@ -193,7 +193,7 @@
         <div class="chart-toolbar">
           <div class="legend">
             <span class="item" title="Service to client"><span class="key" style="background:var(--series-5)"></span>RX</span>
-            <span class="item" title="Client to service"><span class="key" style="background:var(--series-6)"></span>TX</span>
+            <span class="item" title="Client to service"><span class="key tx"></span>TX</span>
           </div>
           <button type="button" class="zoom-reset" data-reset-chart="chart-bandwidth" hidden>Reset zoom</button>
         </div>
@@ -251,7 +251,7 @@
         <button data-filter="expired" aria-pressed="false">Expired <span id="agent-expired">0</span></button>
       </div>
       <div class="table-wrap"><table class="svc agent-table">
-        <thead><tr><th>Device ID</th><th>Certificate role</th><th>Node</th><th>Peer</th><th>Connected</th>
+        <thead><tr><th>Device ID</th><th title="Certificate role"><span class="sr-only">Certificate </span>Role</th><th>Node</th><th>Peer</th><th>Connected</th>
           <th>Certificate expires</th><th>Remaining</th><th><span class="sr-only">Details</span></th></tr></thead>
         <tbody id="agent-body"></tbody>
       </table></div>
